@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowLeft, ArrowRight, Calendar, Plus, RefreshCw, Trash2, Maximize2 } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Calendar, Layers, Plus, RefreshCw, Trash2, Maximize2 } from 'lucide-react';
 import api from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import ChartRenderer, { ExportToolbar } from '../components/ChartRenderer';
@@ -14,7 +14,6 @@ export default function Dashboard() {
   const [allReports, setAllReports] = useState([]);
   const [selectedReportToAdd, setSelectedReportToAdd] = useState('');
 
-  // Sayfa geneli ortak tarih filtresi
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [loading, setLoading] = useState(false);
@@ -92,89 +91,121 @@ export default function Dashboard() {
 
   return (
     <div className="space-y-6">
-      {/* Üst Kontrol Çubuğu ve Ortak Tarih Filtresi */}
-      <div className="bg-white p-4 rounded-xl border shadow-sm flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 className="text-xl font-bold text-slate-900">
-            {dashboardData?.title || 'Dashboard'}
-          </h2>
-          <p className="text-xs text-slate-500">{dashboardData?.description}</p>
+      {/* Kurumsal Üst Kontrol Çubuğu ve Ortak Tarih Filtresi */}
+      <div className="bg-white p-5 rounded-xl border border-slate-200 border-l-4 border-l-[#0B2E59] shadow-sm flex flex-wrap items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2.5">
+            <h2 className="text-xl font-extrabold text-[#0B2E59] tracking-tight">
+              {dashboardData?.title || 'Kurumsal Yönetim Paneli'}
+            </h2>
+            {dashboards.length > 1 && (
+              <select
+                value={activeId || ''}
+                onChange={(e) => setActiveId(Number(e.target.value))}
+                className="text-xs font-semibold bg-slate-100 border border-slate-300 text-[#0B2E59] rounded-lg px-2.5 py-1"
+              >
+                {dashboards.map((d) => (
+                  <option key={d.id} value={d.id}>{d.title}</option>
+                ))}
+              </select>
+            )}
+          </div>
+          <p className="text-xs text-slate-500">
+            {dashboardData?.description || 'Birim bazlı performans göstergeleri ve anlık veri izleme ekranı'}
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          {/* Sayfa Geneli Tarih Filtresi */}
-          <div className="flex items-center gap-2 bg-slate-50 px-3 py-1.5 rounded-lg border text-xs">
-            <Calendar size={14} className="text-blue-600" />
-            <span className="font-semibold text-slate-600">Tarih Aralığı:</span>
+          <div className="flex items-center gap-2 bg-[#F8FAFC] px-3 py-1.5 rounded-lg border border-slate-200 text-xs">
+            <Calendar size={14} className="text-[#0077B6]" />
+            <span className="font-semibold text-slate-700">Dönem:</span>
             <input
               type="date"
               value={dateFrom}
               onChange={(e) => setDateFrom(e.target.value)}
-              className="bg-white border rounded px-2 py-1"
+              className="bg-white border border-slate-300 rounded px-2 py-1 text-slate-700"
             />
-            <span>-</span>
+            <span className="text-slate-400">-</span>
             <input
               type="date"
               value={dateTo}
               onChange={(e) => setDateTo(e.target.value)}
-              className="bg-white border rounded px-2 py-1"
+              className="bg-white border border-slate-300 rounded px-2 py-1 text-slate-700"
             />
             {(dateFrom || dateTo) && (
               <button
                 onClick={() => { setDateFrom(''); setDateTo(''); }}
-                className="text-red-500 hover:underline ml-1"
+                className="text-[#C8102E] font-semibold hover:underline ml-1"
               >
-                Temizle
+                Sıfırla
               </button>
             )}
           </div>
 
           <button
             onClick={() => loadDashboard(activeId, true)}
-            className="px-3 py-2 bg-slate-100 hover:bg-slate-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 text-slate-700"
+            className="px-3.5 py-2 bg-[#0B2E59] hover:bg-[#0077B6] text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-sm transition"
           >
-            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} /> Yenile
+            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} /> Verileri Yenile
           </button>
         </div>
       </div>
 
-      {/* Widget Ekleme Çubuğu (Sadece Admin ve Analist) */}
+      {/* Widget Ekleme Çubuğu (Yönetici ve Veri Analisti) */}
       {canEdit && (
-        <div className="bg-blue-50/70 border border-blue-100 p-3 rounded-xl flex flex-wrap items-center justify-between gap-3">
-          <span className="text-xs font-semibold text-blue-900">Dashboard'a Kayıtlı Rapor Ekle:</span>
+        <div className="bg-white border border-slate-200 p-3.5 rounded-xl shadow-sm flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs font-bold text-[#0B2E59]">
+            <Layers size={15} className="text-[#0077B6]" />
+            <span>Panele Kayıtlı Rapor Bileşeni Ekle:</span>
+          </div>
           <div className="flex items-center gap-2">
             <select
               value={selectedReportToAdd}
               onChange={(e) => setSelectedReportToAdd(e.target.value)}
-              className="px-3 py-1.5 bg-white border rounded-lg text-sm"
+              className="px-3 py-1.5 bg-[#F8FAFC] border border-slate-300 rounded-lg text-xs font-medium text-slate-800"
             >
               {allReports.map((r) => (
-                <option key={r.id} value={r.id}>{r.name} ({r.chart_type})</option>
+                <option key={r.id} value={r.id}>{r.name} ({r.chart_type.toUpperCase()})</option>
               ))}
             </select>
             <button
               onClick={handleAddWidget}
-              className="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-semibold flex items-center gap-1"
+              className="px-4 py-1.5 bg-[#0077B6] hover:bg-[#0B2E59] text-white rounded-lg text-xs font-semibold flex items-center gap-1 shadow-sm transition"
             >
-              <Plus size={16} /> Widget Ekle
+              <Plus size={15} /> Bileşen Ekle
             </button>
           </div>
         </div>
       )}
 
-      {/* Widget Grid */}
+      {/* Kurumsal Widget Grid */}
       <div className="grid grid-cols-12 gap-5">
         {dashboardData?.widgets?.map((w, idx) => {
           const colSpan = w.position?.w === 12 ? 'col-span-12' : 'col-span-12 lg:col-span-6';
           return (
-            <div key={w.widget_id} className={`${colSpan} bg-white p-5 rounded-xl border shadow-sm flex flex-col justify-between`}>
-              <div className="flex flex-wrap items-start justify-between gap-2 border-b pb-3 mb-4">
+            <div
+              key={w.widget_id}
+              className={`${colSpan} bg-white p-5 rounded-xl border border-slate-200 border-t-2 border-t-[#0077B6] shadow-sm hover:shadow-md transition-shadow flex flex-col justify-between`}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3 mb-4">
                 <div>
-                  <h3 className="font-bold text-slate-900">{w.report.name}</h3>
-                  <span className="text-[11px] text-slate-400">
-                    Kaynak: {w.report.datasource_name}
-                    {w.data && ` • ${w.data.cached ? '⚡ Cache' : 'Canlı'} (${w.data.execution_ms} ms)`}
-                  </span>
+                  <h3 className="font-bold text-[#0B2E59] text-base">{w.report.name}</h3>
+                  <div className="flex flex-wrap items-center gap-2 mt-1">
+                    <span className="text-[11px] text-slate-500 font-medium">
+                      Kaynak: <strong className="text-slate-700">{w.report.datasource_name}</strong>
+                    </span>
+                    {w.data && (
+                      <span
+                        className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${
+                          w.data.cached
+                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                            : 'bg-sky-50 text-[#0077B6] border border-sky-200'
+                        }`}
+                      >
+                        {w.data.cached ? '⚡ Önbellek' : '● Canlı Sorgu'} ({w.data.execution_ms} ms)
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 <div className="flex items-center gap-1.5">
@@ -187,32 +218,32 @@ export default function Dashboard() {
                   />
 
                   {canEdit && (
-                    <div className="flex items-center gap-1 border-l pl-1.5 ml-1">
+                    <div className="flex items-center gap-1 border-l border-slate-200 pl-1.5 ml-1">
                       <button
                         onClick={() => handleMoveWidget(idx, -1)}
                         title="Öne Taşı"
-                        className="p-1 hover:bg-slate-100 rounded text-slate-500"
+                        className="p-1 hover:bg-slate-100 rounded text-slate-500 hover:text-[#0B2E59]"
                       >
                         <ArrowLeft size={14} />
                       </button>
                       <button
                         onClick={() => handleMoveWidget(idx, 1)}
                         title="Sona Taşı"
-                        className="p-1 hover:bg-slate-100 rounded text-slate-500"
+                        className="p-1 hover:bg-slate-100 rounded text-slate-500 hover:text-[#0B2E59]"
                       >
                         <ArrowRight size={14} />
                       </button>
                       <button
                         onClick={() => handleToggleWidth(w)}
                         title="Genişlik Değiştir (Yarım / Tam)"
-                        className="p-1 hover:bg-slate-100 rounded text-slate-500"
+                        className="p-1 hover:bg-slate-100 rounded text-slate-500 hover:text-[#0B2E59]"
                       >
                         <Maximize2 size={14} />
                       </button>
                       <button
                         onClick={() => handleRemoveWidget(w.widget_id)}
-                        title="Widget'ı Çıkar"
-                        className="p-1 hover:bg-red-50 rounded text-red-500"
+                        title="Bileşeni Kaldır"
+                        className="p-1 hover:bg-red-50 rounded text-slate-400 hover:text-[#C8102E]"
                       >
                         <Trash2 size={14} />
                       </button>
@@ -222,7 +253,7 @@ export default function Dashboard() {
               </div>
 
               {w.error ? (
-                <div className="p-3 bg-red-50 text-red-700 text-xs rounded-lg">{w.error}</div>
+                <div className="p-3 bg-red-50 text-[#C8102E] text-xs rounded-lg border border-red-200">{w.error}</div>
               ) : (
                 <ChartRenderer chartType={w.report.chart_type} data={w.data} />
               )}

@@ -169,3 +169,13 @@ app.include_router(dashboards.router)
 @app.get("/api/health")
 async def health_check():
     return {"status": "ok"}
+@app.get("/api/external-feed", tags=["Demo Feed"])
+async def external_sales_feed():
+    return [
+        {"bolge": "Karadeniz", "sehir": "Samsun", "kategori": "Donanım", "ciro": 42500, "adet": 14, "tarih": "2026-11-28"},
+        {"bolge": "Marmara", "sehir": "İstanbul", "kategori": "Yazılım", "ciro": 89000, "adet": 27, "tarih": "2026-11-29"},
+        {"bolge": "İç Anadolu", "sehir": "Ankara", "kategori": "Bulut", "ciro": 64200, "adet": 19, "tarih": "2026-11-30"},
+        {"bolge": "Ege", "sehir": "İzmir", "kategori": "Donanım", "ciro": 51800, "adet": 16, "tarih": "2026-12-01"},
+        {"bolge": "Akdeniz", "sehir": "Antalya", "kategori": "Yazılım", "ciro": 37400, "adet": 11, "tarih": "2026-12-02"},
+        {"bolge": "Karadeniz", "sehir": "Trabzon", "kategori": "Bulut", "ciro": 29600, "adet": 9, "tarih": "2026-12-03"}
+    ]
