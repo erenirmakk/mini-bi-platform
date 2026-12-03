@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: bi_admin_password
       POSTGRES_DB: minibi_db
     ports:
-      - "5432:5432"
+      - "5433:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
       - ./backend/init.sql:/docker-entrypoint-initdb.d/init.sql
@@ -32,7 +32,7 @@ services:
     build: ./backend
     container_name: minibi_backend
     ports:
-      - "8000:8000"
+      - "18000:8000"
     environment:
       DATABASE_URL: postgresql+asyncpg://bi_admin:bi_admin_password@db:5432/minibi_db
       READONLY_DATABASE_URL: postgresql://bi_readonly:readonly_pass@db:5432/minibi_db
@@ -54,7 +54,7 @@ services:
     ports:
       - "5173:5173"
     environment:
-      VITE_API_URL: http://localhost:8000
+      VITE_API_URL: http://localhost:18000
     volumes:
       - ./frontend:/app
       - /app/node_modules

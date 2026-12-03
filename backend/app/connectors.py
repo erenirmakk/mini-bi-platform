@@ -16,7 +16,11 @@ from app.models import DataSource
 from app.security import decrypt_secret
 
 # Sync engine yalnızca pandas.to_sql ile imported_data şemasına yazma işlemleri için kullanılır
-sync_engine = create_engine(settings.SYNC_DATABASE_URL, pool_pre_ping=True)
+sync_url = settings.SYNC_DATABASE_URL.replace("postgresql+psycopg://", "postgresql+psycopg2://")
+if sync_url.startswith("postgresql://"):
+    sync_url = sync_url.replace("postgresql://", "postgresql+psycopg2://", 1)
+
+sync_engine = create_engine(sync_url, pool_pre_ping=True)
 
 
 def sanitize_identifier(raw: str, prefix: str = "col") -> str:
