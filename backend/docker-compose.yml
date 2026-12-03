@@ -1,0 +1,65 @@
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: minibi_postgres
+    environment:
+      POSTGRES_USER: bi_admin
+      POSTGRES_PASSWORD: bi_admin_password
+      POSTGRES_DB: minibi_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./backend/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bi_admin -d minibi_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: minibi_redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build: ./backend
+    container_name: minibi_backend
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://bi_admin:bi_admin_password@db:5432/minibi_db
+      READONLY_DATABASE_URL: postgresql://bi_readonly:readonly_pass@db:5432/minibi_db
+      SYNC_DATABASE_URL: postgresql://bi_admin:bi_admin_password@db:5432/minibi_db
+      REDIS_URL: redis://redis:6379/0
+      SECRET_KEY: super-secret-jwt-key-change-in-production
+      FERNET_KEY: ZmVybmV0X2tleV9mb3JfbWluaV9iaV9wcm9qZWN0XzE=
+    volumes:
+      - ./backend:/app
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  frontend:
+    build: ./frontend
+    container_name: minibi_frontend
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_API_URL: http://localhost:8000
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    depends_on:
+      - backend
+
+volumes:
+  pg_data:
