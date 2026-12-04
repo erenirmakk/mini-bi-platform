@@ -26,13 +26,13 @@ class TokenOut(BaseModel):
 
 # --- Veri Kaynağı Şemaları ---
 class DataSourceTestRequest(BaseModel):
-    source_type: Literal["postgresql", "rest_api"]
+    source_type: Literal["postgresql", "rest_api", "news_web"]
     connection_meta: dict[str, Any]
     secret: Optional[str] = None  # PG şifresi veya API Bearer token
 
 class DataSourceCreate(BaseModel):
     name: str = Field(..., min_length=2, max_length=150)
-    source_type: Literal["postgresql", "rest_api"]
+    source_type: Literal["postgresql", "rest_api", "news_web"]
     connection_meta: dict[str, Any]
     secret: Optional[str] = None
 

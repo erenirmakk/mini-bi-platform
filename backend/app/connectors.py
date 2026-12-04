@@ -1,9 +1,15 @@
 import asyncio
+import html as html_lib
 import io
 import re
 import uuid
+import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
 from typing import Any, Optional
+from urllib.parse import urljoin, urlparse
 
 import asyncpg
 import httpx
@@ -80,7 +86,6 @@ class PostgresConnector(BaseConnector):
     """Harici (veya dahili örnek) PostgreSQL veritabanı bağlayıcısı."""
 
     def _build_dsn(self) -> str:
-        # Eğer dahili örnek şema kullanılıyorsa salt-okunur bağlantıyı kullan
         if self.meta.get("use_internal_sample"):
             return settings.READONLY_DATABASE_URL
 
@@ -103,7 +108,7 @@ class PostgresConnector(BaseConnector):
 
     async def discover_schema(self) -> list[dict[str, Any]]:
         dsn = self._build_dsn()
-        target_schema = self.meta.get("schema")  # İsteğe bağlı tek şema kısıtı
+        target_schema = self.meta.get("schema")
 
         conn = await asyncpg.connect(dsn=dsn, timeout=8)
         try:
@@ -151,12 +156,12 @@ class PostgresConnector(BaseConnector):
     def get_query_target(self) -> dict[str, Any]:
         return {
             "dsn": self._build_dsn(),
-            "allowed_schema": self.meta.get("schema"),  # None ise sistem şemaları hariç tümü
+            "allowed_schema": self.meta.get("schema"),
         }
 
 
 class StagingTableConnector(BaseConnector):
-    """CSV/Excel ve REST API kaynaklarının imported_data şemasındaki ortak temel sınıfı."""
+    """CSV/Excel, REST API ve Haber/Web kaynaklarının imported_data şemasındaki ortak temel sınıfı."""
 
     async def _discover_single_staging_table(self, table_name: str) -> list[dict[str, Any]]:
         conn = await asyncpg.connect(dsn=settings.READONLY_DATABASE_URL, timeout=5)
@@ -205,7 +210,6 @@ def _write_dataframe_to_staging(df: pd.DataFrame, table_name: str) -> int:
     if df.empty:
         raise ValueError("Aktarılacak veri seti boş.")
 
-    # Yinelenen veya geçersiz sütun adlarını temizle
     used_cols: set[str] = set()
     clean_cols: list[str] = []
     for idx, col in enumerate(df.columns):
@@ -219,7 +223,6 @@ def _write_dataframe_to_staging(df: pd.DataFrame, table_name: str) -> int:
         clean_cols.append(candidate)
     df.columns = clean_cols
 
-    # Metin sütunları içinde ISO tarih formatına benzeyenleri otomatik datetime'a çevir
     for col in df.select_dtypes(include=["object"]).columns:
         sample = df[col].dropna().astype(str).head(20)
         if not sample.empty and sample.str.match(r"^\d{4}-\d{2}-\d{2}").all():
@@ -296,7 +299,6 @@ class RestApiConnector(StagingTableConnector):
         if isinstance(current, list):
             return current
         if isinstance(current, dict):
-            # Yaygın liste anahtarlarını otomatik dene
             for fallback_key in ("data", "items", "results", "records"):
                 if isinstance(current.get(fallback_key), list):
                     return current[fallback_key]
@@ -328,7 +330,6 @@ class RestApiConnector(StagingTableConnector):
 
         def _normalize_and_store() -> tuple[str, int]:
             df = pd.json_normalize(records, sep="_")
-            # Liste/dict tipindeki karmaşık alt alanları metne çevir ki SQL yazımı hata vermesin
             for col in df.columns:
                 if df[col].apply(lambda v: isinstance(v, (list, dict))).any():
                     df[col] = df[col].astype(str)
@@ -337,6 +338,465 @@ class RestApiConnector(StagingTableConnector):
             return table_name, row_count
 
         return await asyncio.to_thread(_normalize_and_store)
+
+    async def discover_schema(self) -> list[dict[str, Any]]:
+        table_name = self.meta.get("target_table", "")
+        return await self._discover_single_staging_table(table_name)
+
+
+# --- Haber / Web İzleme Yardımcıları ---
+
+def _tr_lower(text_val: str) -> str:
+    """Türkçe karakter duyarlı küçük harf dönüşümü (İ->i, I->ı)."""
+    return (
+        str(text_val)
+        .replace("İ", "i")
+        .replace("I", "ı")
+        .replace("Ş", "ş")
+        .replace("Ğ", "ğ")
+        .replace("Ü", "ü")
+        .replace("Ö", "ö")
+        .replace("Ç", "ç")
+        .lower()
+    )
+
+
+def _strip_html(raw: Optional[str]) -> str:
+    if not raw:
+        return ""
+    cleaned = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", str(raw), flags=re.I | re.S)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    cleaned = html_lib.unescape(cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _parse_news_date(raw: Optional[str]) -> Optional[datetime]:
+    if not raw:
+        return None
+    val = str(raw).strip()
+    if not val:
+        return None
+    try:
+        dt = parsedate_to_datetime(val)
+        return dt.replace(tzinfo=None)
+    except Exception:
+        pass
+    try:
+        iso_val = val.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(iso_val)
+        return dt.replace(tzinfo=None)
+    except Exception:
+        pass
+    parsed = pd.to_datetime(val, errors="coerce")
+    if pd.notna(parsed):
+        return parsed.to_pydatetime().replace(tzinfo=None)
+    return None
+
+
+class _HtmlNewsParser(HTMLParser):
+    """HTML sayfasından hem RSS linklerini hem de yedek haber başlık/linklerini ayıklar."""
+
+    def __init__(self, base_url: str):
+        super().__init__()
+        self.base_url = base_url
+        self.rss_links: list[str] = []
+        self.articles: list[dict[str, str]] = []
+        self._in_anchor = False
+        self._current_href = ""
+        self._current_title_attr = ""
+        self._current_text: list[str] = []
+        self._heading_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+        if t == "link":
+            rel = attr_map.get("rel", "").lower()
+            ltype = attr_map.get("type", "").lower()
+            href = attr_map.get("href", "").strip()
+            if href and ("rss" in ltype or "atom" in ltype or ("alternate" in rel and "xml" in ltype)):
+                full_rss = urljoin(self.base_url, href)
+                if full_rss not in self.rss_links:
+                    self.rss_links.append(full_rss)
+
+        if t in ("h1", "h2", "h3", "h4"):
+            self._heading_depth += 1
+
+        if t == "a":
+            href = attr_map.get("href", "").strip()
+            if href and not href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                self._in_anchor = True
+                self._current_href = urljoin(self.base_url, href)
+                self._current_title_attr = attr_map.get("title", "").strip()
+                self._current_text = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_anchor:
+            self._current_text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("h1", "h2", "h3", "h4") and self._heading_depth > 0:
+            self._heading_depth -= 1
+
+        if t == "a" and self._in_anchor:
+            text_val = re.sub(r"\s+", " ", "".join(self._current_text)).strip()
+            title = text_val if len(text_val) >= len(self._current_title_attr) else self._current_title_attr
+            # Haber başlığı niteliği taşıyan bağlantıları seç (en az 20 karakter veya başlık etiketi içinde)
+            if title and (len(title) >= 24 or (self._heading_depth > 0 and len(title) >= 12)):
+                self.articles.append(
+                    {
+                        "baslik": html_lib.unescape(title)[:300],
+                        "ozet": "",
+                        "haber_linki": self._current_href,
+                        "yayin_tarihi": None,
+                    }
+                )
+            self._in_anchor = False
+            self._current_href = ""
+            self._current_title_attr = ""
+            self._current_text = []
+
+
+class NewsWebConnector(StagingTableConnector):
+    """Haber sitelerinden (RSS/Atom, WordPress API veya HTML) anahtar kelime filtreli veri çeken bağlayıcı."""
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, text/html, application/json;q=0.9, */*;q=0.8",
+            "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.7",
+        }
+
+    def _parse_list_field(self, raw_val: Any) -> list[str]:
+        if isinstance(raw_val, list):
+            items = [str(x).strip() for x in raw_val]
+        else:
+            items = [p.strip() for p in re.split(r"[,;\n]+", str(raw_val or ""))]
+        seen: set[str] = set()
+        result: list[str] = []
+        for item in items:
+            if not item:
+                continue
+            key = _tr_lower(item)
+            if key not in seen:
+                seen.add(key)
+                result.append(item)
+        return result
+
+    def _parse_urls(self) -> list[str]:
+        raw = self.meta.get("urls") or self.meta.get("url") or ""
+        if isinstance(raw, list):
+            parts = [str(u).strip() for u in raw]
+        else:
+            parts = [p.strip() for p in re.split(r"[\n,;]+", str(raw))]
+        urls: list[str] = []
+        for u in parts:
+            if not u:
+                continue
+            if not u.startswith(("http://", "https://")):
+                u = f"https://{u}"
+            if u not in urls:
+                urls.append(u)
+        return urls
+
+    def _parse_rss_or_atom(self, xml_text: str, domain: str) -> list[dict[str, Any]]:
+        try:
+            root = ET.fromstring(xml_text.strip().encode("utf-8", errors="ignore"))
+        except Exception:
+            return []
+
+        articles: list[dict[str, Any]] = []
+        for elem in root.iter():
+            local_tag = elem.tag.rsplit("}", 1)[-1].lower()
+            if local_tag not in ("item", "entry"):
+                continue
+
+            title = ""
+            summary = ""
+            link = ""
+            pub_raw = ""
+
+            for child in elem:
+                ctag = child.tag.rsplit("}", 1)[-1].lower()
+                ctext = (child.text or "").strip()
+                if ctag == "title" and not title:
+                    title = _strip_html(ctext)
+                elif ctag in ("description", "summary", "encoded", "content") and len(_strip_html(ctext)) > len(summary):
+                    summary = _strip_html(ctext)
+                elif ctag == "link" and not link:
+                    href = (child.attrib.get("href") or "").strip()
+                    link = href or ctext
+                elif ctag in ("pubdate", "published", "updated", "date") and not pub_raw:
+                    pub_raw = ctext
+
+            if title:
+                articles.append(
+                    {
+                        "kaynak_site": domain,
+                        "baslik": title[:300],
+                        "ozet": summary[:500],
+                        "haber_linki": link,
+                        "yayin_tarihi": _parse_news_date(pub_raw),
+                    }
+                )
+        return articles
+
+    def _parse_wp_json(self, payload: Any, domain: str) -> list[dict[str, Any]]:
+        if not isinstance(payload, list):
+            return []
+        articles: list[dict[str, Any]] = []
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            raw_title = item.get("title", {})
+            title = _strip_html(raw_title.get("rendered") if isinstance(raw_title, dict) else raw_title)
+            raw_excerpt = item.get("excerpt", {})
+            summary = _strip_html(raw_excerpt.get("rendered") if isinstance(raw_excerpt, dict) else raw_excerpt)
+            link = str(item.get("link") or item.get("url") or "").strip()
+            pub_date = _parse_news_date(item.get("date") or item.get("published_at") or item.get("created_at"))
+            if title:
+                articles.append(
+                    {
+                        "kaynak_site": domain,
+                        "baslik": title[:300],
+                        "ozet": summary[:500],
+                        "haber_linki": link,
+                        "yayin_tarihi": pub_date,
+                    }
+                )
+        return articles
+
+    async def _fetch_single_site(self, client: httpx.AsyncClient, url: str) -> list[dict[str, Any]]:
+        parsed = urlparse(url)
+        domain = (parsed.netloc or url).replace("www.", "")
+        base_root = f"{parsed.scheme}://{parsed.netloc}"
+
+        resp = await client.get(url, headers=self._headers())
+        resp.raise_for_status()
+        content_type = resp.headers.get("content-type", "").lower()
+        body = resp.text
+
+        # 1) Doğrudan RSS / Atom XML
+        stripped_head = body.lstrip()[:200].lower()
+        if any(k in content_type for k in ("xml", "rss", "atom")) or stripped_head.startswith(("<?xml", "<rss", "<feed")):
+            rss_articles = self._parse_rss_or_atom(body, domain)
+            if rss_articles:
+                return rss_articles
+
+        # 2) Doğrudan JSON (ör. WordPress REST API veya haber JSON servisi)
+        if "json" in content_type or stripped_head.startswith("["):
+            try:
+                wp_articles = self._parse_wp_json(resp.json(), domain)
+                if wp_articles:
+                    return wp_articles
+            except Exception:
+                pass
+
+        # 3) HTML içinden RSS akışını otomatik keşfet
+        parser = _HtmlNewsParser(url)
+        try:
+            parser.feed(body)
+        except Exception:
+            pass
+
+        candidate_feeds = list(parser.rss_links)
+        for common_path in ("/rss", "/feed", "/rss.xml", "/feed.xml", "/rss/son-dakika"):
+            cand = f"{base_root}{common_path}"
+            if cand not in candidate_feeds:
+                candidate_feeds.append(cand)
+
+        for feed_url in candidate_feeds[:5]:
+            try:
+                f_resp = await client.get(feed_url, headers=self._headers(), timeout=8.0)
+                if f_resp.status_code == 200:
+                    rss_articles = self._parse_rss_or_atom(f_resp.text, domain)
+                    if rss_articles:
+                        return rss_articles
+            except Exception:
+                continue
+
+        # 4) WordPress JSON API yedek kontrolü
+        try:
+            wp_resp = await client.get(f"{base_root}/wp-json/wp/v2/posts?per_page=50", headers=self._headers(), timeout=8.0)
+            if wp_resp.status_code == 200:
+                wp_articles = self._parse_wp_json(wp_resp.json(), domain)
+                if wp_articles:
+                    return wp_articles
+        except Exception:
+            pass
+
+        # 5) Son çare: HTML sayfasındaki haber başlık ve linkleri
+        seen_links: set[str] = set()
+        html_articles: list[dict[str, Any]] = []
+        now_dt = datetime.utcnow().replace(microsecond=0)
+        for a in parser.articles:
+            if a["haber_linki"] in seen_links:
+                continue
+            seen_links.add(a["haber_linki"])
+            html_articles.append(
+                {
+                    "kaynak_site": domain,
+                    "baslik": a["baslik"],
+                    "ozet": a["ozet"],
+                    "haber_linki": a["haber_linki"],
+                    "yayin_tarihi": now_dt,
+                }
+            )
+        return html_articles
+
+    async def _collect_and_filter(self) -> tuple[list[dict[str, Any]], int, int, list[str]]:
+        urls = self._parse_urls()
+        if not urls:
+            raise ValueError("En az bir haber sitesi veya RSS URL adresi girilmelidir.")
+
+        keywords = self._parse_list_field(self.meta.get("keywords"))
+        exclude_keywords = self._parse_list_field(self.meta.get("exclude_keywords"))
+        match_mode = (self.meta.get("match_mode") or "any").lower()  # "any" | "all"
+        search_scope = (self.meta.get("search_scope") or "title_and_summary").lower()  # "title_only" | "title_and_summary"
+        max_items = max(10, min(int(self.meta.get("max_items") or 200), 1000))
+
+        all_articles: list[dict[str, Any]] = []
+        errors: list[str] = []
+
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            for url in urls:
+                try:
+                    fetched = await self._fetch_single_site(client, url)
+                    all_articles.extend(fetched)
+                except Exception as exc:
+                    errors.append(f"{url}: {exc}")
+
+        if not all_articles and errors:
+            raise ValueError("Haber kaynaklarına erişilemedi: " + " | ".join(errors))
+
+        # Aynı linkteki mükerrer haberleri temizle
+        dedup_articles: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        for art in all_articles:
+            dedup_key = art.get("haber_linki") or f"{art.get('kaynak_site')}|{art.get('baslik')}"
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            dedup_articles.append(art)
+
+        filtered_rows: list[dict[str, Any]] = []
+        unique_matched = 0
+        now_fallback = datetime.utcnow().replace(microsecond=0)
+
+        for art in dedup_articles:
+            haystack = art["baslik"] if search_scope == "title_only" else f"{art['baslik']} {art['ozet']}"
+            norm_haystack = _tr_lower(haystack)
+
+            # Hariç tutulan kelimeler kontrolü
+            if exclude_keywords and any(_tr_lower(ex) in norm_haystack for ex in exclude_keywords):
+                continue
+
+            pub_dt = art.get("yayin_tarihi") or now_fallback
+            donem = pub_dt.strftime("%Y-%m")
+
+            if not keywords:
+                unique_matched += 1
+                filtered_rows.append(
+                    {
+                        "yayin_tarihi": pub_dt,
+                        "donem": donem,
+                        "kaynak_site": art["kaynak_site"],
+                        "eslesen_kelime": "Genel",
+                        "tum_eslesmeler": "Genel",
+                        "baslik": art["baslik"],
+                        "ozet": art["ozet"],
+                        "haber_linki": art["haber_linki"],
+                        "haber_sayisi": 1,
+                    }
+                )
+            else:
+                matched = [kw for kw in keywords if _tr_lower(kw) in norm_haystack]
+                if match_mode == "all":
+                    if len(matched) < len(keywords):
+                        continue
+                    unique_matched += 1
+                    joined = " + ".join(matched)
+                    filtered_rows.append(
+                        {
+                            "yayin_tarihi": pub_dt,
+                            "donem": donem,
+                            "kaynak_site": art["kaynak_site"],
+                            "eslesen_kelime": joined,
+                            "tum_eslesmeler": ", ".join(matched),
+                            "baslik": art["baslik"],
+                            "ozet": art["ozet"],
+                            "haber_linki": art["haber_linki"],
+                            "haber_sayisi": 1,
+                        }
+                    )
+                else:
+                    if not matched:
+                        continue
+                    unique_matched += 1
+                    all_matched_str = ", ".join(matched)
+                    # Her eşleşen X, Y, Z kelimesi ayrı satır olarak yazılır ki BI grafikleri kelime kırılımını doğru sayabilsin
+                    for kw in matched:
+                        filtered_rows.append(
+                            {
+                                "yayin_tarihi": pub_dt,
+                                "donem": donem,
+                                "kaynak_site": art["kaynak_site"],
+                                "eslesen_kelime": kw,
+                                "tum_eslesmeler": all_matched_str,
+                                "baslik": art["baslik"],
+                                "ozet": art["ozet"],
+                                "haber_linki": art["haber_linki"],
+                                "haber_sayisi": 1,
+                            }
+                        )
+
+            if len(filtered_rows) >= max_items:
+                break
+
+        return filtered_rows[:max_items], len(dedup_articles), unique_matched, errors
+
+    async def test_connection(self) -> tuple[bool, str]:
+        try:
+            rows, total_scanned, unique_matched, errors = await self._collect_and_filter()
+        except Exception as exc:
+            return False, f"Haber kaynağı hatası: {exc}"
+
+        if total_scanned == 0:
+            return False, "Siteye bağlanıldı fakat okunabilir haber başlığı/RSS akışı bulunamadı."
+
+        if not rows:
+            return (
+                False,
+                f"{total_scanned} haber tarandı ancak girdiğiniz anahtar kelimelerle eşleşen haber bulunamadı. "
+                "Kelimeleri genişleterek veya boş bırakarak tekrar deneyebilirsiniz.",
+            )
+
+        warn_suffix = f" (Uyarı: {len(errors)} adrese ulaşılamadı)" if errors else ""
+        return (
+            True,
+            f"Bağlantı başarılı: {total_scanned} haber tarandı, {unique_matched} tekil haberde "
+            f"{len(rows)} filtrelenmiş kayıt bulundu.{warn_suffix}",
+        )
+
+    async def sync_to_staging(self, existing_table: Optional[str] = None) -> tuple[str, int]:
+        rows, total_scanned, _, _ = await self._collect_and_filter()
+        if not rows:
+            raise ValueError(
+                f"{total_scanned} haber tarandı ancak anahtar kelimelerle eşleşen kayıt bulunamadı."
+            )
+
+        def _store() -> tuple[str, int]:
+            df = pd.DataFrame(rows)
+            table_name = existing_table or f"news_{uuid.uuid4().hex[:8]}"
+            row_count = _write_dataframe_to_staging(df, table_name)
+            return table_name, row_count
+
+        return await asyncio.to_thread(_store)
 
     async def discover_schema(self) -> list[dict[str, Any]]:
         table_name = self.meta.get("target_table", "")
@@ -361,4 +821,6 @@ def get_connector(datasource: DataSource) -> BaseConnector:
         return FileConnector("file", datasource.connection_meta, None)
     if datasource.source_type == "rest_api":
         return RestApiConnector("rest_api", datasource.connection_meta, plain_secret)
+    if datasource.source_type == "news_web":
+        return NewsWebConnector("news_web", datasource.connection_meta, None)
     raise ValueError(f"Desteklenmeyen kaynak türü: {datasource.source_type}")

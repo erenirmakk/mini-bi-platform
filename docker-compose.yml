@@ -53,8 +53,6 @@ services:
     container_name: minibi_frontend
     ports:
       - "5173:5173"
-    environment:
-      VITE_API_URL: http://localhost:18000
     volumes:
       - ./frontend:/app
       - /app/node_modules

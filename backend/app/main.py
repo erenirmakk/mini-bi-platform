@@ -10,7 +10,7 @@ from app.security import hash_password
 
 
 async def seed_initial_data() -> None:
-    """İlk çalıştırmada demo kullanıcıları, örnek veri kaynağını, raporları ve dashboard'u oluşturur."""
+    """İlk çalıştırmada kurumsal kullanıcıları, belediye veri ambarını, raporları ve panelleri oluşturur."""
     async with AsyncSessionLocal() as db:
         existing_admin = await db.execute(select(User).where(User.email == "admin@minibi.local"))
         if existing_admin.scalar_one_or_none():
@@ -18,65 +18,102 @@ async def seed_initial_data() -> None:
 
         admin_user = User(
             email="admin@minibi.local",
-            full_name="Sistem Yöneticisi",
+            full_name="Sistem Yöneticisi (Bilgi İşlem)",
             hashed_password=hash_password("Admin123!"),
             role="admin",
         )
         analyst_user = User(
             email="analist@minibi.local",
-            full_name="Veri Analisti",
+            full_name="Strateji Geliştirme Analisti",
             hashed_password=hash_password("Analist123!"),
             role="analyst",
         )
         viewer_user = User(
             email="izleyici@minibi.local",
-            full_name="Yönetici İzleyici",
+            full_name="Daire Başkanı / Yönetici",
             hashed_password=hash_password("Izleyici123!"),
             role="viewer",
         )
         db.add_all([admin_user, analyst_user, viewer_user])
         await db.flush()
 
-        sample_ds = DataSource(
-            name="Kurumsal Satış Veritabanı (Örnek)",
+        sbb_ds = DataSource(
+            name="SBB Kurumsal Veri Ambarı (2026)",
             source_type="postgresql",
             connection_meta={"use_internal_sample": True, "schema": "imported_data"},
             encrypted_secret=None,
             created_by=admin_user.id,
         )
-        db.add(sample_ds)
+        db.add(sbb_ds)
         await db.flush()
 
-        r1 = Report(
-            name="Toplam Satış Cirosu",
-            description="Seçili dönemdeki genel ciro özeti",
-            datasource_id=sample_ds.id,
+        # --- PANEL 1 RAPORLARI: GENEL YÖNETİM VE STRATEJİK PERFORMANS ---
+        r_butce_kpi = Report(
+            name="Toplam Gerçekleşen Bütçe Harcaması (TL)",
+            description="2026 yılı tüm daire başkanlıkları kümülatif bütçe harcaması",
+            datasource_id=sbb_ds.id,
             chart_type="kpi",
             query_config={
                 "schema_name": "imported_data",
-                "table_name": "sample_sales",
-                "metric_column": "total_amount",
+                "table_name": "butce_harcamalari",
+                "metric_column": "gerceklesen_harcama",
                 "aggregation": "SUM",
                 "dimension_column": None,
-                "date_column": "order_date",
+                "date_column": "islem_tarihi",
                 "filters": [],
                 "sort_dir": "DESC",
                 "limit": 100,
             },
             created_by=analyst_user.id,
         )
-        r2 = Report(
-            name="Şehirlere Göre Ciro Dağılımı",
-            description="Şehir bazında toplam satış performansı",
-            datasource_id=sample_ds.id,
+        r_153_kpi = Report(
+            name="Toplam ALO 153 Vatandaş Talebi",
+            description="Çözüm Merkezi üzerinden kayıt altına alınan toplam başvuru adedi",
+            datasource_id=sbb_ds.id,
+            chart_type="kpi",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "alo153_talepler",
+                "metric_column": "talep_sayisi",
+                "aggregation": "SUM",
+                "dimension_column": None,
+                "date_column": "basvuru_tarihi",
+                "filters": [],
+                "sort_dir": "DESC",
+                "limit": 100,
+            },
+            created_by=analyst_user.id,
+        )
+        r_sla_kpi = Report(
+            name="Ortalama Talep Çözüm Süresi (Saat)",
+            description="Tüm daire başkanlıkları genelinde ortalama SLA çözüm hızı",
+            datasource_id=sbb_ds.id,
+            chart_type="kpi",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "alo153_talepler",
+                "metric_column": "cozum_suresi_saat",
+                "aggregation": "AVG",
+                "dimension_column": None,
+                "date_column": "basvuru_tarihi",
+                "filters": [],
+                "sort_dir": "DESC",
+                "limit": 100,
+            },
+            created_by=analyst_user.id,
+        )
+        r_daire_butce = Report(
+            name="Daire Başkanlıklarına Göre Bütçe Harcaması",
+            description="Birim bazlı gerçekleşen ödenek kullanımı (TL)",
+            datasource_id=sbb_ds.id,
             chart_type="bar",
             query_config={
                 "schema_name": "imported_data",
-                "table_name": "sample_sales",
-                "metric_column": "total_amount",
+                "table_name": "butce_harcamalari",
+                "metric_column": "gerceklesen_harcama",
                 "aggregation": "SUM",
-                "dimension_column": "city",
-                "date_column": "order_date",
+                "dimension_column": "daire_baskanligi",
+                "date_column": "islem_tarihi",
                 "filters": [],
                 "sort_by": "metric",
                 "sort_dir": "DESC",
@@ -84,37 +121,18 @@ async def seed_initial_data() -> None:
             },
             created_by=analyst_user.id,
         )
-        r3 = Report(
-            name="Kategori Bazlı Satış Payı",
-            description="Ürün kategorilerinin ciro dağılımı",
-            datasource_id=sample_ds.id,
-            chart_type="pie",
-            query_config={
-                "schema_name": "imported_data",
-                "table_name": "sample_sales",
-                "metric_column": "total_amount",
-                "aggregation": "SUM",
-                "dimension_column": "category",
-                "date_column": "order_date",
-                "filters": [],
-                "sort_by": "metric",
-                "sort_dir": "DESC",
-                "limit": 50,
-            },
-            created_by=analyst_user.id,
-        )
-        r4 = Report(
-            name="Aylık / Günlük Satış Trendi",
-            description="Tarih bazlı satış hareketleri",
-            datasource_id=sample_ds.id,
+        r_aylik_butce = Report(
+            name="Aylık Bütçe Harcama Trendi",
+            description="2026 yılı dönem bazlı gerçekleşen harcama seyri",
+            datasource_id=sbb_ds.id,
             chart_type="line",
             query_config={
                 "schema_name": "imported_data",
-                "table_name": "sample_sales",
-                "metric_column": "total_amount",
+                "table_name": "butce_harcamalari",
+                "metric_column": "gerceklesen_harcama",
                 "aggregation": "SUM",
-                "dimension_column": "order_date",
-                "date_column": "order_date",
+                "dimension_column": "donem",
+                "date_column": "islem_tarihi",
                 "filters": [],
                 "sort_by": "dimension",
                 "sort_dir": "ASC",
@@ -122,22 +140,229 @@ async def seed_initial_data() -> None:
             },
             created_by=analyst_user.id,
         )
-        db.add_all([r1, r2, r3, r4])
+        r_153_kategori = Report(
+            name="Konulara Göre ALO 153 Talep Dağılımı",
+            description="Vatandaş başvurularının hizmet kategorilerine göre payı",
+            datasource_id=sbb_ds.id,
+            chart_type="pie",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "alo153_talepler",
+                "metric_column": "talep_sayisi",
+                "aggregation": "SUM",
+                "dimension_column": "kategori",
+                "date_column": "basvuru_tarihi",
+                "filters": [],
+                "sort_by": "metric",
+                "sort_dir": "DESC",
+                "limit": 50,
+            },
+            created_by=analyst_user.id,
+        )
+
+        # --- PANEL 2 RAPORLARI: ALO 153 ÇÖZÜM MERKEZİ ---
+        r_153_ilce = Report(
+            name="İlçelere Göre ALO 153 Talep Yoğunluğu",
+            description="Samsun ilçelerinden gelen toplam vatandaş başvuruları",
+            datasource_id=sbb_ds.id,
+            chart_type="bar",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "alo153_talepler",
+                "metric_column": "talep_sayisi",
+                "aggregation": "SUM",
+                "dimension_column": "ilce",
+                "date_column": "basvuru_tarihi",
+                "filters": [],
+                "sort_by": "metric",
+                "sort_dir": "DESC",
+                "limit": 50,
+            },
+            created_by=analyst_user.id,
+        )
+        r_153_daire_sla = Report(
+            name="Daire Bazlı Ortalama Çözüm Süresi (Saat)",
+            description="Birimlerin talep karşılama hızı karşılaştırması",
+            datasource_id=sbb_ds.id,
+            chart_type="bar",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "alo153_talepler",
+                "metric_column": "cozum_suresi_saat",
+                "aggregation": "AVG",
+                "dimension_column": "daire_baskanligi",
+                "date_column": "basvuru_tarihi",
+                "filters": [],
+                "sort_by": "metric",
+                "sort_dir": "DESC",
+                "limit": 50,
+            },
+            created_by=analyst_user.id,
+        )
+        r_153_durum = Report(
+            name="Talep Durumu Dağılımı",
+            description="Çözülen, işlemdeki ve incelemedeki başvuruların oranı",
+            datasource_id=sbb_ds.id,
+            chart_type="pie",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "alo153_talepler",
+                "metric_column": "talep_sayisi",
+                "aggregation": "SUM",
+                "dimension_column": "durum",
+                "date_column": "basvuru_tarihi",
+                "filters": [],
+                "sort_by": "metric",
+                "sort_dir": "DESC",
+                "limit": 20,
+            },
+            created_by=analyst_user.id,
+        )
+        r_153_memnuniyet = Report(
+            name="İlçelere Göre Vatandaş Memnuniyet Puanı (5 Üzerinden)",
+            description="Talep sonrası geri bildirim anketi ortalama puanları",
+            datasource_id=sbb_ds.id,
+            chart_type="bar",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "alo153_talepler",
+                "metric_column": "memnuniyet_puani",
+                "aggregation": "AVG",
+                "dimension_column": "ilce",
+                "date_column": "basvuru_tarihi",
+                "filters": [],
+                "sort_by": "metric",
+                "sort_dir": "DESC",
+                "limit": 50,
+            },
+            created_by=analyst_user.id,
+        )
+
+        # --- PANEL 3 RAPORLARI: YATIRIM PROJELERİ VE ULAŞIM (SAMULAŞ) ---
+        r_yatirim_kpi = Report(
+            name="Toplam Yatırım Sözleşme Bedeli (TL)",
+            description="Aktif ve tamamlanan büyükşehir projelerinin toplam yatırım hacmi",
+            datasource_id=sbb_ds.id,
+            chart_type="kpi",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "yatirim_projeleri",
+                "metric_column": "sozlesme_bedeli",
+                "aggregation": "SUM",
+                "dimension_column": None,
+                "date_column": "baslangic_tarihi",
+                "filters": [],
+                "sort_dir": "DESC",
+                "limit": 100,
+            },
+            created_by=analyst_user.id,
+        )
+        r_yatirim_ilce = Report(
+            name="İlçelere Göre Yatırım Bütçesi Dağılımı",
+            description="Samsun ilçelerine tahsis edilen proje sözleşme bedelleri",
+            datasource_id=sbb_ds.id,
+            chart_type="bar",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "yatirim_projeleri",
+                "metric_column": "sozlesme_bedeli",
+                "aggregation": "SUM",
+                "dimension_column": "ilce",
+                "date_column": "baslangic_tarihi",
+                "filters": [],
+                "sort_by": "metric",
+                "sort_dir": "DESC",
+                "limit": 50,
+            },
+            created_by=analyst_user.id,
+        )
+        r_ulasim_hat = Report(
+            name="Hat Türüne Göre Toplu Taşıma Yolcu Payı",
+            description="Tramvay, ekspres, ring ve ilçe otobüs hatlarının yolcu dağılımı",
+            datasource_id=sbb_ds.id,
+            chart_type="pie",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "ulasim_istatistikleri",
+                "metric_column": "yolcu_sayisi",
+                "aggregation": "SUM",
+                "dimension_column": "hat_turu",
+                "date_column": "tarih",
+                "filters": [],
+                "sort_by": "metric",
+                "sort_dir": "DESC",
+                "limit": 20,
+            },
+            created_by=analyst_user.id,
+        )
+        r_ulasim_trend = Report(
+            name="Aylık Toplu Taşıma Yolcu Trendi",
+            description="2026 yılı tüm toplu taşıma hatları toplam biniş hareketi",
+            datasource_id=sbb_ds.id,
+            chart_type="line",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "ulasim_istatistikleri",
+                "metric_column": "yolcu_sayisi",
+                "aggregation": "SUM",
+                "dimension_column": "donem",
+                "date_column": "tarih",
+                "filters": [],
+                "sort_by": "dimension",
+                "sort_dir": "ASC",
+                "limit": 100,
+            },
+            created_by=analyst_user.id,
+        )
+
+        db.add_all([
+            r_butce_kpi, r_153_kpi, r_sla_kpi, r_daire_butce, r_aylik_butce, r_153_kategori,
+            r_153_ilce, r_153_daire_sla, r_153_durum, r_153_memnuniyet,
+            r_yatirim_kpi, r_yatirim_ilce, r_ulasim_hat, r_ulasim_trend,
+        ])
         await db.flush()
 
-        main_dashboard = Dashboard(
-            title="Genel Satış ve Performans Özeti",
-            description="Tüm satış kanallarının canlı takip ekranı",
+        # --- DASHBOARD 1: GENEL YÖNETİM ---
+        dash_genel = Dashboard(
+            title="Genel Yönetim ve Stratejik Performans",
+            description="Başkanlık ve Genel Sekreterlik için bütçe, harcama ve vatandaş hizmeti özeti",
             created_by=admin_user.id,
         )
-        db.add(main_dashboard)
+        # --- DASHBOARD 2: ALO 153 ÇÖZÜM MERKEZİ ---
+        dash_153 = Dashboard(
+            title="ALO 153 Çözüm Merkezi İzleme Paneli",
+            description="İlçe ve daire başkanlığı bazında vatandaş talepleri, SLA süreleri ve memnuniyet",
+            created_by=admin_user.id,
+        )
+        # --- DASHBOARD 3: YATIRIM VE ULAŞIM ---
+        dash_yatirim = Dashboard(
+            title="Yatırım Projeleri ve Toplu Taşıma (SAMULAŞ)",
+            description="Fen İşleri proje ödenekleri, ilçe yatırımları ve toplu taşıma biniş istatistikleri",
+            created_by=admin_user.id,
+        )
+        db.add_all([dash_genel, dash_153, dash_yatirim])
         await db.flush()
 
         db.add_all([
-            DashboardWidget(dashboard_id=main_dashboard.id, report_id=r1.id, position={"x": 0, "y": 0, "w": 4, "h": 3}),
-            DashboardWidget(dashboard_id=main_dashboard.id, report_id=r3.id, position={"x": 4, "y": 0, "w": 8, "h": 4}),
-            DashboardWidget(dashboard_id=main_dashboard.id, report_id=r2.id, position={"x": 0, "y": 4, "w": 6, "h": 4}),
-            DashboardWidget(dashboard_id=main_dashboard.id, report_id=r4.id, position={"x": 6, "y": 4, "w": 6, "h": 4}),
+            # Panel 1 widget'ları
+            DashboardWidget(dashboard_id=dash_genel.id, report_id=r_butce_kpi.id, position={"x": 0, "y": 0, "w": 4, "h": 3}),
+            DashboardWidget(dashboard_id=dash_genel.id, report_id=r_153_kpi.id, position={"x": 4, "y": 0, "w": 4, "h": 3}),
+            DashboardWidget(dashboard_id=dash_genel.id, report_id=r_sla_kpi.id, position={"x": 8, "y": 0, "w": 4, "h": 3}),
+            DashboardWidget(dashboard_id=dash_genel.id, report_id=r_daire_butce.id, position={"x": 0, "y": 3, "w": 7, "h": 4}),
+            DashboardWidget(dashboard_id=dash_genel.id, report_id=r_153_kategori.id, position={"x": 7, "y": 3, "w": 5, "h": 4}),
+            DashboardWidget(dashboard_id=dash_genel.id, report_id=r_aylik_butce.id, position={"x": 0, "y": 7, "w": 12, "h": 4}),
+
+            # Panel 2 widget'ları
+            DashboardWidget(dashboard_id=dash_153.id, report_id=r_153_ilce.id, position={"x": 0, "y": 0, "w": 7, "h": 4}),
+            DashboardWidget(dashboard_id=dash_153.id, report_id=r_153_durum.id, position={"x": 7, "y": 0, "w": 5, "h": 4}),
+            DashboardWidget(dashboard_id=dash_153.id, report_id=r_153_daire_sla.id, position={"x": 0, "y": 4, "w": 6, "h": 4}),
+            DashboardWidget(dashboard_id=dash_153.id, report_id=r_153_memnuniyet.id, position={"x": 6, "y": 4, "w": 6, "h": 4}),
+
+            # Panel 3 widget'ları
+            DashboardWidget(dashboard_id=dash_yatirim.id, report_id=r_yatirim_kpi.id, position={"x": 0, "y": 0, "w": 4, "h": 3}),
+            DashboardWidget(dashboard_id=dash_yatirim.id, report_id=r_ulasim_hat.id, position={"x": 4, "y": 0, "w": 8, "h": 4}),
+            DashboardWidget(dashboard_id=dash_yatirim.id, report_id=r_yatirim_ilce.id, position={"x": 0, "y": 4, "w": 6, "h": 4}),
+            DashboardWidget(dashboard_id=dash_yatirim.id, report_id=r_ulasim_trend.id, position={"x": 6, "y": 4, "w": 6, "h": 4}),
         ])
         await db.commit()
 
@@ -150,11 +375,15 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="Mini-BI Veri Raporlama Platformu", version="1.0.0", lifespan=lifespan)
+app = FastAPI(
+    title="Samsun Büyükşehir Belediyesi | Veri Analitiği ve Raporlama API",
+    version="1.0.0",
+    lifespan=lifespan,
+)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origin_regex=r"^http://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -169,13 +398,16 @@ app.include_router(dashboards.router)
 @app.get("/api/health")
 async def health_check():
     return {"status": "ok"}
-@app.get("/api/external-feed", tags=["Demo Feed"])
-async def external_sales_feed():
+
+
+@app.get("/api/external-feed", tags=["Kurumsal Canlı Akış"])
+async def external_municipal_feed():
+    """REST API veri kaynağı testleri için örnek Samsun belediye saha verisi."""
     return [
-        {"bolge": "Karadeniz", "sehir": "Samsun", "kategori": "Donanım", "ciro": 42500, "adet": 14, "tarih": "2026-11-28"},
-        {"bolge": "Marmara", "sehir": "İstanbul", "kategori": "Yazılım", "ciro": 89000, "adet": 27, "tarih": "2026-11-29"},
-        {"bolge": "İç Anadolu", "sehir": "Ankara", "kategori": "Bulut", "ciro": 64200, "adet": 19, "tarih": "2026-11-30"},
-        {"bolge": "Ege", "sehir": "İzmir", "kategori": "Donanım", "ciro": 51800, "adet": 16, "tarih": "2026-12-01"},
-        {"bolge": "Akdeniz", "sehir": "Antalya", "kategori": "Yazılım", "ciro": 37400, "adet": 11, "tarih": "2026-12-02"},
-        {"bolge": "Karadeniz", "sehir": "Trabzon", "kategori": "Bulut", "ciro": 29600, "adet": 9, "tarih": "2026-12-03"}
+        {"ilce": "İlkadım", "birim": "Çevre Koruma", "hizmet": "Atık Toplama (Ton)", "miktar": 342, "ekip_sayisi": 28, "tarih": "2026-11-29"},
+        {"ilce": "Atakum", "birim": "Fen İşleri", "hizmet": "Sıcak Asfalt (Ton)", "miktar": 510, "ekip_sayisi": 16, "tarih": "2026-11-30"},
+        {"ilce": "Canik", "birim": "Park ve Bahçeler", "hizmet": "Yeşil Alan Bakımı (Dönüm)", "miktar": 86, "ekip_sayisi": 14, "tarih": "2026-12-01"},
+        {"ilce": "Bafra", "birim": "Fen İşleri", "hizmet": "Kırsal Yol Bakımı (Km)", "miktar": 44, "ekip_sayisi": 12, "tarih": "2026-12-02"},
+        {"ilce": "Çarşamba", "birim": "Sosyal Hizmetler", "hizmet": "Destek Alan Hane", "miktar": 275, "ekip_sayisi": 19, "tarih": "2026-12-03"},
+        {"ilce": "Tekkeköy", "birim": "Çevre Koruma", "hizmet": "Geri Dönüşüm (Ton)", "miktar": 128, "ekip_sayisi": 11, "tarih": "2026-12-04"},
     ]

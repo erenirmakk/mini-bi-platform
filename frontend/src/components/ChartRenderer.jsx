@@ -8,7 +8,7 @@ import autoTable from 'jspdf-autotable';
 import api from '../api/client';
 
 // SBB Kurumsal Grafik Renk Dizisi
-const SBB_COLORS = ['#0B2E59', '#0077B6', '#00B4D8', '#C8102E', '#0284C7', '#475569', '#0D9488'];
+const SBB_COLORS = ['#0B2E59', '#0066B2', '#00B4D8', '#C8102E', '#0284C7', '#475569', '#0D9488'];
 
 const toPdfSafeText = (str) =>
   String(str || '')
@@ -90,7 +90,7 @@ export function ExportToolbar({ reportId, reportName, data, dateFrom, dateTo }) 
       <button
         onClick={() => handleServerExport('xlsx')}
         title="Excel Olarak İndir"
-        className="px-2 py-1 text-xs bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded flex items-center gap-1 text-[#0077B6] font-medium transition"
+        className="px-2 py-1 text-xs bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded flex items-center gap-1 text-[#0066B2] font-medium transition"
       >
         <FileSpreadsheet size={12} /> Excel
       </button>
@@ -119,7 +119,7 @@ export default function ChartRenderer({ chartType, data }) {
     const val = rows[0]?.metric_value ?? 0;
     return (
       <div className="h-48 flex flex-col items-center justify-center bg-gradient-to-br from-[#F8FAFC] via-white to-[#EFF6FF] rounded-xl border border-slate-200 border-l-4 border-l-[#0B2E59] p-6 relative overflow-hidden">
-        <div className="flex items-center gap-1.5 text-xs uppercase tracking-wider text-[#0077B6] font-bold mb-2">
+        <div className="flex items-center gap-1.5 text-xs uppercase tracking-wider text-[#0066B2] font-bold mb-2">
           <TrendingUp size={15} />
           <span>{data.metric_label}</span>
         </div>
@@ -194,7 +194,7 @@ export default function ChartRenderer({ chartType, data }) {
               type="monotone"
               dataKey="metric_value"
               name={data.metric_label}
-              stroke="#0077B6"
+              stroke="#0066B2"
               strokeWidth={3}
               dot={{ r: 4, fill: '#0B2E59', strokeWidth: 2, stroke: '#fff' }}
               activeDot={{ r: 6, fill: '#C8102E' }}

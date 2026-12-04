@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 from typing import Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from sqlalchemy import select
@@ -6,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.connectors import (
     FileConnector,
+    NewsWebConnector,
     PostgresConnector,
     RestApiConnector,
     drop_staging_table,
@@ -53,6 +55,8 @@ async def test_new_connection(
 ):
     if payload.source_type == "postgresql":
         connector = PostgresConnector("postgresql", payload.connection_meta, payload.secret)
+    elif payload.source_type == "news_web":
+        connector = NewsWebConnector("news_web", payload.connection_meta, None)
     else:
         connector = RestApiConnector("rest_api", payload.connection_meta, payload.secret)
 
@@ -100,6 +104,17 @@ async def create_datasource(
             raise HTTPException(status_code=400, detail=f"REST API verisi çekilemedi: {exc}")
         meta["target_table"] = table_name
         meta["row_count"] = row_count
+        meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+
+    elif payload.source_type == "news_web":
+        connector = NewsWebConnector("news_web", meta, None)
+        try:
+            table_name, row_count = await connector.sync_to_staging()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Haber verisi çekilemedi: {exc}")
+        meta["target_table"] = table_name
+        meta["row_count"] = row_count
+        meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
 
     ds = DataSource(
         name=payload.name,
@@ -166,23 +181,23 @@ async def update_datasource(
         merged_meta.update(payload.connection_meta)
         ds.connection_meta = merged_meta
 
-    # Şifre/token boş bırakıldıysa mevcut şifreli değer korunur
     if payload.secret is not None and payload.secret != "":
         ds.encrypted_secret = encrypt_secret(payload.secret)
 
-    # REST API ise güncel ayarlarla tabloyu yenile
-    if ds.source_type == "rest_api":
+    # REST API veya Haber/Web kaynağı ise güncel ayarlarla tabloyu yenile
+    if ds.source_type in ("rest_api", "news_web"):
         connector = get_connector(ds)
-        assert isinstance(connector, RestApiConnector)
+        assert isinstance(connector, (RestApiConnector, NewsWebConnector))
         try:
             existing_tbl = ds.connection_meta.get("target_table")
             table_name, row_count = await connector.sync_to_staging(existing_table=existing_tbl)
             updated_meta = dict(ds.connection_meta)
             updated_meta["target_table"] = table_name
             updated_meta["row_count"] = row_count
+            updated_meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
             ds.connection_meta = updated_meta
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"API senkronizasyon hatası: {exc}")
+            raise HTTPException(status_code=400, detail=f"Senkronizasyon hatası: {exc}")
 
     await db.commit()
     await db.refresh(ds)
@@ -199,11 +214,14 @@ async def sync_rest_api_datasource(
     ds = await db.get(DataSource, ds_id)
     if not ds:
         raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
-    if ds.source_type != "rest_api":
-        raise HTTPException(status_code=400, detail="Yalnızca REST API kaynakları senkronize edilebilir.")
+    if ds.source_type not in ("rest_api", "news_web"):
+        raise HTTPException(
+            status_code=400,
+            detail="Yalnızca REST API ve Haber/Web İzleme kaynakları senkronize edilebilir.",
+        )
 
     connector = get_connector(ds)
-    assert isinstance(connector, RestApiConnector)
+    assert isinstance(connector, (RestApiConnector, NewsWebConnector))
     try:
         table_name, row_count = await connector.sync_to_staging(
             existing_table=ds.connection_meta.get("target_table")
@@ -214,6 +232,7 @@ async def sync_rest_api_datasource(
     updated_meta = dict(ds.connection_meta)
     updated_meta["target_table"] = table_name
     updated_meta["row_count"] = row_count
+    updated_meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
     ds.connection_meta = updated_meta
 
     await db.commit()
@@ -232,7 +251,11 @@ async def delete_datasource(
     if not ds:
         raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
 
-    target_table = ds.connection_meta.get("target_table") if ds.source_type in ("file", "rest_api") else None
+    target_table = (
+        ds.connection_meta.get("target_table")
+        if ds.source_type in ("file", "rest_api", "news_web")
+        else None
+    )
     await db.delete(ds)
     await db.commit()
 

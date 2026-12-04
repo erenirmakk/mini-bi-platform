@@ -72,3 +72,7 @@ class WidgetLayoutItem(BaseModel):
 class DashboardCreate(BaseModel):
     title: str = Field(..., min_length=2, max_length=150)
     description: Optional[str] = None
+
+class DashboardUpdate(BaseModel):
+    title: Optional[str] = Field(None, min_length=2, max_length=150)
+    description: Optional[str] = None
