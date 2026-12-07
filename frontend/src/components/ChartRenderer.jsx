@@ -2,7 +2,22 @@ import {
   ResponsiveContainer, BarChart, Bar, LineChart, Line,
   PieChart, Pie, Cell, XAxis, YAxis, Tooltip, CartesianGrid, Legend
 } from 'recharts';
-import { Download, FileSpreadsheet, FileText, TrendingUp } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  ArrowDownRight,
+  ArrowUpRight,
+  BarChart3,
+  Calendar,
+  Expand,
+  FileSpreadsheet,
+  FileText,
+  Loader2,
+  Minus,
+  MoreVertical,
+  Table2,
+  Target,
+  TrendingUp
+} from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import api from '../api/client';
@@ -10,8 +25,114 @@ import api from '../api/client';
 // SBB Kurumsal Grafik Renk Dizisi
 const SBB_COLORS = ['#0B2E59', '#0066B2', '#00B4D8', '#C8102E', '#0284C7', '#475569', '#0D9488'];
 
+const MONTHS_SHORT_TR = ['Oca', 'Şub', 'Mar', 'Nis', 'May', 'Haz', 'Tem', 'Ağu', 'Eyl', 'Eki', 'Kas', 'Ara'];
+const MONTHS_FULL_TR = [
+  'Ocak', 'Şubat', 'Mart', 'Nisan', 'Mayıs', 'Haziran',
+  'Temmuz', 'Ağustos', 'Eylül', 'Ekim', 'Kasım', 'Aralık',
+];
+
+const TURKISH_WORD_MAP = {
+  id: 'Kayıt No',
+  donem: 'Dönem',
+  tarih: 'Tarih',
+  tarihi: 'Tarihi',
+  basvuru: 'Başvuru',
+  ilce: 'İlçe',
+  mahalle: 'Mahalle',
+  mudurluk: 'Müdürlük',
+  daire: 'Daire',
+  tutar: 'Tutar',
+  miktar: 'Miktar',
+  adet: 'Adet',
+  sayi: 'Sayı',
+  sayisi: 'Sayısı',
+  sure: 'Süre',
+  suresi: 'Süresi',
+  durum: 'Durum',
+  durumu: 'Durumu',
+  tur: 'Tür',
+  turu: 'Türü',
+  kategori: 'Kategori',
+  konu: 'Konu',
+  talep: 'Talep',
+  sikayet: 'Şikayet',
+  cozum: 'Çözüm',
+  hat: 'Hat',
+  yolcu: 'Yolcu',
+  gelir: 'Gelir',
+  gider: 'Gider',
+  butce: 'Bütçe',
+  alo153: 'ALO 153',
+};
+
+const AGG_LABELS_TR = {
+  SUM: 'Toplam',
+  COUNT: 'Sayısı',
+  AVG: 'Ortalama',
+  MIN: 'En Düşük',
+  MAX: 'En Yüksek',
+};
+
+const formatFieldLabel = (raw) => {
+  if (!raw) return '';
+  return String(raw)
+    .split('_')
+    .filter(Boolean)
+    .map((part) => {
+      const lower = part.toLowerCase();
+      if (TURKISH_WORD_MAP[lower]) return TURKISH_WORD_MAP[lower];
+      return part.charAt(0).toLocaleUpperCase('tr-TR') + part.slice(1);
+    })
+    .join(' ');
+};
+
+const formatMetricLabel = (raw) => {
+  if (!raw) return 'Değer';
+  const match = String(raw).match(/^(SUM|COUNT|AVG|MIN|MAX)\((.+)\)$/i);
+  if (!match) return formatFieldLabel(raw);
+
+  const agg = match[1].toUpperCase();
+  const col = match[2].trim();
+  if (agg === 'COUNT' && /(^id$|_id$|^no$|_no$)/i.test(col)) {
+    return 'Kayıt Sayısı';
+  }
+  const colLabel = formatFieldLabel(col);
+  if (agg === 'COUNT') return `${colLabel} Sayısı`;
+  return `${AGG_LABELS_TR[agg] || agg} ${colLabel}`;
+};
+
+const formatDimensionValue = (val, fullMonth = false) => {
+  if (val === null || val === undefined) return '';
+  const text = String(val);
+  const ymMatch = text.match(/^(\d{4})-(\d{2})$/);
+  if (ymMatch) {
+    const year = ymMatch[1];
+    const mIdx = Number(ymMatch[2]) - 1;
+    if (mIdx >= 0 && mIdx < 12) {
+      return `${fullMonth ? MONTHS_FULL_TR[mIdx] : MONTHS_SHORT_TR[mIdx]} ${year}`;
+    }
+  }
+  return text;
+};
+
+const formatXAxisTick = (val) => {
+  const formatted = formatDimensionValue(val, false);
+  return formatted.length > 16 ? `${formatted.slice(0, 15)}…` : formatted;
+};
+
+const formatYAxisTick = (val) => {
+  if (typeof val !== 'number') return val;
+  if (Math.abs(val) >= 1_000_000) {
+    return `${(val / 1_000_000).toLocaleString('tr-TR', { maximumFractionDigits: 1 })} Mn`;
+  }
+  if (Math.abs(val) >= 10_000) {
+    return `${(val / 1_000).toLocaleString('tr-TR', { maximumFractionDigits: 1 })} B`;
+  }
+  return val.toLocaleString('tr-TR');
+};
+
 const toPdfSafeText = (str) =>
-  String(str || '')
+  String(str ?? '')
     .replace(/Ğ/g, 'G').replace(/ğ/g, 'g')
     .replace(/Ü/g, 'U').replace(/ü/g, 'u')
     .replace(/Ş/g, 'S').replace(/ş/g, 's')
@@ -19,93 +140,274 @@ const toPdfSafeText = (str) =>
     .replace(/Ö/g, 'O').replace(/ö/g, 'o')
     .replace(/Ç/g, 'C').replace(/ç/g, 'c');
 
-export function ExportToolbar({ reportId, reportName, data, dateFrom, dateTo }) {
-  const handleServerExport = async (format) => {
-    const params = new URLSearchParams({ format });
-    if (dateFrom) params.append('global_date_from', dateFrom);
-    if (dateTo) params.append('global_date_to', dateTo);
+const getSafeFileName = (name) =>
+  (name || 'rapor')
+    .replace(/[^\w\s-ğüşıöçĞÜŞİÖÇ]/gi, '')
+    .trim() || 'rapor';
 
-    const res = await api.get(`/api/reports/${reportId}/export?${params.toString()}`, {
-      responseType: 'blob',
-    });
-    const url = window.URL.createObjectURL(new Blob([res.data]));
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', `SBB-VERI_${reportName || 'rapor'}.${format}`);
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
+const formatTrNumber = (val) =>
+  typeof val === 'number'
+    ? val.toLocaleString('tr-TR', { maximumFractionDigits: 2 })
+    : val ?? '0';
+
+export function ExportToolbar({
+  reportId,
+  reportName,
+  data,
+  dateFrom,
+  dateTo,
+  onExpand,
+  canToggleTable = false,
+  isTableView = false,
+  onToggleTable,
+  variant = 'menu',
+}) {
+  const [open, setOpen] = useState(false);
+  const [exporting, setExporting] = useState(null);
+  const menuRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleOutside = (e) => {
+      if (menuRef.current && !menuRef.current.contains(e.target)) {
+        setOpen(false);
+      }
+    };
+    const handleEsc = (e) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [open]);
+
+  const rows = data?.rows || [];
+  const hasData = rows.length > 0;
+
+  const handleExportExcel = async () => {
+    if (!reportId || !hasData || exporting) return;
+    setExporting('xlsx');
+    try {
+      const params = new URLSearchParams({ format: 'xlsx' });
+      if (dateFrom) params.append('global_date_from', dateFrom);
+      if (dateTo) params.append('global_date_to', dateTo);
+
+      const res = await api.get(`/api/reports/${reportId}/export?${params.toString()}`, {
+        responseType: 'blob',
+      });
+
+      const url = window.URL.createObjectURL(new Blob([res.data]));
+      const link = document.createElement('a');
+      link.href = url;
+      link.setAttribute('download', `${getSafeFileName(reportName)}.xlsx`);
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+      setOpen(false);
+    } catch (err) {
+      console.error('Excel dışa aktarma hatası:', err);
+    } finally {
+      setExporting(null);
+    }
   };
 
-  const handlePdfExport = () => {
-    const doc = new jsPDF();
-    // Kurumsal Üst Antet
-    doc.setFillColor(11, 46, 89);
-    doc.rect(0, 0, 210, 22, 'F');
-    doc.setTextColor(255, 255, 255);
-    doc.setFontSize(12);
-    doc.text('SAMSUN BUYUKSEHIR BELEDIYESI | SBB-VERI', 14, 10);
-    doc.setFontSize(9);
-    doc.text('Kurumsal Veri Analitigi ve Raporlama Sistemi', 14, 16);
+  const handleExportPdf = () => {
+    if (!hasData || exporting) return;
+    setExporting('pdf');
+    try {
+      const doc = new jsPDF();
+      const title = toPdfSafeText(reportName || 'Kurumsal Rapor');
+      const hasDim = rows[0]?.dimension_value !== undefined;
 
-    doc.setTextColor(30, 41, 59);
-    doc.setFontSize(13);
-    doc.text(toPdfSafeText(reportName || 'Kurumsal Rapor Ciktisi'), 14, 33);
-    doc.setFontSize(9);
-    doc.setTextColor(100, 116, 139);
-    doc.text(`Olusturma Tarihi: ${new Date().toLocaleString('tr-TR')}`, 14, 39);
+      doc.setFillColor(11, 46, 89);
+      doc.rect(0, 0, 210, 22, 'F');
+      doc.setTextColor(255, 255, 255);
+      doc.setFontSize(13);
+      doc.text(title, 14, 14);
 
-    const rows = data?.rows || [];
-    const dimLabel = toPdfSafeText(data?.dimension_label || 'Boyut');
-    const metLabel = toPdfSafeText(data?.metric_label || 'Deger');
+      doc.setTextColor(71, 85, 105);
+      doc.setFontSize(9);
+      const dateRange =
+        dateFrom || dateTo
+          ? `Tarih Araligi: ${dateFrom || '...'} - ${dateTo || '...'}`
+          : `Olusturulma: ${new Date().toLocaleDateString('tr-TR')}`;
+      doc.text(toPdfSafeText(dateRange), 14, 30);
 
-    const tableRows = rows.map((r) =>
-      r.dimension_value !== undefined
-        ? [toPdfSafeText(r.dimension_value), Number(r.metric_value).toLocaleString('tr-TR')]
-        : [Number(r.metric_value).toLocaleString('tr-TR')]
+      const dimTitle = formatFieldLabel(data.dimension_label) || 'Kategori';
+      const metricTitle = formatMetricLabel(data.metric_label);
+
+      const head = hasDim
+        ? [[toPdfSafeText(dimTitle), toPdfSafeText(metricTitle)]]
+        : [[toPdfSafeText(metricTitle)]];
+
+      const body = rows.map((r) => {
+        const formattedVal =
+          typeof r.metric_value === 'number'
+            ? r.metric_value.toLocaleString('tr-TR', { maximumFractionDigits: 2 })
+            : toPdfSafeText(r.metric_value);
+        return hasDim
+          ? [toPdfSafeText(formatDimensionValue(r.dimension_value, true)), formattedVal]
+          : [formattedVal];
+      });
+
+      autoTable(doc, {
+        startY: 36,
+        head,
+        body,
+        theme: 'grid',
+        headStyles: { fillColor: [11, 46, 89], textColor: 255, fontStyle: 'bold' },
+        alternateRowStyles: { fillColor: [248, 250, 252] },
+        styles: { fontSize: 9, cellPadding: 3 },
+      });
+
+      doc.save(`${getSafeFileName(reportName)}.pdf`);
+      setOpen(false);
+    } catch (err) {
+      console.error('PDF oluşturma hatası:', err);
+    } finally {
+      setExporting(null);
+    }
+  };
+
+  if (variant === 'modal') {
+    return (
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          disabled={!hasData || Boolean(exporting)}
+          onClick={handleExportExcel}
+          className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 transition"
+        >
+          {exporting === 'xlsx' ? (
+            <Loader2 size={14} className="animate-spin" />
+          ) : (
+            <FileSpreadsheet size={14} className="text-emerald-300" />
+          )}
+          Excel
+        </button>
+        <button
+          type="button"
+          disabled={!hasData || Boolean(exporting)}
+          onClick={handleExportPdf}
+          className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 transition"
+        >
+          {exporting === 'pdf' ? (
+            <Loader2 size={14} className="animate-spin" />
+          ) : (
+            <FileText size={14} className="text-rose-300" />
+          )}
+          PDF
+        </button>
+      </div>
     );
-    const headers = rows[0]?.dimension_value !== undefined ? [[dimLabel, metLabel]] : [[metLabel]];
-
-    autoTable(doc, {
-      startY: 45,
-      head: headers,
-      body: tableRows,
-      headStyles: { fillColor: [11, 46, 89] },
-      alternateRowStyles: { fillColor: [244, 246, 249] },
-    });
-    doc.save(`SBB-VERI_${reportName || 'rapor'}.pdf`);
-  };
-
-  if (!reportId) return null;
+  }
 
   return (
-    <div className="flex items-center gap-1">
+    <div className="relative" ref={menuRef}>
       <button
-        onClick={() => handleServerExport('csv')}
-        title="CSV Olarak İndir"
-        className="px-2 py-1 text-xs bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded flex items-center gap-1 text-slate-700 font-medium transition"
+        type="button"
+        onClick={() => setOpen((prev) => !prev)}
+        title="Seçenekler"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        className={`p-1.5 rounded-lg transition ${
+          open
+            ? 'bg-[#0B2E59] text-white'
+            : 'text-slate-400 hover:bg-slate-100 hover:text-[#0B2E59]'
+        }`}
       >
-        <Download size={12} /> CSV
+        <MoreVertical size={16} />
       </button>
-      <button
-        onClick={() => handleServerExport('xlsx')}
-        title="Excel Olarak İndir"
-        className="px-2 py-1 text-xs bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded flex items-center gap-1 text-[#0066B2] font-medium transition"
-      >
-        <FileSpreadsheet size={12} /> Excel
-      </button>
-      <button
-        onClick={handlePdfExport}
-        title="Antetli PDF İndir"
-        className="px-2 py-1 text-xs bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded flex items-center gap-1 text-[#C8102E] font-medium transition"
-      >
-        <FileText size={12} /> PDF
-      </button>
+
+      {open && (
+        <div
+          role="menu"
+          className="absolute right-0 mt-1.5 w-52 bg-white rounded-xl shadow-lg border border-slate-200 py-1.5 z-30"
+        >
+          {onExpand && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onExpand();
+              }}
+              className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-[#0B2E59] flex items-center gap-2.5 transition"
+            >
+              <Expand size={14} className="text-[#0066B2]" />
+              <span>Tam Ekran Brifing</span>
+            </button>
+          )}
+
+          {canToggleTable && onToggleTable && (
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!hasData}
+              onClick={() => {
+                setOpen(false);
+                onToggleTable();
+              }}
+              className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-[#0B2E59] disabled:opacity-40 flex items-center gap-2.5 transition"
+            >
+              {isTableView ? (
+                <>
+                  <BarChart3 size={14} className="text-[#0066B2]" />
+                  <span>Grafik Görünümüne Dön</span>
+                </>
+              ) : (
+                <>
+                  <Table2 size={14} className="text-[#0066B2]" />
+                  <span>Veriyi Tablo Olarak Göster</span>
+                </>
+              )}
+            </button>
+          )}
+
+          {(onExpand || (canToggleTable && onToggleTable)) && (
+            <div className="my-1 border-t border-slate-100" />
+          )}
+
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!hasData || Boolean(exporting)}
+            onClick={handleExportExcel}
+            className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-[#0B2E59] disabled:opacity-40 flex items-center gap-2.5 transition"
+          >
+            {exporting === 'xlsx' ? (
+              <Loader2 size={14} className="animate-spin text-emerald-600" />
+            ) : (
+              <FileSpreadsheet size={14} className="text-emerald-600" />
+            )}
+            <span>Excel İndir (.xlsx)</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!hasData || Boolean(exporting)}
+            onClick={handleExportPdf}
+            className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-[#0B2E59] disabled:opacity-40 flex items-center gap-2.5 transition"
+          >
+            {exporting === 'pdf' ? (
+              <Loader2 size={14} className="animate-spin text-[#C8102E]" />
+            ) : (
+              <FileText size={14} className="text-[#C8102E]" />
+            )}
+            <span>PDF İndir (.pdf)</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }
 
-export default function ChartRenderer({ chartType, data }) {
+export default function ChartRenderer({ chartType, data, forceTable = false }) {
   if (!data || !data.rows) {
     return <div className="h-56 flex items-center justify-center text-slate-400 text-sm">Veri yükleniyor...</div>;
   }
@@ -115,41 +417,142 @@ export default function ChartRenderer({ chartType, data }) {
     return <div className="h-56 flex items-center justify-center text-slate-400 text-sm">Seçili kriterlere uygun kayıt bulunamadı.</div>;
   }
 
-  if (chartType === 'kpi') {
+  const effectiveType = forceTable ? 'table' : chartType;
+  const metricTitle = formatMetricLabel(data.metric_label);
+  const dimensionTitle = formatFieldLabel(data.dimension_label) || 'Kategori';
+
+  if (effectiveType === 'kpi') {
     const val = rows[0]?.metric_value ?? 0;
+    const kpi = data.kpi_meta || {};
+    const lowerIsBetter = kpi.direction === 'lower_is_better';
+
+    const hasDelta = kpi.compare_period && kpi.delta_value !== null && kpi.delta_value !== undefined;
+    const deltaVal = kpi.delta_value ?? 0;
+    const isNeutral = deltaVal === 0;
+    const isPositiveOutcome = lowerIsBetter ? deltaVal < 0 : deltaVal > 0;
+
+    const deltaBadgeClass = isNeutral
+      ? 'bg-slate-100 text-slate-600 border-slate-200'
+      : isPositiveOutcome
+      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+      : 'bg-red-50 text-[#C8102E] border-red-200';
+
+    const hasTarget = kpi.target !== null && kpi.target !== undefined;
+    const progressPct = kpi.target_progress_pct;
+    const barWidth = progressPct !== null && progressPct !== undefined
+      ? Math.min(Math.max(progressPct, 0), 100)
+      : 0;
+
+    let progressBarColor = 'bg-[#0066B2]';
+    let progressTextColor = 'text-[#0B2E59]';
+    if (hasTarget) {
+      if (kpi.target_met) {
+        progressBarColor = 'bg-emerald-600';
+        progressTextColor = 'text-emerald-700';
+      } else if (lowerIsBetter) {
+        progressBarColor = 'bg-[#C8102E]';
+        progressTextColor = 'text-[#C8102E]';
+      } else if (progressPct !== null && progressPct < 50) {
+        progressBarColor = 'bg-amber-500';
+        progressTextColor = 'text-amber-700';
+      }
+    }
+
     return (
-      <div className="h-48 flex flex-col items-center justify-center bg-gradient-to-br from-[#F8FAFC] via-white to-[#EFF6FF] rounded-xl border border-slate-200 border-l-4 border-l-[#0B2E59] p-6 relative overflow-hidden">
-        <div className="flex items-center gap-1.5 text-xs uppercase tracking-wider text-[#0066B2] font-bold mb-2">
-          <TrendingUp size={15} />
-          <span>{data.metric_label}</span>
+      <div className="min-h-[12rem] flex flex-col items-center justify-center bg-gradient-to-b from-slate-50/80 to-white rounded-xl border border-slate-100 px-6 py-5">
+        <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-sky-50 text-xs text-[#0066B2] font-semibold mb-2.5">
+          <TrendingUp size={13} />
+          <span>{metricTitle}</span>
         </div>
-        <span className="text-4xl sm:text-5xl font-extrabold text-[#0B2E59] tracking-tight">
-          {typeof val === 'number' ? val.toLocaleString('tr-TR', { maximumFractionDigits: 2 }) : val}
-        </span>
-        <span className="mt-2 text-[11px] text-slate-400 font-medium">Kurumsal Performans Göstergesi</span>
+
+        <div className="flex items-baseline justify-center gap-1.5 flex-wrap">
+          <span className="text-4xl sm:text-5xl font-extrabold text-[#0B2E59] tracking-tight tabular-nums">
+            {formatTrNumber(val)}
+          </span>
+          {kpi.unit && (
+            <span className="text-lg sm:text-xl font-bold text-slate-500">
+              {kpi.unit}
+            </span>
+          )}
+        </div>
+
+        {hasDelta && (
+          <div className="mt-3 flex flex-col items-center gap-1">
+            <div className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-xs font-semibold ${deltaBadgeClass}`}>
+              {isNeutral ? (
+                <Minus size={13} />
+              ) : deltaVal > 0 ? (
+                <ArrowUpRight size={14} />
+              ) : (
+                <ArrowDownRight size={14} />
+              )}
+              <span>
+                {kpi.delta_pct !== null && kpi.delta_pct !== undefined
+                  ? `${kpi.delta_pct > 0 ? '+' : ''}${kpi.delta_pct.toLocaleString('tr-TR')}%`
+                  : `${deltaVal > 0 ? '+' : ''}${formatTrNumber(deltaVal)}`}
+              </span>
+              <span className="font-normal opacity-80">önceki döneme göre</span>
+            </div>
+            <span className="text-[11px] text-slate-500">
+              Önceki: <strong className="text-slate-700">{formatTrNumber(kpi.previous_value)}{kpi.unit ? ` ${kpi.unit}` : ''}</strong>
+              {kpi.prev_period_label ? ` (${kpi.prev_period_label})` : ''}
+            </span>
+          </div>
+        )}
+
+        {kpi.compare_period && !hasDelta && kpi.comparison_note && (
+          <div className="mt-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 text-[11px] text-slate-500">
+            <Calendar size={12} className="text-[#0066B2] shrink-0" />
+            <span>{kpi.comparison_note}</span>
+          </div>
+        )}
+
+        {hasTarget && (
+          <div className="w-full max-w-xs mt-4 pt-3 border-t border-slate-100 space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="inline-flex items-center gap-1 text-slate-500 font-medium">
+                <Target size={12} className="text-[#0066B2]" />
+                Hedef: <strong className="text-slate-700">{formatTrNumber(kpi.target)}{kpi.unit ? ` ${kpi.unit}` : ''}</strong>
+              </span>
+              {progressPct !== null && progressPct !== undefined && (
+                <span className={`font-bold tabular-nums ${progressTextColor}`}>
+                  %{progressPct.toLocaleString('tr-TR')}
+                </span>
+              )}
+            </div>
+            <div className="h-2 w-full bg-slate-200/80 rounded-full overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-500 ${progressBarColor}`}
+                style={{ width: `${barWidth}%` }}
+              />
+            </div>
+          </div>
+        )}
       </div>
     );
   }
 
-  if (chartType === 'table') {
+  if (effectiveType === 'table') {
     const hasDim = rows[0]?.dimension_value !== undefined;
     return (
-      <div className="max-h-64 overflow-auto border border-slate-200 rounded-lg">
+      <div className="max-h-64 overflow-auto border border-slate-200/80 rounded-lg">
         <table className="w-full text-sm text-left">
           <thead className="bg-[#0B2E59] text-white sticky top-0 text-xs uppercase tracking-wider">
             <tr>
-              {hasDim && <th className="px-3.5 py-2.5 font-semibold">{data.dimension_label}</th>}
-              <th className="px-3.5 py-2.5 text-right font-semibold">{data.metric_label}</th>
+              {hasDim && <th className="px-3.5 py-2.5 font-semibold">{dimensionTitle}</th>}
+              <th className="px-3.5 py-2.5 text-right font-semibold">{metricTitle}</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-200">
+          <tbody className="divide-y divide-slate-100">
             {rows.map((r, i) => (
-              <tr key={i} className="odd:bg-white even:bg-slate-50/70 hover:bg-sky-50/60 transition">
-                {hasDim && <td className="px-3.5 py-2 font-medium text-slate-800">{String(r.dimension_value)}</td>}
+              <tr key={i} className="odd:bg-white even:bg-slate-50/60 hover:bg-sky-50/60 transition">
+                {hasDim && (
+                  <td className="px-3.5 py-2 font-medium text-slate-800">
+                    {formatDimensionValue(r.dimension_value, true)}
+                  </td>
+                )}
                 <td className="px-3.5 py-2 text-right font-mono font-semibold text-[#0B2E59]">
-                  {typeof r.metric_value === 'number'
-                    ? r.metric_value.toLocaleString('tr-TR', { maximumFractionDigits: 2 })
-                    : r.metric_value}
+                  {formatTrNumber(r.metric_value)}
                 </td>
               </tr>
             ))}
@@ -159,41 +562,62 @@ export default function ChartRenderer({ chartType, data }) {
     );
   }
 
-  if (chartType === 'bar') {
+  const needsAngledLabels = rows.length > 7;
+  const xAxisInterval = rows.length <= 15 ? 0 : 'preserveStartEnd';
+
+  if (effectiveType === 'bar') {
     return (
-      <div className="h-64 w-full">
+      <div className="h-72 w-full">
         <ResponsiveContainer width="100%" height="100%">
-          <BarChart data={rows}>
+          <BarChart data={rows} margin={{ top: 8, right: 12, left: 4, bottom: needsAngledLabels ? 20 : 6 }}>
             <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-            <XAxis dataKey="dimension_value" tick={{ fontSize: 12, fill: '#475569' }} />
-            <YAxis tick={{ fontSize: 12, fill: '#475569' }} />
-            <Tooltip
-              contentStyle={{ borderRadius: '8px', borderColor: '#CBD5E1' }}
-              formatter={(v) => Number(v).toLocaleString('tr-TR')}
+            <XAxis
+              dataKey="dimension_value"
+              interval={xAxisInterval}
+              tickFormatter={formatXAxisTick}
+              angle={needsAngledLabels ? -30 : 0}
+              textAnchor={needsAngledLabels ? 'end' : 'middle'}
+              height={needsAngledLabels ? 54 : 30}
+              tick={{ fontSize: 11, fill: '#475569' }}
             />
-            <Bar dataKey="metric_value" name={data.metric_label} fill="#0B2E59" radius={[4, 4, 0, 0]} />
+            <YAxis tickFormatter={formatYAxisTick} tick={{ fontSize: 11, fill: '#475569' }} />
+            <Tooltip
+              contentStyle={{ borderRadius: '8px', borderColor: '#CBD5E1', fontSize: '12px' }}
+              labelFormatter={(label) => formatDimensionValue(label, true)}
+              formatter={(v) => [Number(v).toLocaleString('tr-TR'), metricTitle]}
+            />
+            <Bar dataKey="metric_value" name={metricTitle} fill="#0B2E59" radius={[4, 4, 0, 0]} maxBarSize={48} />
           </BarChart>
         </ResponsiveContainer>
       </div>
     );
   }
 
-  if (chartType === 'line') {
+  if (effectiveType === 'line') {
     return (
-      <div className="h-64 w-full">
+      <div className="h-72 w-full">
         <ResponsiveContainer width="100%" height="100%">
-          <LineChart data={rows}>
+          <LineChart data={rows} margin={{ top: 8, right: 12, left: 4, bottom: needsAngledLabels ? 20 : 6 }}>
             <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-            <XAxis dataKey="dimension_value" tick={{ fontSize: 12, fill: '#475569' }} />
-            <YAxis tick={{ fontSize: 12, fill: '#475569' }} />
+            <XAxis
+              dataKey="dimension_value"
+              interval={xAxisInterval}
+              tickFormatter={formatXAxisTick}
+              angle={needsAngledLabels ? -30 : 0}
+              textAnchor={needsAngledLabels ? 'end' : 'middle'}
+              height={needsAngledLabels ? 54 : 30}
+              tick={{ fontSize: 11, fill: '#475569' }}
+            />
+            <YAxis tickFormatter={formatYAxisTick} tick={{ fontSize: 11, fill: '#475569' }} />
             <Tooltip
-              contentStyle={{ borderRadius: '8px', borderColor: '#CBD5E1' }}
-              formatter={(v) => Number(v).toLocaleString('tr-TR')}
+              contentStyle={{ borderRadius: '8px', borderColor: '#CBD5E1', fontSize: '12px' }}
+              labelFormatter={(label) => formatDimensionValue(label, true)}
+              formatter={(v) => [Number(v).toLocaleString('tr-TR'), metricTitle]}
             />
             <Line
               type="monotone"
               dataKey="metric_value"
-              name={data.metric_label}
+              name={metricTitle}
               stroke="#0066B2"
               strokeWidth={3}
               dot={{ r: 4, fill: '#0B2E59', strokeWidth: 2, stroke: '#fff' }}
@@ -205,9 +629,9 @@ export default function ChartRenderer({ chartType, data }) {
     );
   }
 
-  if (chartType === 'pie') {
+  if (effectiveType === 'pie') {
     return (
-      <div className="h-64 w-full">
+      <div className="h-72 w-full">
         <ResponsiveContainer width="100%" height="100%">
           <PieChart>
             <Pie
@@ -216,15 +640,19 @@ export default function ChartRenderer({ chartType, data }) {
               nameKey="dimension_value"
               cx="50%"
               cy="50%"
-              outerRadius={82}
-              label={({ dimension_value, percent }) => `${dimension_value} (${(percent * 100).toFixed(0)}%)`}
+              outerRadius={86}
+              label={({ dimension_value, percent }) =>
+                `${formatDimensionValue(dimension_value, false)} (${(percent * 100).toFixed(0)}%)`
+              }
             >
               {rows.map((_, index) => (
                 <Cell key={`cell-${index}`} fill={SBB_COLORS[index % SBB_COLORS.length]} />
               ))}
             </Pie>
-            <Tooltip formatter={(v) => Number(v).toLocaleString('tr-TR')} />
-            <Legend />
+            <Tooltip
+              formatter={(v, name) => [Number(v).toLocaleString('tr-TR'), formatDimensionValue(name, true)]}
+            />
+            <Legend formatter={(val) => formatDimensionValue(val, false)} />
           </PieChart>
         </ResponsiveContainer>
       </div>

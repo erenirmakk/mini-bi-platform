@@ -53,6 +53,111 @@ def _serialize_row_value(val: Any) -> Any:
     return val
 
 
+def _parse_iso_date(raw_val: Any) -> Optional[dt.date]:
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, dt.datetime):
+        return raw_val.date()
+    if isinstance(raw_val, dt.date):
+        return raw_val
+    text_val = str(raw_val).strip()
+    if not text_val:
+        return None
+    try:
+        return dt.date.fromisoformat(text_val[:10])
+    except ValueError:
+        return None
+
+
+def _build_where_clause(
+    filters: list[FilterCondition],
+    col_types: dict[str, str],
+) -> tuple[str, list[Any]]:
+    where_clauses: list[str] = []
+    params: list[Any] = []
+
+    for flt in filters:
+        if flt.column not in col_types:
+            raise ValueError(f"Geçersiz filtre sütunu: {flt.column}")
+        col_type = col_types[flt.column]
+        safe_col = f'"{flt.column}"'
+
+        if flt.operator == "between":
+            if flt.value is None or flt.value_end is None:
+                raise ValueError("Aralık (between) filtresi için iki değer gereklidir.")
+            p1 = _coerce_param_value(flt.value, col_type)
+            p2 = _coerce_param_value(flt.value_end, col_type)
+            params.extend([p1, p2])
+            where_clauses.append(f"{safe_col} BETWEEN ${len(params) - 1} AND ${len(params)}")
+        else:
+            if flt.operator not in ALLOWED_OPS:
+                raise ValueError(f"Geçersiz filtre operatörü: {flt.operator}")
+            p1 = _coerce_param_value(flt.value, col_type)
+            params.append(p1)
+            where_clauses.append(f"{safe_col} {ALLOWED_OPS[flt.operator]} ${len(params)}")
+
+    where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+    return where_sql, params
+
+
+def _resolve_previous_period_filters(
+    config: QueryConfig,
+    global_date_from: Optional[str],
+    global_date_to: Optional[str],
+) -> tuple[Optional[list[FilterCondition]], Optional[str], Optional[str]]:
+    """
+    Önceki dönem kıyaslaması için (önceki_filtreler, dönem_etiketi, bilgi_notu) döner.
+    Aktif tarih aralığı yoksa kıyaslama yapılmaz ve kullanıcıya açıklayıcı not döner.
+    """
+    if not config.date_column:
+        return None, None, "Kıyaslama için raporda tarih sütunu tanımlanmalıdır."
+
+    base_filters = list(config.filters)
+    d_start: Optional[dt.date] = None
+    d_end: Optional[dt.date] = None
+
+    if global_date_from or global_date_to:
+        d_start = _parse_iso_date(global_date_from)
+        d_end = _parse_iso_date(global_date_to) or dt.date.today()
+        if not d_start:
+            return None, None, "Önceki dönem hesabı için başlangıç tarihi gereklidir."
+    else:
+        # Panel tarih filtresi yoksa rapora eklenmiş 'between' tarih filtresi var mı kontrol et
+        between_idx = next(
+            (
+                idx
+                for idx, f in enumerate(base_filters)
+                if f.column == config.date_column and f.operator == "between"
+            ),
+            None,
+        )
+        if between_idx is None:
+            return None, None, "Panelden tarih aralığı seçildiğinde önceki dönemle kıyaslanır."
+        target_flt = base_filters.pop(between_idx)
+        d_start = _parse_iso_date(target_flt.value)
+        d_end = _parse_iso_date(target_flt.value_end)
+        if not d_start or not d_end:
+            return None, None, "Tarih filtresi geçerli ISO tarih formatında olmalıdır."
+
+    if d_end < d_start:
+        return None, None, "Geçersiz tarih aralığı."
+
+    span_days = (d_end - d_start).days + 1
+    prev_end = d_start - dt.timedelta(days=1)
+    prev_start = prev_end - dt.timedelta(days=span_days - 1)
+
+    prev_filters = base_filters + [
+        FilterCondition(
+            column=config.date_column,
+            operator="between",
+            value=prev_start.isoformat(),
+            value_end=prev_end.isoformat(),
+        )
+    ]
+    label = f"{prev_start.strftime('%d.%m.%Y')} - {prev_end.strftime('%d.%m.%Y')}"
+    return prev_filters, label, None
+
+
 def build_cache_key(
     datasource_id: int,
     config: QueryConfig,
@@ -121,6 +226,8 @@ async def execute_dynamic_query(
 
     if config.dimension_column and config.dimension_column not in col_types:
         raise ValueError(f"Geçersiz boyut sütunu: {config.dimension_column}")
+    if config.date_column and config.date_column not in col_types:
+        raise ValueError(f"Geçersiz tarih sütunu: {config.date_column}")
 
     # 3. Güvenli SQL parçalarını oluştur
     safe_schema = f'"{config.schema_name}"'
@@ -136,15 +243,9 @@ async def execute_dynamic_query(
         group_by_clause = ""
 
     # 4. Parametreli WHERE koşulları ($1, $2, ...)
-    where_clauses: list[str] = []
-    params: list[Any] = []
-
     effective_filters: list[FilterCondition] = list(config.filters)
 
-    # Dashboard genel tarih filtresi varsa ve raporda date_column tanımlıysa ekle
     if config.date_column and (global_date_from or global_date_to):
-        if config.date_column not in col_types:
-            raise ValueError(f"Geçersiz tarih sütunu: {config.date_column}")
         if global_date_from and global_date_to:
             effective_filters.append(
                 FilterCondition(
@@ -163,27 +264,7 @@ async def execute_dynamic_query(
                 FilterCondition(column=config.date_column, operator="lte", value=global_date_to)
             )
 
-    for flt in effective_filters:
-        if flt.column not in col_types:
-            raise ValueError(f"Geçersiz filtre sütunu: {flt.column}")
-        col_type = col_types[flt.column]
-        safe_col = f'"{flt.column}"'
-
-        if flt.operator == "between":
-            if flt.value is None or flt.value_end is None:
-                raise ValueError("Aralık (between) filtresi için iki değer gereklidir.")
-            p1 = _coerce_param_value(flt.value, col_type)
-            p2 = _coerce_param_value(flt.value_end, col_type)
-            params.extend([p1, p2])
-            where_clauses.append(f"{safe_col} BETWEEN ${len(params) - 1} AND ${len(params)}")
-        else:
-            if flt.operator not in ALLOWED_OPS:
-                raise ValueError(f"Geçersiz filtre operatörü: {flt.operator}")
-            p1 = _coerce_param_value(flt.value, col_type)
-            params.append(p1)
-            where_clauses.append(f"{safe_col} {ALLOWED_OPS[flt.operator]} ${len(params)}")
-
-    where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+    where_sql, params = _build_where_clause(effective_filters, col_types)
 
     # 5. Sıralama (ORDER BY) doğrulaması
     order_sql = ""
@@ -201,10 +282,31 @@ async def execute_dynamic_query(
     limit_sql = f"LIMIT {int(config.limit)}" if config.dimension_column else ""
     final_sql = f"{select_clause} FROM {safe_schema}.{safe_table} {where_sql} {group_by_clause} {order_sql} {limit_sql}".strip()
 
-    # 6. Salt-okunur veritabanı bağlantısı üzerinden sorguyu çalıştır
+    # Önceki dönem KPI sorgusunu hazırla (yalnızca boyutsuz KPI sorgularında)
+    prev_sql: Optional[str] = None
+    prev_params: list[Any] = []
+    prev_period_label: Optional[str] = None
+    comparison_note: Optional[str] = None
+
+    if not config.dimension_column and config.kpi_compare_period:
+        prev_filters, prev_period_label, comparison_note = _resolve_previous_period_filters(
+            config, global_date_from, global_date_to
+        )
+        if prev_filters is not None:
+            prev_where_sql, prev_params = _build_where_clause(prev_filters, col_types)
+            prev_sql = f"SELECT {agg_expr} FROM {safe_schema}.{safe_table} {prev_where_sql}".strip()
+
+    # 6. Salt-okunur veritabanı bağlantısı üzerinden sorguları tek bağlantıda çalıştır
+    prev_value: Optional[float] = None
     conn = await asyncpg.connect(dsn=target_info["dsn"], timeout=10)
     try:
         records = await conn.fetch(final_sql, *params)
+        if prev_sql:
+            prev_rec = await conn.fetchrow(prev_sql, *prev_params)
+            if prev_rec is not None and prev_rec["metric_value"] is not None:
+                prev_value = float(_serialize_row_value(prev_rec["metric_value"]))
+            else:
+                prev_value = 0.0
     finally:
         await conn.close()
 
@@ -213,7 +315,7 @@ async def execute_dynamic_query(
         for rec in records
     ]
 
-    result_payload = {
+    result_payload: dict[str, Any] = {
         "rows": rows,
         "row_count": len(rows),
         "dimension_label": config.dimension_column,
@@ -221,6 +323,45 @@ async def execute_dynamic_query(
         "cached": False,
         "execution_ms": round((time.perf_counter() - start_time) * 1000, 2),
     }
+
+    # 7. KPI hedef ve önceki dönem meta verilerini hesapla
+    if not config.dimension_column and (
+        config.kpi_target is not None or config.kpi_unit or config.kpi_compare_period
+    ):
+        raw_curr = rows[0].get("metric_value") if rows else None
+        curr_val = float(raw_curr) if raw_curr is not None else 0.0
+
+        target_progress_pct: Optional[float] = None
+        target_met: Optional[bool] = None
+        if config.kpi_target is not None:
+            if config.kpi_target != 0:
+                target_progress_pct = round((curr_val / config.kpi_target) * 100, 1)
+            target_met = (
+                curr_val <= config.kpi_target
+                if config.kpi_direction == "lower_is_better"
+                else curr_val >= config.kpi_target
+            )
+
+        delta_value: Optional[float] = None
+        delta_pct: Optional[float] = None
+        if prev_value is not None:
+            delta_value = round(curr_val - prev_value, 2)
+            if prev_value != 0:
+                delta_pct = round(((curr_val - prev_value) / abs(prev_value)) * 100, 1)
+
+        result_payload["kpi_meta"] = {
+            "target": config.kpi_target,
+            "unit": config.kpi_unit,
+            "direction": config.kpi_direction,
+            "compare_period": config.kpi_compare_period,
+            "target_progress_pct": target_progress_pct,
+            "target_met": target_met,
+            "previous_value": prev_value,
+            "delta_value": delta_value,
+            "delta_pct": delta_pct,
+            "prev_period_label": prev_period_label,
+            "comparison_note": comparison_note,
+        }
 
     # Sonucu Redis önbelleğine yaz
     await redis_client.setex(cache_key, CACHE_TTL_SECONDS, json.dumps(result_payload, default=str))

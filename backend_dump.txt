@@ -1,0 +1,3021 @@
+
+===== FILE: docker-compose.yml =====
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: minibi_postgres
+    environment:
+      POSTGRES_USER: bi_admin
+      POSTGRES_PASSWORD: bi_admin_password
+      POSTGRES_DB: minibi_db
+    ports:
+      - "5433:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./backend/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bi_admin -d minibi_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: minibi_redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build: ./backend
+    container_name: minibi_backend
+    ports:
+      - "18000:8000"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://bi_admin:bi_admin_password@db:5432/minibi_db
+      READONLY_DATABASE_URL: postgresql://bi_readonly:readonly_pass@db:5432/minibi_db
+      SYNC_DATABASE_URL: postgresql://bi_admin:bi_admin_password@db:5432/minibi_db
+      REDIS_URL: redis://redis:6379/0
+      SECRET_KEY: super-secret-jwt-key-change-in-production
+      FERNET_KEY: ZmVybmV0X2tleV9mb3JfbWluaV9iaV9wcm9qZWN0XzE=
+    volumes:
+      - ./backend:/app
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  frontend:
+    build: ./frontend
+    container_name: minibi_frontend
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    depends_on:
+      - backend
+
+volumes:
+  pg_data:
+===== FILE: backend/requirements.txt =====
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.6
+sqlalchemy[asyncio]>=2.0.35
+asyncpg>=0.30.0
+psycopg2-binary>=2.9.10
+redis>=5.0.8
+pydantic>=2.10.0
+pydantic-settings>=2.6.0
+python-jose[cryptography]==3.3.0
+passlib[bcrypt]==1.7.4
+bcrypt==4.0.1
+cryptography>=43.0.1
+python-multipart>=0.0.9
+pandas>=2.2.3
+openpyxl>=3.1.5
+httpx>=0.27.2
+psycopg2-binary>=2.9.9
+psycopg[binary]>=3.2.0
+===== FILE: backend/init.sql =====
+-- Dış kaynaklardan (CSV, Excel, REST API) ve kurumsal modüllerden aktarılan tablolar için izole şema
+CREATE SCHEMA IF NOT EXISTS imported_data;
+
+-- Dinamik rapor sorgularının kullanacağı salt-okunur (READ-ONLY) kullanıcı
+DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'bi_readonly') THEN CREATE ROLE bi_readonly LOGIN PASSWORD 'readonly_pass'; END IF; END $$;
+
+GRANT CONNECT ON DATABASE minibi_db TO bi_readonly;
+GRANT USAGE ON SCHEMA imported_data TO bi_readonly;
+ALTER DEFAULT PRIVILEGES IN SCHEMA imported_data GRANT SELECT ON TABLES TO bi_readonly;
+
+-- ============================================================================
+-- 1. MALİ HİZMETLER: BÜTÇE VE HARCAMA GERÇEKLEŞMELERİ (2026)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS imported_data.butce_harcamalari (
+    id SERIAL PRIMARY KEY,
+    islem_tarihi DATE NOT NULL,
+    donem VARCHAR(7) NOT NULL,
+    daire_baskanligi VARCHAR(120) NOT NULL,
+    ilce VARCHAR(60) NOT NULL,
+    harcama_kalemi VARCHAR(100) NOT NULL,
+    planlanan_butce NUMERIC(14, 2) NOT NULL,
+    gerceklesen_harcama NUMERIC(14, 2) NOT NULL
+);
+
+INSERT INTO imported_data.butce_harcamalari
+(islem_tarihi, donem, daire_baskanligi, ilce, harcama_kalemi, planlanan_butce, gerceklesen_harcama) VALUES
+('2026-01-15', '2026-01', 'Fen İşleri Dairesi', 'İlkadım', 'Yol ve Asfalt Yatırımı', 42000000.00, 38500000.00),
+('2026-01-22', '2026-01', 'Ulaşım Dairesi', 'Atakum', 'Toplu Taşıma İşletme', 28000000.00, 26400000.00),
+('2026-01-28', '2026-01', 'Sosyal Hizmetler Dairesi', 'Canik', 'Sosyal Destek ve Yardım', 14500000.00, 13900000.00),
+('2026-02-10', '2026-02', 'Çevre Koruma Dairesi', 'Tekkeköy', 'Atık Yönetimi ve Geri Dönüşüm', 19000000.00, 17800000.00),
+('2026-02-18', '2026-02', 'Fen İşleri Dairesi', 'Bafra', 'Kırsal Yol Yapımı', 31000000.00, 29200000.00),
+('2026-02-25', '2026-02', 'Park ve Bahçeler Dairesi', 'Atakum', 'Sahil ve Yeşil Alan Bakımı', 12000000.00, 11100000.00),
+('2026-03-08', '2026-03', 'Fen İşleri Dairesi', 'Çarşamba', 'Köprü ve Kavşak Düzenleme', 36000000.00, 33400000.00),
+('2026-03-19', '2026-03', 'Bilgi İşlem Dairesi', 'İlkadım', 'Akıllı Şehir ve Altyapı', 16500000.00, 15200000.00),
+('2026-03-27', '2026-03', 'İtfaiye Dairesi', 'Terme', 'Araç ve Ekipman Yenileme', 18000000.00, 17400000.00),
+('2026-04-11', '2026-04', 'Ulaşım Dairesi', 'İlkadım', 'Akıllı Kavşak ve Sinyalizasyon', 24000000.00, 22900000.00),
+('2026-04-20', '2026-04', 'Sosyal Hizmetler Dairesi', 'Vezirköprü', 'Eğitim ve Gıda Desteği', 13000000.00, 12650000.00),
+('2026-04-28', '2026-04', 'Kültür ve Sosyal İşler Dairesi', 'İlkadım', 'Kültür Sanat ve Etkinlik', 9500000.00, 8900000.00),
+('2026-05-09', '2026-05', 'Fen İşleri Dairesi', 'Atakum', 'Bulvar ve Kaldırım Yenileme', 45000000.00, 43100000.00),
+('2026-05-19', '2026-05', 'Çevre Koruma Dairesi', 'Havza', 'Katı Atık Transfer İstasyonu', 17500000.00, 16200000.00),
+('2026-05-26', '2026-05', 'Park ve Bahçeler Dairesi', 'Canik', 'Mesire ve Çocuk Oyun Alanı', 11000000.00, 10400000.00),
+('2026-06-12', '2026-06', 'Ulaşım Dairesi', 'Tekkeköy', 'Raylı Sistem Bakım Onarım', 32000000.00, 30800000.00),
+('2026-06-21', '2026-06', 'Fen İşleri Dairesi', '19 Mayıs', 'Sahil Yolu ve Drenaj', 22000000.00, 20700000.00),
+('2026-07-08', '2026-07', 'Fen İşleri Dairesi', 'Kavak', 'Grup Yolu Sıcak Asfalt', 27000000.00, 25900000.00),
+('2026-07-19', '2026-07', 'Sosyal Hizmetler Dairesi', 'Bafra', 'Evde Bakım ve Sağlık Hizmeti', 15000000.00, 14400000.00),
+('2026-08-14', '2026-08', 'Çevre Koruma Dairesi', 'Alaçam', 'İklim Değişikliği ve Temizlik', 14000000.00, 13100000.00),
+('2026-08-24', '2026-08', 'Fen İşleri Dairesi', 'Ladik', 'Kırsal Mahalle Altyapı', 19500000.00, 18300000.00),
+('2026-09-10', '2026-09', 'Ulaşım Dairesi', 'İlkadım', 'Elektrikli Otobüs Şarj Altyapısı', 38000000.00, 36200000.00),
+('2026-09-22', '2026-09', 'Bilgi İşlem Dairesi', 'Atakum', 'Veri Merkezi ve Siber Güvenlik', 18500000.00, 17900000.00),
+('2026-10-12', '2026-10', 'Fen İşleri Dairesi', 'Canik', 'Heyelan Önleme ve İstinat Duvarı', 34000000.00, 32800000.00),
+('2026-10-25', '2026-10', 'Sosyal Hizmetler Dairesi', 'İlkadım', 'Öğrenci ve Aile Destek Paketi', 19000000.00, 18600000.00),
+('2026-11-11', '2026-11', 'İtfaiye Dairesi', 'Bafra', 'Bölge İtfaiye İstasyonu Güçlendirme', 21000000.00, 19800000.00),
+('2026-11-24', '2026-11', 'Fen İşleri Dairesi', 'Terme', 'Yağmur Suyu ve Yol Rehabilitasyonu', 29500000.00, 28100000.00),
+('2026-12-01', '2026-12', 'Ulaşım Dairesi', 'Çarşamba', 'İlçe Terminal ve Durak Modernizasyonu', 23000000.00, 21500000.00);
+
+-- ============================================================================
+-- 2. ÇÖZÜM MERKEZİ (ALO 153): VATANDAŞ TALEP VE ŞİKAYET TAKİBİ
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS imported_data.alo153_talepler (
+    id SERIAL PRIMARY KEY,
+    basvuru_tarihi DATE NOT NULL,
+    donem VARCHAR(7) NOT NULL,
+    ilce VARCHAR(60) NOT NULL,
+    daire_baskanligi VARCHAR(120) NOT NULL,
+    kategori VARCHAR(100) NOT NULL,
+    durum VARCHAR(40) NOT NULL,
+    talep_sayisi INTEGER NOT NULL,
+    cozum_suresi_saat NUMERIC(6, 2) NOT NULL,
+    memnuniyet_puani NUMERIC(4, 2) NOT NULL
+);
+
+INSERT INTO imported_data.alo153_talepler
+(basvuru_tarihi, donem, ilce, daire_baskanligi, kategori, durum, talep_sayisi, cozum_suresi_saat, memnuniyet_puani) VALUES
+('2026-01-18', '2026-01', 'İlkadım', 'Ulaşım Dairesi', 'Toplu Taşıma ve Sefer', 'Çözüldü', 420, 14.50, 4.30),
+('2026-01-25', '2026-01', 'Atakum', 'Fen İşleri Dairesi', 'Yol ve Asfalt Bakım', 'Çözüldü', 310, 36.00, 4.10),
+('2026-02-14', '2026-02', 'Canik', 'Çevre Koruma Dairesi', 'Temizlik ve Atık Toplama', 'Çözüldü', 265, 11.20, 4.55),
+('2026-02-22', '2026-02', 'Bafra', 'Fen İşleri Dairesi', 'Kırsal Yol Onarımı', 'Çözüldü', 240, 44.50, 3.95),
+('2026-03-11', '2026-03', 'Çarşamba', 'Sosyal Hizmetler Dairesi', 'Sosyal Yardım Başvurusu', 'Çözüldü', 285, 22.00, 4.65),
+('2026-03-24', '2026-03', 'İlkadım', 'Zabıta Dairesi', 'Denetim ve Gürültü', 'Çözüldü', 355, 8.40, 4.40),
+('2026-04-09', '2026-04', 'Atakum', 'Park ve Bahçeler Dairesi', 'Park ve Yeşil Alan', 'Çözüldü', 295, 19.50, 4.50),
+('2026-04-21', '2026-04', 'Tekkeköy', 'Çevre Koruma Dairesi', 'Hava ve Çevre Denetimi', 'İşlemde', 180, 28.00, 3.85),
+('2026-05-12', '2026-05', 'Terme', 'Fen İşleri Dairesi', 'Yol ve Asfalt Bakım', 'Çözüldü', 195, 38.20, 4.05),
+('2026-05-27', '2026-05', 'İlkadım', 'Sosyal Hizmetler Dairesi', 'Evde Bakım Talebi', 'Çözüldü', 390, 16.80, 4.75),
+('2026-06-15', '2026-06', 'Atakum', 'Ulaşım Dairesi', 'Tramvay ve Ring Saatleri', 'Çözüldü', 460, 12.60, 4.35),
+('2026-06-28', '2026-06', 'Vezirköprü', 'Fen İşleri Dairesi', 'Kırsal Yol Onarımı', 'İşlemde', 175, 48.00, 3.90),
+('2026-07-14', '2026-07', '19 Mayıs', 'Park ve Bahçeler Dairesi', 'Sahil Temizliği ve Bakım', 'Çözüldü', 210, 15.40, 4.60),
+('2026-07-29', '2026-07', 'Havza', 'Sosyal Hizmetler Dairesi', 'Sosyal Yardım Başvurusu', 'Çözüldü', 145, 24.00, 4.50),
+('2026-08-16', '2026-08', 'Bafra', 'Çevre Koruma Dairesi', 'Sokak Hayvanları ve Bakım', 'Çözüldü', 230, 18.00, 4.45),
+('2026-08-29', '2026-08', 'Canik', 'Ulaşım Dairesi', 'Durak ve Güzergah Talebi', 'İnceleniyor', 165, 31.50, 4.00),
+('2026-09-13', '2026-09', 'İlkadım', 'Fen İşleri Dairesi', 'Kaldırım ve Aydınlatma', 'Çözüldü', 380, 26.40, 4.25),
+('2026-09-26', '2026-09', 'Kavak', 'Fen İşleri Dairesi', 'Kırsal Yol Onarımı', 'Çözüldü', 130, 41.00, 4.10),
+('2026-10-10', '2026-10', 'Atakum', 'Zabıta Dairesi', 'Trafik ve İşgaliye', 'Çözüldü', 340, 9.20, 4.55),
+('2026-10-24', '2026-10', 'Çarşamba', 'Ulaşım Dairesi', 'İlçe Otobüs Seferleri', 'İşlemde', 225, 21.50, 4.15),
+('2026-11-12', '2026-11', 'İlkadım', 'Çevre Koruma Dairesi', 'Temizlik ve Atık Toplama', 'Çözüldü', 410, 10.50, 4.60),
+('2026-11-26', '2026-11', 'Tekkeköy', 'Fen İşleri Dairesi', 'Yağmur Suyu Izgara Bakımı', 'İnceleniyor', 190, 29.00, 4.05),
+('2026-12-02', '2026-12', 'Atakum', 'Ulaşım Dairesi', 'Toplu Taşıma ve Sefer', 'İşlemde', 275, 13.80, 4.30);
+
+-- ============================================================================
+-- 3. FEN İŞLERİ VE STRATEJİ: YATIRIM PROJELERİ TAKİBİ
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS imported_data.yatirim_projeleri (
+    id SERIAL PRIMARY KEY,
+    baslangic_tarihi DATE NOT NULL,
+    proje_adi VARCHAR(180) NOT NULL,
+    daire_baskanligi VARCHAR(120) NOT NULL,
+    ilce VARCHAR(60) NOT NULL,
+    proje_durumu VARCHAR(50) NOT NULL,
+    sozlesme_bedeli NUMERIC(14, 2) NOT NULL,
+    harcanan_tutar NUMERIC(14, 2) NOT NULL,
+    fiziki_gerceklesme_yuzde NUMERIC(5, 2) NOT NULL
+);
+
+INSERT INTO imported_data.yatirim_projeleri
+(baslangic_tarihi, proje_adi, daire_baskanligi, ilce, proje_durumu, sozlesme_bedeli, harcanan_tutar, fiziki_gerceklesme_yuzde) VALUES
+('2026-01-10', 'Atakum Batı Çevre Yolu Bağlantı Kavşağı', 'Fen İşleri Dairesi', 'Atakum', 'Devam Ediyor', 185000000.00, 129500000.00, 72.00),
+('2026-01-20', 'İlkadım Akıllı Ulaşım ve Trafik Kontrol Merkezi', 'Ulaşım Dairesi', 'İlkadım', 'Tamamlandı', 94000000.00, 91200000.00, 100.00),
+('2026-02-05', 'Canik Millet Bahçesi 2. Etap Rekreasyon', 'Park ve Bahçeler Dairesi', 'Canik', 'Devam Ediyor', 78000000.00, 52000000.00, 68.50),
+('2026-02-18', 'Bafra Tarımsal Ürün Lojistik ve Hal Kompleksi', 'Fen İşleri Dairesi', 'Bafra', 'Devam Ediyor', 142000000.00, 88000000.00, 64.00),
+('2026-03-04', 'Tekkeköy Katı Atık Ayrıştırma ve Enerji Tesisi', 'Çevre Koruma Dairesi', 'Tekkeköy', 'Devam Ediyor', 210000000.00, 151000000.00, 75.00),
+('2026-03-22', 'Çarşamba İlçe Terminali ve Aktarma Merkezi', 'Ulaşım Dairesi', 'Çarşamba', 'Tamamlandı', 66000000.00, 64800000.00, 100.00),
+('2026-04-15', 'Vezirköprü Kırsal Grup Yolları Sıcak Asfalt', 'Fen İşleri Dairesi', 'Vezirköprü', 'Devam Ediyor', 98000000.00, 71500000.00, 74.00),
+('2026-05-10', 'İlkadım Engelsiz Yaşam ve Sosyal Destek Merkezi', 'Sosyal Hizmetler Dairesi', 'İlkadım', 'Tamamlandı', 54000000.00, 52900000.00, 100.00),
+('2026-06-01', 'Terme Sahil Kıyı Tahkimat ve Yağmur Suyu Hattı', 'Fen İşleri Dairesi', 'Terme', 'Devam Ediyor', 84000000.00, 46200000.00, 56.00),
+('2026-07-12', 'Havza Termal Turizm Bölgesi Çevre Düzenlemesi', 'Park ve Bahçeler Dairesi', 'Havza', 'İhale Aşamasında', 62000000.00, 8500000.00, 15.00),
+('2026-08-20', '19 Mayıs Gençlik ve Bilim Merkezi', 'Kültür ve Sosyal İşler Dairesi', '19 Mayıs', 'Devam Ediyor', 73000000.00, 31000000.00, 44.00),
+('2026-09-15', 'Kavak - Ladik Kırsal Bağlantı Yolu Rehabilitasyonu', 'Fen İşleri Dairesi', 'Kavak', 'İhale Aşamasında', 89000000.00, 12000000.00, 18.00);
+
+-- ============================================================================
+-- 4. ULAŞIM DAİRESİ (SAMULAŞ): TOPLU TAŞIMA İSTATİSTİKLERİ
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS imported_data.ulasim_istatistikleri (
+    id SERIAL PRIMARY KEY,
+    tarih DATE NOT NULL,
+    donem VARCHAR(7) NOT NULL,
+    hat_turu VARCHAR(60) NOT NULL,
+    hat_adi VARCHAR(120) NOT NULL,
+    ilce VARCHAR(60) NOT NULL,
+    yolcu_sayisi INTEGER NOT NULL,
+    sefer_sayisi INTEGER NOT NULL,
+    doluluk_orani NUMERIC(5, 2) NOT NULL
+);
+
+INSERT INTO imported_data.ulasim_istatistikleri
+(tarih, donem, hat_turu, hat_adi, ilce, yolcu_sayisi, sefer_sayisi, doluluk_orani) VALUES
+('2026-01-31', '2026-01', 'Tramvay', 'OMÜ - Tekkeköy Raylı Sistem', 'İlkadım', 1840000, 9200, 78.50),
+('2026-01-31', '2026-01', 'Ekspres Hat', 'E1 Ekspres (Belediye Evleri - OMÜ)', 'Atakum', 415000, 3800, 74.20),
+('2026-02-28', '2026-02', 'Tramvay', 'OMÜ - Tekkeköy Raylı Sistem', 'Atakum', 1760000, 8600, 76.80),
+('2026-02-28', '2026-02', 'Ring Otobüs', 'R11 Atakum Ring', 'Atakum', 310000, 4100, 69.40),
+('2026-03-31', '2026-03', 'Tramvay', 'OMÜ - Tekkeköy Raylı Sistem', 'İlkadım', 2020000, 9500, 82.10),
+('2026-03-31', '2026-03', 'İlçe Otobüsü', 'Bafra - Samsun Merkez', 'Bafra', 195000, 1850, 71.00),
+('2026-04-30', '2026-04', 'Tramvay', 'OMÜ - Tekkeköy Raylı Sistem', 'Tekkeköy', 1980000, 9300, 80.40),
+('2026-04-30', '2026-04', 'Ekspres Hat', 'E4 Ekspres (Canik - Araştırma Hast.)', 'Canik', 385000, 3550, 75.60),
+('2026-05-31', '2026-05', 'Tramvay', 'OMÜ - Tekkeköy Raylı Sistem', 'Atakum', 2150000, 9700, 84.30),
+('2026-05-31', '2026-05', 'İlçe Otobüsü', 'Çarşamba - Samsun Merkez', 'Çarşamba', 218000, 1980, 73.50),
+('2026-06-30', '2026-06', 'Tramvay', 'OMÜ - Tekkeköy Raylı Sistem', 'İlkadım', 1920000, 9400, 77.90),
+('2026-06-30', '2026-06', 'Ring Otobüs', 'R22 Canik - İlkadım Ring', 'Canik', 295000, 3900, 68.20),
+('2026-07-31', '2026-07', 'Tramvay', 'OMÜ - Tekkeköy Raylı Sistem', 'Atakum', 1890000, 9500, 76.10),
+('2026-07-31', '2026-07', 'Ekspres Hat', 'E1 Ekspres (Belediye Evleri - OMÜ)', 'Atakum', 442000, 3950, 79.00),
+('2026-08-31', '2026-08', 'Tramvay', 'OMÜ - Tekkeköy Raylı Sistem', 'İlkadım', 1960000, 9600, 79.40),
+('2026-08-31', '2026-08', 'İlçe Otobüsü', '19 Mayıs - Samsun Sahil Hattı', '19 Mayıs', 174000, 1620, 72.80),
+('2026-09-30', '2026-09', 'Tramvay', 'OMÜ - Tekkeköy Raylı Sistem', 'Atakum', 2280000, 9900, 86.50),
+('2026-09-30', '2026-09', 'Ring Otobüs', 'R10 Kampüs - Körfez Ring', 'Atakum', 398000, 4400, 81.20),
+('2026-10-31', '2026-10', 'Tramvay', 'OMÜ - Tekkeköy Raylı Sistem', 'İlkadım', 2390000, 10100, 88.10),
+('2026-10-31', '2026-10', 'Ekspres Hat', 'E5 Ekspres (Tekkeköy - Meydan)', 'Tekkeköy', 468000, 4100, 82.40),
+('2026-11-30', '2026-11', 'Tramvay', 'OMÜ - Tekkeköy Raylı Sistem', 'İlkadım', 2310000, 9850, 85.70),
+('2026-11-30', '2026-11', 'İlçe Otobüsü', 'Terme - Samsun Merkez', 'Terme', 162000, 1520, 69.80);
+
+-- Oluşturulan tüm tablolar için salt-okunur kullanıcıya okuma yetkisi ver
+GRANT SELECT ON ALL TABLES IN SCHEMA imported_data TO bi_readonly;
+
+===== FILE: backend/app/config.py =====
+from pydantic_settings import BaseSettings
+
+class Settings(BaseSettings):
+    DATABASE_URL: str
+    READONLY_DATABASE_URL: str
+    SYNC_DATABASE_URL: str
+    REDIS_URL: str
+    SECRET_KEY: str
+    FERNET_KEY: str
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 480
+
+    class Config:
+        env_file = ".env"
+
+settings = Settings()
+===== FILE: backend/app/connectors.py =====
+import asyncio
+import html as html_lib
+import io
+import re
+import uuid
+import xml.etree.ElementTree as ET
+from abc import ABC, abstractmethod
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
+from typing import Any, Optional
+from urllib.parse import urljoin, urlparse
+
+import asyncpg
+import httpx
+import pandas as pd
+from sqlalchemy import create_engine, text
+
+from app.config import settings
+from app.database import redis_client
+from app.models import DataSource
+from app.security import decrypt_secret
+
+# Sync engine yalnızca pandas.to_sql ile imported_data şemasına yazma işlemleri için kullanılır
+sync_url = settings.SYNC_DATABASE_URL.replace("postgresql+psycopg://", "postgresql+psycopg2://")
+if sync_url.startswith("postgresql://"):
+    sync_url = sync_url.replace("postgresql://", "postgresql+psycopg2://", 1)
+
+sync_engine = create_engine(sync_url, pool_pre_ping=True)
+
+
+def sanitize_identifier(raw: str, prefix: str = "col") -> str:
+    """Tablo ve sütun adlarını güvenli PostgreSQL tanımlayıcılarına dönüştürür."""
+    cleaned = re.sub(r"[^a-zA-Z0-9_]", "_", str(raw).strip().lower())
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_")
+    if not cleaned or not cleaned[0].isalpha():
+        cleaned = f"{prefix}_{cleaned}"
+    return cleaned[:60]
+
+
+def normalize_pg_type(pg_data_type: str) -> str:
+    """PostgreSQL veri tiplerini rapor tasarımcısının anlayacağı 4 ana tipe indirger."""
+    dt = pg_data_type.lower()
+    if any(k in dt for k in ("int", "numeric", "decimal", "real", "double", "float", "money")):
+        return "number"
+    if any(k in dt for k in ("date", "time", "timestamp")):
+        return "date"
+    if "bool" in dt:
+        return "boolean"
+    return "text"
+
+
+async def invalidate_datasource_cache(datasource_id: int) -> None:
+    """Kaynak güncellendiğinde veya silindiğinde ilgili sorgu önbelleklerini temizler."""
+    pattern = f"query_cache:ds_{datasource_id}:*"
+    keys = [key async for key in redis_client.scan_iter(match=pattern)]
+    if keys:
+        await redis_client.delete(*keys)
+
+
+class BaseConnector(ABC):
+    """Tüm veri kaynakları için ortak soyut arayüz."""
+
+    def __init__(self, source_type: str, connection_meta: dict[str, Any], plain_secret: Optional[str] = None):
+        self.source_type = source_type
+        self.meta = connection_meta or {}
+        self.secret = plain_secret
+
+    @abstractmethod
+    async def test_connection(self) -> tuple[bool, str]:
+        """Bağlantının erişilebilir olduğunu doğrular."""
+        ...
+
+    @abstractmethod
+    async def discover_schema(self) -> list[dict[str, Any]]:
+        """Tabloları, sütunları ve normalize veri tiplerini otomatik keşfeder."""
+        ...
+
+    @abstractmethod
+    def get_query_target(self) -> dict[str, Any]:
+        """Dinamik sorgu motorunun kullanacağı bağlantı URL'si ve izinli şema bilgisini döner."""
+        ...
+
+
+class PostgresConnector(BaseConnector):
+    """Harici (veya dahili örnek) PostgreSQL veritabanı bağlayıcısı."""
+
+    def _build_dsn(self) -> str:
+        if self.meta.get("use_internal_sample"):
+            return settings.READONLY_DATABASE_URL
+
+        host = self.meta.get("host", "localhost")
+        port = int(self.meta.get("port", 5432))
+        dbname = self.meta.get("database", "")
+        user = self.meta.get("username", "")
+        password = self.secret or ""
+        return f"postgresql://{user}:{password}@{host}:{port}/{dbname}"
+
+    async def test_connection(self) -> tuple[bool, str]:
+        dsn = self._build_dsn()
+        try:
+            conn = await asyncpg.connect(dsn=dsn, timeout=5)
+            await conn.execute("SELECT 1")
+            await conn.close()
+            return True, "PostgreSQL bağlantısı başarılı."
+        except Exception as exc:
+            return False, f"PostgreSQL bağlantı hatası: {exc}"
+
+    async def discover_schema(self) -> list[dict[str, Any]]:
+        dsn = self._build_dsn()
+        target_schema = self.meta.get("schema")
+
+        conn = await asyncpg.connect(dsn=dsn, timeout=8)
+        try:
+            if target_schema:
+                rows = await conn.fetch(
+                    """
+                    SELECT table_schema, table_name, column_name, data_type
+                    FROM information_schema.columns
+                    WHERE table_schema = $1
+                    ORDER BY table_name, ordinal_position
+                    """,
+                    target_schema,
+                )
+            else:
+                rows = await conn.fetch(
+                    """
+                    SELECT table_schema, table_name, column_name, data_type
+                    FROM information_schema.columns
+                    WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+                    ORDER BY table_schema, table_name, ordinal_position
+                    """
+                )
+        finally:
+            await conn.close()
+
+        tables_map: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            full_name = f"{r['table_schema']}.{r['table_name']}"
+            if full_name not in tables_map:
+                tables_map[full_name] = {
+                    "schema_name": r["table_schema"],
+                    "table_name": r["table_name"],
+                    "full_name": full_name,
+                    "columns": [],
+                }
+            tables_map[full_name]["columns"].append(
+                {
+                    "name": r["column_name"],
+                    "raw_type": r["data_type"],
+                    "normalized_type": normalize_pg_type(r["data_type"]),
+                }
+            )
+        return list(tables_map.values())
+
+    def get_query_target(self) -> dict[str, Any]:
+        return {
+            "dsn": self._build_dsn(),
+            "allowed_schema": self.meta.get("schema"),
+        }
+
+
+class StagingTableConnector(BaseConnector):
+    """CSV/Excel, REST API ve Haber/Web kaynaklarının imported_data şemasındaki ortak temel sınıfı."""
+
+    async def _discover_single_staging_table(self, table_name: str) -> list[dict[str, Any]]:
+        conn = await asyncpg.connect(dsn=settings.READONLY_DATABASE_URL, timeout=5)
+        try:
+            rows = await conn.fetch(
+                """
+                SELECT table_schema, table_name, column_name, data_type
+                FROM information_schema.columns
+                WHERE table_schema = 'imported_data' AND table_name = $1
+                ORDER BY ordinal_position
+                """,
+                table_name,
+            )
+        finally:
+            await conn.close()
+
+        if not rows:
+            return []
+
+        return [
+            {
+                "schema_name": "imported_data",
+                "table_name": table_name,
+                "full_name": f"imported_data.{table_name}",
+                "columns": [
+                    {
+                        "name": r["column_name"],
+                        "raw_type": r["data_type"],
+                        "normalized_type": normalize_pg_type(r["data_type"]),
+                    }
+                    for r in rows
+                ],
+            }
+        ]
+
+    def get_query_target(self) -> dict[str, Any]:
+        return {
+            "dsn": settings.READONLY_DATABASE_URL,
+            "allowed_schema": "imported_data",
+            "restricted_table": self.meta.get("target_table"),
+        }
+
+
+def _write_dataframe_to_staging(df: pd.DataFrame, table_name: str) -> int:
+    """DataFrame sütunlarını temizler, tarih tiplerini algılar ve imported_data şemasına yazar."""
+    if df.empty:
+        raise ValueError("Aktarılacak veri seti boş.")
+
+    used_cols: set[str] = set()
+    clean_cols: list[str] = []
+    for idx, col in enumerate(df.columns):
+        base = sanitize_identifier(col, prefix=f"col_{idx}")
+        candidate = base
+        counter = 1
+        while candidate in used_cols:
+            candidate = f"{base}_{counter}"
+            counter += 1
+        used_cols.add(candidate)
+        clean_cols.append(candidate)
+    df.columns = clean_cols
+
+    for col in df.select_dtypes(include=["object"]).columns:
+        sample = df[col].dropna().astype(str).head(20)
+        if not sample.empty and sample.str.match(r"^\d{4}-\d{2}-\d{2}").all():
+            parsed = pd.to_datetime(df[col], errors="coerce")
+            if parsed.notna().sum() > 0:
+                df[col] = parsed
+
+    with sync_engine.begin() as conn:
+        df.to_sql(
+            name=table_name,
+            con=conn,
+            schema="imported_data",
+            if_exists="replace",
+            index=False,
+            method="multi",
+            chunksize=1000,
+        )
+    return len(df)
+
+
+class FileConnector(StagingTableConnector):
+    """CSV ve Excel (.xlsx, .xls) dosyalarını imported_data tablosuna dönüştüren bağlayıcı."""
+
+    async def test_connection(self) -> tuple[bool, str]:
+        table_name = self.meta.get("target_table")
+        if not table_name:
+            return False, "Hedef tablo tanımı eksik."
+        schema = await self._discover_single_staging_table(table_name)
+        if not schema:
+            return False, "Yüklenen dosya tablosu veritabanında bulunamadı."
+        return True, f"Dosya tablosu hazır ({len(schema[0]['columns'])} sütun)."
+
+    async def discover_schema(self) -> list[dict[str, Any]]:
+        table_name = self.meta.get("target_table", "")
+        return await self._discover_single_staging_table(table_name)
+
+    @staticmethod
+    async def ingest_file(file_bytes: bytes, filename: str, existing_table: Optional[str] = None) -> tuple[str, int]:
+        lower_name = filename.lower()
+
+        def _parse_and_load() -> tuple[str, int]:
+            if lower_name.endswith(".csv"):
+                df = pd.read_csv(io.BytesIO(file_bytes))
+            elif lower_name.endswith((".xlsx", ".xls")):
+                df = pd.read_excel(io.BytesIO(file_bytes))
+            else:
+                raise ValueError("Yalnızca .csv, .xlsx veya .xls dosyaları desteklenir.")
+
+            table_name = existing_table or f"file_{sanitize_identifier(filename.rsplit('.', 1)[0], 'tbl')}_{uuid.uuid4().hex[:6]}"
+            row_count = _write_dataframe_to_staging(df, table_name)
+            return table_name, row_count
+
+        return await asyncio.to_thread(_parse_and_load)
+
+
+class RestApiConnector(StagingTableConnector):
+    """Harici JSON REST API uç noktasından veri çekip imported_data tablosuna yazan bağlayıcı."""
+
+    def _build_headers(self) -> dict[str, str]:
+        headers = {"Accept": "application/json"}
+        if self.secret:
+            headers["Authorization"] = f"Bearer {self.secret}"
+        return headers
+
+    def _extract_records(self, payload: Any) -> list[dict[str, Any]]:
+        data_path = (self.meta.get("data_path") or "").strip()
+        current = payload
+        if data_path:
+            for key in data_path.split("."):
+                if isinstance(current, dict) and key in current:
+                    current = current[key]
+                else:
+                    raise ValueError(f"JSON yanıtında '{data_path}' yolu bulunamadı.")
+        if isinstance(current, list):
+            return current
+        if isinstance(current, dict):
+            for fallback_key in ("data", "items", "results", "records"):
+                if isinstance(current.get(fallback_key), list):
+                    return current[fallback_key]
+            return [current]
+        raise ValueError("API yanıtı tablo formatına dönüştürülebilir bir JSON listesi içermiyor.")
+
+    async def test_connection(self) -> tuple[bool, str]:
+        url = self.meta.get("url")
+        if not url:
+            return False, "API URL adresi belirtilmedi."
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.get(url, headers=self._build_headers())
+                resp.raise_for_status()
+                records = self._extract_records(resp.json())
+            return True, f"API bağlantısı başarılı ({len(records)} kayıt okundu)."
+        except Exception as exc:
+            return False, f"REST API hatası: {exc}"
+
+    async def sync_to_staging(self, existing_table: Optional[str] = None) -> tuple[str, int]:
+        url = self.meta.get("url")
+        if not url:
+            raise ValueError("API URL adresi belirtilmedi.")
+
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(url, headers=self._build_headers())
+            resp.raise_for_status()
+            records = self._extract_records(resp.json())
+
+        def _normalize_and_store() -> tuple[str, int]:
+            df = pd.json_normalize(records, sep="_")
+            for col in df.columns:
+                if df[col].apply(lambda v: isinstance(v, (list, dict))).any():
+                    df[col] = df[col].astype(str)
+            table_name = existing_table or f"api_{uuid.uuid4().hex[:8]}"
+            row_count = _write_dataframe_to_staging(df, table_name)
+            return table_name, row_count
+
+        return await asyncio.to_thread(_normalize_and_store)
+
+    async def discover_schema(self) -> list[dict[str, Any]]:
+        table_name = self.meta.get("target_table", "")
+        return await self._discover_single_staging_table(table_name)
+
+
+# --- Haber / Web İzleme Yardımcıları ---
+
+def _tr_lower(text_val: str) -> str:
+    """Türkçe karakter duyarlı küçük harf dönüşümü (İ->i, I->ı)."""
+    return (
+        str(text_val)
+        .replace("İ", "i")
+        .replace("I", "ı")
+        .replace("Ş", "ş")
+        .replace("Ğ", "ğ")
+        .replace("Ü", "ü")
+        .replace("Ö", "ö")
+        .replace("Ç", "ç")
+        .lower()
+    )
+
+
+def _strip_html(raw: Optional[str]) -> str:
+    if not raw:
+        return ""
+    cleaned = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", str(raw), flags=re.I | re.S)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    cleaned = html_lib.unescape(cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _parse_news_date(raw: Optional[str]) -> Optional[datetime]:
+    if not raw:
+        return None
+    val = str(raw).strip()
+    if not val:
+        return None
+    try:
+        dt = parsedate_to_datetime(val)
+        return dt.replace(tzinfo=None)
+    except Exception:
+        pass
+    try:
+        iso_val = val.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(iso_val)
+        return dt.replace(tzinfo=None)
+    except Exception:
+        pass
+    parsed = pd.to_datetime(val, errors="coerce")
+    if pd.notna(parsed):
+        return parsed.to_pydatetime().replace(tzinfo=None)
+    return None
+
+
+class _HtmlNewsParser(HTMLParser):
+    """HTML sayfasından hem RSS linklerini hem de yedek haber başlık/linklerini ayıklar."""
+
+    def __init__(self, base_url: str):
+        super().__init__()
+        self.base_url = base_url
+        self.rss_links: list[str] = []
+        self.articles: list[dict[str, str]] = []
+        self._in_anchor = False
+        self._current_href = ""
+        self._current_title_attr = ""
+        self._current_text: list[str] = []
+        self._heading_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+        if t == "link":
+            rel = attr_map.get("rel", "").lower()
+            ltype = attr_map.get("type", "").lower()
+            href = attr_map.get("href", "").strip()
+            if href and ("rss" in ltype or "atom" in ltype or ("alternate" in rel and "xml" in ltype)):
+                full_rss = urljoin(self.base_url, href)
+                if full_rss not in self.rss_links:
+                    self.rss_links.append(full_rss)
+
+        if t in ("h1", "h2", "h3", "h4"):
+            self._heading_depth += 1
+
+        if t == "a":
+            href = attr_map.get("href", "").strip()
+            if href and not href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                self._in_anchor = True
+                self._current_href = urljoin(self.base_url, href)
+                self._current_title_attr = attr_map.get("title", "").strip()
+                self._current_text = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_anchor:
+            self._current_text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("h1", "h2", "h3", "h4") and self._heading_depth > 0:
+            self._heading_depth -= 1
+
+        if t == "a" and self._in_anchor:
+            text_val = re.sub(r"\s+", " ", "".join(self._current_text)).strip()
+            title = text_val if len(text_val) >= len(self._current_title_attr) else self._current_title_attr
+            # Haber başlığı niteliği taşıyan bağlantıları seç (en az 20 karakter veya başlık etiketi içinde)
+            if title and (len(title) >= 24 or (self._heading_depth > 0 and len(title) >= 12)):
+                self.articles.append(
+                    {
+                        "baslik": html_lib.unescape(title)[:300],
+                        "ozet": "",
+                        "haber_linki": self._current_href,
+                        "yayin_tarihi": None,
+                    }
+                )
+            self._in_anchor = False
+            self._current_href = ""
+            self._current_title_attr = ""
+            self._current_text = []
+
+
+class NewsWebConnector(StagingTableConnector):
+    """Haber sitelerinden (RSS/Atom, WordPress API veya HTML) anahtar kelime filtreli veri çeken bağlayıcı."""
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, text/html, application/json;q=0.9, */*;q=0.8",
+            "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.7",
+        }
+
+    def _parse_list_field(self, raw_val: Any) -> list[str]:
+        if isinstance(raw_val, list):
+            items = [str(x).strip() for x in raw_val]
+        else:
+            items = [p.strip() for p in re.split(r"[,;\n]+", str(raw_val or ""))]
+        seen: set[str] = set()
+        result: list[str] = []
+        for item in items:
+            if not item:
+                continue
+            key = _tr_lower(item)
+            if key not in seen:
+                seen.add(key)
+                result.append(item)
+        return result
+
+    def _parse_urls(self) -> list[str]:
+        raw = self.meta.get("urls") or self.meta.get("url") or ""
+        if isinstance(raw, list):
+            parts = [str(u).strip() for u in raw]
+        else:
+            parts = [p.strip() for p in re.split(r"[\n,;]+", str(raw))]
+        urls: list[str] = []
+        for u in parts:
+            if not u:
+                continue
+            if not u.startswith(("http://", "https://")):
+                u = f"https://{u}"
+            if u not in urls:
+                urls.append(u)
+        return urls
+
+    def _parse_rss_or_atom(self, xml_text: str, domain: str) -> list[dict[str, Any]]:
+        try:
+            root = ET.fromstring(xml_text.strip().encode("utf-8", errors="ignore"))
+        except Exception:
+            return []
+
+        articles: list[dict[str, Any]] = []
+        for elem in root.iter():
+            local_tag = elem.tag.rsplit("}", 1)[-1].lower()
+            if local_tag not in ("item", "entry"):
+                continue
+
+            title = ""
+            summary = ""
+            link = ""
+            pub_raw = ""
+
+            for child in elem:
+                ctag = child.tag.rsplit("}", 1)[-1].lower()
+                ctext = (child.text or "").strip()
+                if ctag == "title" and not title:
+                    title = _strip_html(ctext)
+                elif ctag in ("description", "summary", "encoded", "content") and len(_strip_html(ctext)) > len(summary):
+                    summary = _strip_html(ctext)
+                elif ctag == "link" and not link:
+                    href = (child.attrib.get("href") or "").strip()
+                    link = href or ctext
+                elif ctag in ("pubdate", "published", "updated", "date") and not pub_raw:
+                    pub_raw = ctext
+
+            if title:
+                articles.append(
+                    {
+                        "kaynak_site": domain,
+                        "baslik": title[:300],
+                        "ozet": summary[:500],
+                        "haber_linki": link,
+                        "yayin_tarihi": _parse_news_date(pub_raw),
+                    }
+                )
+        return articles
+
+    def _parse_wp_json(self, payload: Any, domain: str) -> list[dict[str, Any]]:
+        if not isinstance(payload, list):
+            return []
+        articles: list[dict[str, Any]] = []
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            raw_title = item.get("title", {})
+            title = _strip_html(raw_title.get("rendered") if isinstance(raw_title, dict) else raw_title)
+            raw_excerpt = item.get("excerpt", {})
+            summary = _strip_html(raw_excerpt.get("rendered") if isinstance(raw_excerpt, dict) else raw_excerpt)
+            link = str(item.get("link") or item.get("url") or "").strip()
+            pub_date = _parse_news_date(item.get("date") or item.get("published_at") or item.get("created_at"))
+            if title:
+                articles.append(
+                    {
+                        "kaynak_site": domain,
+                        "baslik": title[:300],
+                        "ozet": summary[:500],
+                        "haber_linki": link,
+                        "yayin_tarihi": pub_date,
+                    }
+                )
+        return articles
+
+    async def _fetch_single_site(self, client: httpx.AsyncClient, url: str) -> list[dict[str, Any]]:
+        parsed = urlparse(url)
+        domain = (parsed.netloc or url).replace("www.", "")
+        base_root = f"{parsed.scheme}://{parsed.netloc}"
+
+        resp = await client.get(url, headers=self._headers())
+        resp.raise_for_status()
+        content_type = resp.headers.get("content-type", "").lower()
+        body = resp.text
+
+        # 1) Doğrudan RSS / Atom XML
+        stripped_head = body.lstrip()[:200].lower()
+        if any(k in content_type for k in ("xml", "rss", "atom")) or stripped_head.startswith(("<?xml", "<rss", "<feed")):
+            rss_articles = self._parse_rss_or_atom(body, domain)
+            if rss_articles:
+                return rss_articles
+
+        # 2) Doğrudan JSON (ör. WordPress REST API veya haber JSON servisi)
+        if "json" in content_type or stripped_head.startswith("["):
+            try:
+                wp_articles = self._parse_wp_json(resp.json(), domain)
+                if wp_articles:
+                    return wp_articles
+            except Exception:
+                pass
+
+        # 3) HTML içinden RSS akışını otomatik keşfet
+        parser = _HtmlNewsParser(url)
+        try:
+            parser.feed(body)
+        except Exception:
+            pass
+
+        candidate_feeds = list(parser.rss_links)
+        for common_path in ("/rss", "/feed", "/rss.xml", "/feed.xml", "/rss/son-dakika"):
+            cand = f"{base_root}{common_path}"
+            if cand not in candidate_feeds:
+                candidate_feeds.append(cand)
+
+        for feed_url in candidate_feeds[:5]:
+            try:
+                f_resp = await client.get(feed_url, headers=self._headers(), timeout=8.0)
+                if f_resp.status_code == 200:
+                    rss_articles = self._parse_rss_or_atom(f_resp.text, domain)
+                    if rss_articles:
+                        return rss_articles
+            except Exception:
+                continue
+
+        # 4) WordPress JSON API yedek kontrolü
+        try:
+            wp_resp = await client.get(f"{base_root}/wp-json/wp/v2/posts?per_page=50", headers=self._headers(), timeout=8.0)
+            if wp_resp.status_code == 200:
+                wp_articles = self._parse_wp_json(wp_resp.json(), domain)
+                if wp_articles:
+                    return wp_articles
+        except Exception:
+            pass
+
+        # 5) Son çare: HTML sayfasındaki haber başlık ve linkleri
+        seen_links: set[str] = set()
+        html_articles: list[dict[str, Any]] = []
+        now_dt = datetime.utcnow().replace(microsecond=0)
+        for a in parser.articles:
+            if a["haber_linki"] in seen_links:
+                continue
+            seen_links.add(a["haber_linki"])
+            html_articles.append(
+                {
+                    "kaynak_site": domain,
+                    "baslik": a["baslik"],
+                    "ozet": a["ozet"],
+                    "haber_linki": a["haber_linki"],
+                    "yayin_tarihi": now_dt,
+                }
+            )
+        return html_articles
+
+    async def _collect_and_filter(self) -> tuple[list[dict[str, Any]], int, int, list[str]]:
+        urls = self._parse_urls()
+        if not urls:
+            raise ValueError("En az bir haber sitesi veya RSS URL adresi girilmelidir.")
+
+        keywords = self._parse_list_field(self.meta.get("keywords"))
+        exclude_keywords = self._parse_list_field(self.meta.get("exclude_keywords"))
+        match_mode = (self.meta.get("match_mode") or "any").lower()  # "any" | "all"
+        search_scope = (self.meta.get("search_scope") or "title_and_summary").lower()  # "title_only" | "title_and_summary"
+        max_items = max(10, min(int(self.meta.get("max_items") or 200), 1000))
+
+        all_articles: list[dict[str, Any]] = []
+        errors: list[str] = []
+
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            for url in urls:
+                try:
+                    fetched = await self._fetch_single_site(client, url)
+                    all_articles.extend(fetched)
+                except Exception as exc:
+                    errors.append(f"{url}: {exc}")
+
+        if not all_articles and errors:
+            raise ValueError("Haber kaynaklarına erişilemedi: " + " | ".join(errors))
+
+        # Aynı linkteki mükerrer haberleri temizle
+        dedup_articles: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        for art in all_articles:
+            dedup_key = art.get("haber_linki") or f"{art.get('kaynak_site')}|{art.get('baslik')}"
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            dedup_articles.append(art)
+
+        filtered_rows: list[dict[str, Any]] = []
+        unique_matched = 0
+        now_fallback = datetime.utcnow().replace(microsecond=0)
+
+        for art in dedup_articles:
+            haystack = art["baslik"] if search_scope == "title_only" else f"{art['baslik']} {art['ozet']}"
+            norm_haystack = _tr_lower(haystack)
+
+            # Hariç tutulan kelimeler kontrolü
+            if exclude_keywords and any(_tr_lower(ex) in norm_haystack for ex in exclude_keywords):
+                continue
+
+            pub_dt = art.get("yayin_tarihi") or now_fallback
+            donem = pub_dt.strftime("%Y-%m")
+
+            if not keywords:
+                unique_matched += 1
+                filtered_rows.append(
+                    {
+                        "yayin_tarihi": pub_dt,
+                        "donem": donem,
+                        "kaynak_site": art["kaynak_site"],
+                        "eslesen_kelime": "Genel",
+                        "tum_eslesmeler": "Genel",
+                        "baslik": art["baslik"],
+                        "ozet": art["ozet"],
+                        "haber_linki": art["haber_linki"],
+                        "haber_sayisi": 1,
+                    }
+                )
+            else:
+                matched = [kw for kw in keywords if _tr_lower(kw) in norm_haystack]
+                if match_mode == "all":
+                    if len(matched) < len(keywords):
+                        continue
+                    unique_matched += 1
+                    joined = " + ".join(matched)
+                    filtered_rows.append(
+                        {
+                            "yayin_tarihi": pub_dt,
+                            "donem": donem,
+                            "kaynak_site": art["kaynak_site"],
+                            "eslesen_kelime": joined,
+                            "tum_eslesmeler": ", ".join(matched),
+                            "baslik": art["baslik"],
+                            "ozet": art["ozet"],
+                            "haber_linki": art["haber_linki"],
+                            "haber_sayisi": 1,
+                        }
+                    )
+                else:
+                    if not matched:
+                        continue
+                    unique_matched += 1
+                    all_matched_str = ", ".join(matched)
+                    # Her eşleşen X, Y, Z kelimesi ayrı satır olarak yazılır ki BI grafikleri kelime kırılımını doğru sayabilsin
+                    for kw in matched:
+                        filtered_rows.append(
+                            {
+                                "yayin_tarihi": pub_dt,
+                                "donem": donem,
+                                "kaynak_site": art["kaynak_site"],
+                                "eslesen_kelime": kw,
+                                "tum_eslesmeler": all_matched_str,
+                                "baslik": art["baslik"],
+                                "ozet": art["ozet"],
+                                "haber_linki": art["haber_linki"],
+                                "haber_sayisi": 1,
+                            }
+                        )
+
+            if len(filtered_rows) >= max_items:
+                break
+
+        return filtered_rows[:max_items], len(dedup_articles), unique_matched, errors
+
+    async def test_connection(self) -> tuple[bool, str]:
+        try:
+            rows, total_scanned, unique_matched, errors = await self._collect_and_filter()
+        except Exception as exc:
+            return False, f"Haber kaynağı hatası: {exc}"
+
+        if total_scanned == 0:
+            return False, "Siteye bağlanıldı fakat okunabilir haber başlığı/RSS akışı bulunamadı."
+
+        if not rows:
+            return (
+                False,
+                f"{total_scanned} haber tarandı ancak girdiğiniz anahtar kelimelerle eşleşen haber bulunamadı. "
+                "Kelimeleri genişleterek veya boş bırakarak tekrar deneyebilirsiniz.",
+            )
+
+        warn_suffix = f" (Uyarı: {len(errors)} adrese ulaşılamadı)" if errors else ""
+        return (
+            True,
+            f"Bağlantı başarılı: {total_scanned} haber tarandı, {unique_matched} tekil haberde "
+            f"{len(rows)} filtrelenmiş kayıt bulundu.{warn_suffix}",
+        )
+
+    async def sync_to_staging(self, existing_table: Optional[str] = None) -> tuple[str, int]:
+        rows, total_scanned, _, _ = await self._collect_and_filter()
+        if not rows:
+            raise ValueError(
+                f"{total_scanned} haber tarandı ancak anahtar kelimelerle eşleşen kayıt bulunamadı."
+            )
+
+        def _store() -> tuple[str, int]:
+            df = pd.DataFrame(rows)
+            table_name = existing_table or f"news_{uuid.uuid4().hex[:8]}"
+            row_count = _write_dataframe_to_staging(df, table_name)
+            return table_name, row_count
+
+        return await asyncio.to_thread(_store)
+
+    async def discover_schema(self) -> list[dict[str, Any]]:
+        table_name = self.meta.get("target_table", "")
+        return await self._discover_single_staging_table(table_name)
+
+
+def drop_staging_table(table_name: Optional[str]) -> None:
+    """Kaynak silindiğinde imported_data altındaki geçici tabloyu kaldırır."""
+    if not table_name:
+        return
+    safe_tbl = sanitize_identifier(table_name, "tbl")
+    with sync_engine.begin() as conn:
+        conn.execute(text(f'DROP TABLE IF EXISTS imported_data."{safe_tbl}" CASCADE'))
+
+
+def get_connector(datasource: DataSource) -> BaseConnector:
+    """DataSource modelinden uygun Connector nesnesini üreten Fabrika (Factory) metodu."""
+    plain_secret = decrypt_secret(datasource.encrypted_secret)
+    if datasource.source_type == "postgresql":
+        return PostgresConnector("postgresql", datasource.connection_meta, plain_secret)
+    if datasource.source_type == "file":
+        return FileConnector("file", datasource.connection_meta, None)
+    if datasource.source_type == "rest_api":
+        return RestApiConnector("rest_api", datasource.connection_meta, plain_secret)
+    if datasource.source_type == "news_web":
+        return NewsWebConnector("news_web", datasource.connection_meta, None)
+    raise ValueError(f"Desteklenmeyen kaynak türü: {datasource.source_type}")
+
+===== FILE: backend/app/database.py =====
+from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+from sqlalchemy.orm import declarative_base
+import redis.asyncio as redis
+from app.config import settings
+
+engine = create_async_engine(settings.DATABASE_URL, echo=False, pool_size=10, max_overflow=20)
+AsyncSessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+Base = declarative_base()
+
+redis_client = redis.from_url(settings.REDIS_URL, decode_responses=True)
+
+async def get_db():
+    async with AsyncSessionLocal() as session:
+        yield session
+===== FILE: backend/app/__init__.py =====
+
+===== FILE: backend/app/main.py =====
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import select
+
+from app.database import AsyncSessionLocal, Base, engine
+from app.models import Dashboard, DashboardWidget, DataSource, Report, User
+from app.routers import auth, dashboards, datasources, reports
+from app.security import hash_password
+
+
+async def seed_initial_data() -> None:
+    """İlk çalıştırmada kurumsal kullanıcıları, belediye veri ambarını, raporları ve panelleri oluşturur."""
+    async with AsyncSessionLocal() as db:
+        existing_admin = await db.execute(select(User).where(User.email == "admin@minibi.local"))
+        if existing_admin.scalar_one_or_none():
+            return
+
+        admin_user = User(
+            email="admin@minibi.local",
+            full_name="Sistem Yöneticisi (Bilgi İşlem)",
+            hashed_password=hash_password("Admin123!"),
+            role="admin",
+        )
+        analyst_user = User(
+            email="analist@minibi.local",
+            full_name="Strateji Geliştirme Analisti",
+            hashed_password=hash_password("Analist123!"),
+            role="analyst",
+        )
+        viewer_user = User(
+            email="izleyici@minibi.local",
+            full_name="Daire Başkanı / Yönetici",
+            hashed_password=hash_password("Izleyici123!"),
+            role="viewer",
+        )
+        db.add_all([admin_user, analyst_user, viewer_user])
+        await db.flush()
+
+        sbb_ds = DataSource(
+            name="SBB Kurumsal Veri Ambarı (2026)",
+            source_type="postgresql",
+            connection_meta={"use_internal_sample": True, "schema": "imported_data"},
+            encrypted_secret=None,
+            created_by=admin_user.id,
+        )
+        db.add(sbb_ds)
+        await db.flush()
+
+        # --- PANEL 1 RAPORLARI: GENEL YÖNETİM VE STRATEJİK PERFORMANS ---
+        r_butce_kpi = Report(
+            name="Toplam Gerçekleşen Bütçe Harcaması (TL)",
+            description="2026 yılı tüm daire başkanlıkları kümülatif bütçe harcaması",
+            datasource_id=sbb_ds.id,
+            chart_type="kpi",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "butce_harcamalari",
+                "metric_column": "gerceklesen_harcama",
+                "aggregation": "SUM",
+                "dimension_column": None,
+                "date_column": "islem_tarihi",
+                "filters": [],
+                "sort_dir": "DESC",
+                "limit": 100,
+            },
+            created_by=analyst_user.id,
+        )
+        r_153_kpi = Report(
+            name="Toplam ALO 153 Vatandaş Talebi",
+            description="Çözüm Merkezi üzerinden kayıt altına alınan toplam başvuru adedi",
+            datasource_id=sbb_ds.id,
+            chart_type="kpi",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "alo153_talepler",
+                "metric_column": "talep_sayisi",
+                "aggregation": "SUM",
+                "dimension_column": None,
+                "date_column": "basvuru_tarihi",
+                "filters": [],
+                "sort_dir": "DESC",
+                "limit": 100,
+            },
+            created_by=analyst_user.id,
+        )
+        r_sla_kpi = Report(
+            name="Ortalama Talep Çözüm Süresi (Saat)",
+            description="Tüm daire başkanlıkları genelinde ortalama SLA çözüm hızı",
+            datasource_id=sbb_ds.id,
+            chart_type="kpi",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "alo153_talepler",
+                "metric_column": "cozum_suresi_saat",
+                "aggregation": "AVG",
+                "dimension_column": None,
+                "date_column": "basvuru_tarihi",
+                "filters": [],
+                "sort_dir": "DESC",
+                "limit": 100,
+            },
+            created_by=analyst_user.id,
+        )
+        r_daire_butce = Report(
+            name="Daire Başkanlıklarına Göre Bütçe Harcaması",
+            description="Birim bazlı gerçekleşen ödenek kullanımı (TL)",
+            datasource_id=sbb_ds.id,
+            chart_type="bar",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "butce_harcamalari",
+                "metric_column": "gerceklesen_harcama",
+                "aggregation": "SUM",
+                "dimension_column": "daire_baskanligi",
+                "date_column": "islem_tarihi",
+                "filters": [],
+                "sort_by": "metric",
+                "sort_dir": "DESC",
+                "limit": 50,
+            },
+            created_by=analyst_user.id,
+        )
+        r_aylik_butce = Report(
+            name="Aylık Bütçe Harcama Trendi",
+            description="2026 yılı dönem bazlı gerçekleşen harcama seyri",
+            datasource_id=sbb_ds.id,
+            chart_type="line",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "butce_harcamalari",
+                "metric_column": "gerceklesen_harcama",
+                "aggregation": "SUM",
+                "dimension_column": "donem",
+                "date_column": "islem_tarihi",
+                "filters": [],
+                "sort_by": "dimension",
+                "sort_dir": "ASC",
+                "limit": 100,
+            },
+            created_by=analyst_user.id,
+        )
+        r_153_kategori = Report(
+            name="Konulara Göre ALO 153 Talep Dağılımı",
+            description="Vatandaş başvurularının hizmet kategorilerine göre payı",
+            datasource_id=sbb_ds.id,
+            chart_type="pie",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "alo153_talepler",
+                "metric_column": "talep_sayisi",
+                "aggregation": "SUM",
+                "dimension_column": "kategori",
+                "date_column": "basvuru_tarihi",
+                "filters": [],
+                "sort_by": "metric",
+                "sort_dir": "DESC",
+                "limit": 50,
+            },
+            created_by=analyst_user.id,
+        )
+
+        # --- PANEL 2 RAPORLARI: ALO 153 ÇÖZÜM MERKEZİ ---
+        r_153_ilce = Report(
+            name="İlçelere Göre ALO 153 Talep Yoğunluğu",
+            description="Samsun ilçelerinden gelen toplam vatandaş başvuruları",
+            datasource_id=sbb_ds.id,
+            chart_type="bar",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "alo153_talepler",
+                "metric_column": "talep_sayisi",
+                "aggregation": "SUM",
+                "dimension_column": "ilce",
+                "date_column": "basvuru_tarihi",
+                "filters": [],
+                "sort_by": "metric",
+                "sort_dir": "DESC",
+                "limit": 50,
+            },
+            created_by=analyst_user.id,
+        )
+        r_153_daire_sla = Report(
+            name="Daire Bazlı Ortalama Çözüm Süresi (Saat)",
+            description="Birimlerin talep karşılama hızı karşılaştırması",
+            datasource_id=sbb_ds.id,
+            chart_type="bar",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "alo153_talepler",
+                "metric_column": "cozum_suresi_saat",
+                "aggregation": "AVG",
+                "dimension_column": "daire_baskanligi",
+                "date_column": "basvuru_tarihi",
+                "filters": [],
+                "sort_by": "metric",
+                "sort_dir": "DESC",
+                "limit": 50,
+            },
+            created_by=analyst_user.id,
+        )
+        r_153_durum = Report(
+            name="Talep Durumu Dağılımı",
+            description="Çözülen, işlemdeki ve incelemedeki başvuruların oranı",
+            datasource_id=sbb_ds.id,
+            chart_type="pie",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "alo153_talepler",
+                "metric_column": "talep_sayisi",
+                "aggregation": "SUM",
+                "dimension_column": "durum",
+                "date_column": "basvuru_tarihi",
+                "filters": [],
+                "sort_by": "metric",
+                "sort_dir": "DESC",
+                "limit": 20,
+            },
+            created_by=analyst_user.id,
+        )
+        r_153_memnuniyet = Report(
+            name="İlçelere Göre Vatandaş Memnuniyet Puanı (5 Üzerinden)",
+            description="Talep sonrası geri bildirim anketi ortalama puanları",
+            datasource_id=sbb_ds.id,
+            chart_type="bar",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "alo153_talepler",
+                "metric_column": "memnuniyet_puani",
+                "aggregation": "AVG",
+                "dimension_column": "ilce",
+                "date_column": "basvuru_tarihi",
+                "filters": [],
+                "sort_by": "metric",
+                "sort_dir": "DESC",
+                "limit": 50,
+            },
+            created_by=analyst_user.id,
+        )
+
+        # --- PANEL 3 RAPORLARI: YATIRIM PROJELERİ VE ULAŞIM (SAMULAŞ) ---
+        r_yatirim_kpi = Report(
+            name="Toplam Yatırım Sözleşme Bedeli (TL)",
+            description="Aktif ve tamamlanan büyükşehir projelerinin toplam yatırım hacmi",
+            datasource_id=sbb_ds.id,
+            chart_type="kpi",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "yatirim_projeleri",
+                "metric_column": "sozlesme_bedeli",
+                "aggregation": "SUM",
+                "dimension_column": None,
+                "date_column": "baslangic_tarihi",
+                "filters": [],
+                "sort_dir": "DESC",
+                "limit": 100,
+            },
+            created_by=analyst_user.id,
+        )
+        r_yatirim_ilce = Report(
+            name="İlçelere Göre Yatırım Bütçesi Dağılımı",
+            description="Samsun ilçelerine tahsis edilen proje sözleşme bedelleri",
+            datasource_id=sbb_ds.id,
+            chart_type="bar",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "yatirim_projeleri",
+                "metric_column": "sozlesme_bedeli",
+                "aggregation": "SUM",
+                "dimension_column": "ilce",
+                "date_column": "baslangic_tarihi",
+                "filters": [],
+                "sort_by": "metric",
+                "sort_dir": "DESC",
+                "limit": 50,
+            },
+            created_by=analyst_user.id,
+        )
+        r_ulasim_hat = Report(
+            name="Hat Türüne Göre Toplu Taşıma Yolcu Payı",
+            description="Tramvay, ekspres, ring ve ilçe otobüs hatlarının yolcu dağılımı",
+            datasource_id=sbb_ds.id,
+            chart_type="pie",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "ulasim_istatistikleri",
+                "metric_column": "yolcu_sayisi",
+                "aggregation": "SUM",
+                "dimension_column": "hat_turu",
+                "date_column": "tarih",
+                "filters": [],
+                "sort_by": "metric",
+                "sort_dir": "DESC",
+                "limit": 20,
+            },
+            created_by=analyst_user.id,
+        )
+        r_ulasim_trend = Report(
+            name="Aylık Toplu Taşıma Yolcu Trendi",
+            description="2026 yılı tüm toplu taşıma hatları toplam biniş hareketi",
+            datasource_id=sbb_ds.id,
+            chart_type="line",
+            query_config={
+                "schema_name": "imported_data",
+                "table_name": "ulasim_istatistikleri",
+                "metric_column": "yolcu_sayisi",
+                "aggregation": "SUM",
+                "dimension_column": "donem",
+                "date_column": "tarih",
+                "filters": [],
+                "sort_by": "dimension",
+                "sort_dir": "ASC",
+                "limit": 100,
+            },
+            created_by=analyst_user.id,
+        )
+
+        db.add_all([
+            r_butce_kpi, r_153_kpi, r_sla_kpi, r_daire_butce, r_aylik_butce, r_153_kategori,
+            r_153_ilce, r_153_daire_sla, r_153_durum, r_153_memnuniyet,
+            r_yatirim_kpi, r_yatirim_ilce, r_ulasim_hat, r_ulasim_trend,
+        ])
+        await db.flush()
+
+        # --- DASHBOARD 1: GENEL YÖNETİM ---
+        dash_genel = Dashboard(
+            title="Genel Yönetim ve Stratejik Performans",
+            description="Başkanlık ve Genel Sekreterlik için bütçe, harcama ve vatandaş hizmeti özeti",
+            created_by=admin_user.id,
+        )
+        # --- DASHBOARD 2: ALO 153 ÇÖZÜM MERKEZİ ---
+        dash_153 = Dashboard(
+            title="ALO 153 Çözüm Merkezi İzleme Paneli",
+            description="İlçe ve daire başkanlığı bazında vatandaş talepleri, SLA süreleri ve memnuniyet",
+            created_by=admin_user.id,
+        )
+        # --- DASHBOARD 3: YATIRIM VE ULAŞIM ---
+        dash_yatirim = Dashboard(
+            title="Yatırım Projeleri ve Toplu Taşıma (SAMULAŞ)",
+            description="Fen İşleri proje ödenekleri, ilçe yatırımları ve toplu taşıma biniş istatistikleri",
+            created_by=admin_user.id,
+        )
+        db.add_all([dash_genel, dash_153, dash_yatirim])
+        await db.flush()
+
+        db.add_all([
+            # Panel 1 widget'ları
+            DashboardWidget(dashboard_id=dash_genel.id, report_id=r_butce_kpi.id, position={"x": 0, "y": 0, "w": 4, "h": 3}),
+            DashboardWidget(dashboard_id=dash_genel.id, report_id=r_153_kpi.id, position={"x": 4, "y": 0, "w": 4, "h": 3}),
+            DashboardWidget(dashboard_id=dash_genel.id, report_id=r_sla_kpi.id, position={"x": 8, "y": 0, "w": 4, "h": 3}),
+            DashboardWidget(dashboard_id=dash_genel.id, report_id=r_daire_butce.id, position={"x": 0, "y": 3, "w": 7, "h": 4}),
+            DashboardWidget(dashboard_id=dash_genel.id, report_id=r_153_kategori.id, position={"x": 7, "y": 3, "w": 5, "h": 4}),
+            DashboardWidget(dashboard_id=dash_genel.id, report_id=r_aylik_butce.id, position={"x": 0, "y": 7, "w": 12, "h": 4}),
+
+            # Panel 2 widget'ları
+            DashboardWidget(dashboard_id=dash_153.id, report_id=r_153_ilce.id, position={"x": 0, "y": 0, "w": 7, "h": 4}),
+            DashboardWidget(dashboard_id=dash_153.id, report_id=r_153_durum.id, position={"x": 7, "y": 0, "w": 5, "h": 4}),
+            DashboardWidget(dashboard_id=dash_153.id, report_id=r_153_daire_sla.id, position={"x": 0, "y": 4, "w": 6, "h": 4}),
+            DashboardWidget(dashboard_id=dash_153.id, report_id=r_153_memnuniyet.id, position={"x": 6, "y": 4, "w": 6, "h": 4}),
+
+            # Panel 3 widget'ları
+            DashboardWidget(dashboard_id=dash_yatirim.id, report_id=r_yatirim_kpi.id, position={"x": 0, "y": 0, "w": 4, "h": 3}),
+            DashboardWidget(dashboard_id=dash_yatirim.id, report_id=r_ulasim_hat.id, position={"x": 4, "y": 0, "w": 8, "h": 4}),
+            DashboardWidget(dashboard_id=dash_yatirim.id, report_id=r_yatirim_ilce.id, position={"x": 0, "y": 4, "w": 6, "h": 4}),
+            DashboardWidget(dashboard_id=dash_yatirim.id, report_id=r_ulasim_trend.id, position={"x": 6, "y": 4, "w": 6, "h": 4}),
+        ])
+        await db.commit()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    await seed_initial_data()
+    yield
+
+
+app = FastAPI(
+    title="Samsun Büyükşehir Belediyesi | Veri Analitiği ve Raporlama API",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"^http://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?$",
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(auth.router)
+app.include_router(datasources.router)
+app.include_router(reports.router)
+app.include_router(dashboards.router)
+
+
+@app.get("/api/health")
+async def health_check():
+    return {"status": "ok"}
+
+
+@app.get("/api/external-feed", tags=["Kurumsal Canlı Akış"])
+async def external_municipal_feed():
+    """REST API veri kaynağı testleri için örnek Samsun belediye saha verisi."""
+    return [
+        {"ilce": "İlkadım", "birim": "Çevre Koruma", "hizmet": "Atık Toplama (Ton)", "miktar": 342, "ekip_sayisi": 28, "tarih": "2026-11-29"},
+        {"ilce": "Atakum", "birim": "Fen İşleri", "hizmet": "Sıcak Asfalt (Ton)", "miktar": 510, "ekip_sayisi": 16, "tarih": "2026-11-30"},
+        {"ilce": "Canik", "birim": "Park ve Bahçeler", "hizmet": "Yeşil Alan Bakımı (Dönüm)", "miktar": 86, "ekip_sayisi": 14, "tarih": "2026-12-01"},
+        {"ilce": "Bafra", "birim": "Fen İşleri", "hizmet": "Kırsal Yol Bakımı (Km)", "miktar": 44, "ekip_sayisi": 12, "tarih": "2026-12-02"},
+        {"ilce": "Çarşamba", "birim": "Sosyal Hizmetler", "hizmet": "Destek Alan Hane", "miktar": 275, "ekip_sayisi": 19, "tarih": "2026-12-03"},
+        {"ilce": "Tekkeköy", "birim": "Çevre Koruma", "hizmet": "Geri Dönüşüm (Ton)", "miktar": 128, "ekip_sayisi": 11, "tarih": "2026-12-04"},
+    ]
+
+===== FILE: backend/app/models.py =====
+from datetime import datetime
+from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, JSON, Text
+from sqlalchemy.orm import relationship
+from app.database import Base
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, index=True)
+    email = Column(String(255), unique=True, index=True, nullable=False)
+    full_name = Column(String(150), nullable=False)
+    hashed_password = Column(String(255), nullable=False)
+    # Roller: "admin", "analyst", "viewer"
+    role = Column(String(50), default="viewer", nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+class DataSource(Base):
+    __tablename__ = "data_sources"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(150), nullable=False)
+    # Türler: "postgresql", "file", "rest_api"
+    source_type = Column(String(50), nullable=False)
+    # Host, port, db_name, api_url, target_table gibi şifresiz metadata
+    connection_meta = Column(JSON, nullable=False, default=dict)
+    # Şifre veya Bearer Token Fernet ile şifrelenmiş olarak tutulur
+    encrypted_secret = Column(Text, nullable=True)
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    reports = relationship("Report", back_populates="datasource", cascade="all, delete-orphan")
+
+class Report(Base):
+    __tablename__ = "reports"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(150), nullable=False)
+    description = Column(Text, nullable=True)
+    datasource_id = Column(Integer, ForeignKey("data_sources.id", ondelete="CASCADE"), nullable=False)
+    # Görsel tipi: "bar", "line", "pie", "table", "kpi"
+    chart_type = Column(String(50), nullable=False)
+    # Sorgu yapılandırması: table, metric, aggregation, dimension, filters, sort_by, sort_dir, date_column
+    query_config = Column(JSON, nullable=False)
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    datasource = relationship("DataSource", back_populates="reports")
+
+class Dashboard(Base):
+    __tablename__ = "dashboards"
+
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String(150), nullable=False)
+    description = Column(Text, nullable=True)
+    created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    widgets = relationship("DashboardWidget", back_populates="dashboard", cascade="all, delete-orphan")
+
+class DashboardWidget(Base):
+    __tablename__ = "dashboard_widgets"
+
+    id = Column(Integer, primary_key=True, index=True)
+    dashboard_id = Column(Integer, ForeignKey("dashboards.id", ondelete="CASCADE"), nullable=False)
+    report_id = Column(Integer, ForeignKey("reports.id", ondelete="CASCADE"), nullable=False)
+    # Grid sıralama ve boyut bilgileri (x, y, w, h)
+    position = Column(JSON, nullable=False, default=lambda: {"x": 0, "y": 0, "w": 6, "h": 4})
+
+    dashboard = relationship("Dashboard", back_populates="widgets")
+    report = relationship("Report")
+===== FILE: backend/app/query_engine.py =====
+import datetime as dt
+import hashlib
+import json
+import time
+from decimal import Decimal
+from typing import Any, Optional
+
+import asyncpg
+
+from app.connectors import get_connector
+from app.database import redis_client
+from app.models import DataSource
+from app.report_schemas import FilterCondition, QueryConfig
+
+ALLOWED_AGGS = {"SUM", "COUNT", "AVG", "MIN", "MAX"}
+ALLOWED_OPS = {
+    "eq": "=",
+    "neq": "!=",
+    "gt": ">",
+    "gte": ">=",
+    "lt": "<",
+    "lte": "<=",
+}
+CACHE_TTL_SECONDS = 300  # 5 dakika
+
+
+def _coerce_param_value(raw_val: Any, normalized_type: str) -> Any:
+    """Kullanıcıdan gelen filtre değerini asyncpg'nin beklediği Python veri tipine dönüştürür."""
+    if raw_val is None:
+        return None
+    if normalized_type == "number":
+        return float(raw_val) if "." in str(raw_val) else int(raw_val)
+    if normalized_type == "date":
+        if isinstance(raw_val, (dt.date, dt.datetime)):
+            return raw_val
+        text_val = str(raw_val).strip()
+        if "T" in text_val or " " in text_val:
+            return dt.datetime.fromisoformat(text_val.replace("Z", "+00:00")).replace(tzinfo=None)
+        return dt.date.fromisoformat(text_val[:10])
+    if normalized_type == "boolean":
+        if isinstance(raw_val, bool):
+            return raw_val
+        return str(raw_val).strip().lower() in ("true", "1", "evet", "yes")
+    return str(raw_val)
+
+
+def _serialize_row_value(val: Any) -> Any:
+    """Decimal ve tarih nesnelerini JSON uyumlu değerlere çevirir."""
+    if isinstance(val, Decimal):
+        return float(val)
+    if isinstance(val, (dt.datetime, dt.date)):
+        return val.isoformat()
+    return val
+
+
+def _parse_iso_date(raw_val: Any) -> Optional[dt.date]:
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, dt.datetime):
+        return raw_val.date()
+    if isinstance(raw_val, dt.date):
+        return raw_val
+    text_val = str(raw_val).strip()
+    if not text_val:
+        return None
+    try:
+        return dt.date.fromisoformat(text_val[:10])
+    except ValueError:
+        return None
+
+
+def _build_where_clause(
+    filters: list[FilterCondition],
+    col_types: dict[str, str],
+) -> tuple[str, list[Any]]:
+    where_clauses: list[str] = []
+    params: list[Any] = []
+
+    for flt in filters:
+        if flt.column not in col_types:
+            raise ValueError(f"Geçersiz filtre sütunu: {flt.column}")
+        col_type = col_types[flt.column]
+        safe_col = f'"{flt.column}"'
+
+        if flt.operator == "between":
+            if flt.value is None or flt.value_end is None:
+                raise ValueError("Aralık (between) filtresi için iki değer gereklidir.")
+            p1 = _coerce_param_value(flt.value, col_type)
+            p2 = _coerce_param_value(flt.value_end, col_type)
+            params.extend([p1, p2])
+            where_clauses.append(f"{safe_col} BETWEEN ${len(params) - 1} AND ${len(params)}")
+        else:
+            if flt.operator not in ALLOWED_OPS:
+                raise ValueError(f"Geçersiz filtre operatörü: {flt.operator}")
+            p1 = _coerce_param_value(flt.value, col_type)
+            params.append(p1)
+            where_clauses.append(f"{safe_col} {ALLOWED_OPS[flt.operator]} ${len(params)}")
+
+    where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+    return where_sql, params
+
+
+def _resolve_previous_period_filters(
+    config: QueryConfig,
+    global_date_from: Optional[str],
+    global_date_to: Optional[str],
+) -> tuple[Optional[list[FilterCondition]], Optional[str], Optional[str]]:
+    """
+    Önceki dönem kıyaslaması için (önceki_filtreler, dönem_etiketi, bilgi_notu) döner.
+    Aktif tarih aralığı yoksa kıyaslama yapılmaz ve kullanıcıya açıklayıcı not döner.
+    """
+    if not config.date_column:
+        return None, None, "Kıyaslama için raporda tarih sütunu tanımlanmalıdır."
+
+    base_filters = list(config.filters)
+    d_start: Optional[dt.date] = None
+    d_end: Optional[dt.date] = None
+
+    if global_date_from or global_date_to:
+        d_start = _parse_iso_date(global_date_from)
+        d_end = _parse_iso_date(global_date_to) or dt.date.today()
+        if not d_start:
+            return None, None, "Önceki dönem hesabı için başlangıç tarihi gereklidir."
+    else:
+        # Panel tarih filtresi yoksa rapora eklenmiş 'between' tarih filtresi var mı kontrol et
+        between_idx = next(
+            (
+                idx
+                for idx, f in enumerate(base_filters)
+                if f.column == config.date_column and f.operator == "between"
+            ),
+            None,
+        )
+        if between_idx is None:
+            return None, None, "Panelden tarih aralığı seçildiğinde önceki dönemle kıyaslanır."
+        target_flt = base_filters.pop(between_idx)
+        d_start = _parse_iso_date(target_flt.value)
+        d_end = _parse_iso_date(target_flt.value_end)
+        if not d_start or not d_end:
+            return None, None, "Tarih filtresi geçerli ISO tarih formatında olmalıdır."
+
+    if d_end < d_start:
+        return None, None, "Geçersiz tarih aralığı."
+
+    span_days = (d_end - d_start).days + 1
+    prev_end = d_start - dt.timedelta(days=1)
+    prev_start = prev_end - dt.timedelta(days=span_days - 1)
+
+    prev_filters = base_filters + [
+        FilterCondition(
+            column=config.date_column,
+            operator="between",
+            value=prev_start.isoformat(),
+            value_end=prev_end.isoformat(),
+        )
+    ]
+    label = f"{prev_start.strftime('%d.%m.%Y')} - {prev_end.strftime('%d.%m.%Y')}"
+    return prev_filters, label, None
+
+
+def build_cache_key(
+    datasource_id: int,
+    config: QueryConfig,
+    global_date_from: Optional[str] = None,
+    global_date_to: Optional[str] = None,
+) -> str:
+    payload = {
+        "config": config.model_dump(),
+        "global_date_from": global_date_from,
+        "global_date_to": global_date_to,
+    }
+    canonical = json.dumps(payload, sort_keys=True, default=str)
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"query_cache:ds_{datasource_id}:{digest}"
+
+
+async def execute_dynamic_query(
+    datasource: DataSource,
+    config: QueryConfig,
+    global_date_from: Optional[str] = None,
+    global_date_to: Optional[str] = None,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    start_time = time.perf_counter()
+    cache_key = build_cache_key(datasource.id, config, global_date_from, global_date_to)
+
+    # 1. Önbellek kontrolü (Cache-Aside)
+    if not force_refresh:
+        cached_raw = await redis_client.get(cache_key)
+        if cached_raw:
+            cached_data = json.loads(cached_raw)
+            cached_data["cached"] = True
+            cached_data["execution_ms"] = round((time.perf_counter() - start_time) * 1000, 2)
+            return cached_data
+
+    connector = get_connector(datasource)
+    target_info = connector.get_query_target()
+
+    # 2. Beyaz liste doğrulaması için gerçek şemayı keşfet
+    discovered_tables = await connector.discover_schema()
+    target_table_meta = next(
+        (
+            t
+            for t in discovered_tables
+            if t["table_name"] == config.table_name and t["schema_name"] == config.schema_name
+        ),
+        None,
+    )
+    if not target_table_meta:
+        raise ValueError(f"Tablo bulunamadı veya erişim izni yok: {config.schema_name}.{config.table_name}")
+
+    # Dosya/API kaynaklarında yalnızca kendi tablosuna erişime izin ver
+    restricted_tbl = target_info.get("restricted_table")
+    if restricted_tbl and config.table_name != restricted_tbl:
+        raise ValueError("Bu veri kaynağı yalnızca kendi tablosunu sorgulayabilir.")
+
+    col_types: dict[str, str] = {c["name"]: c["normalized_type"] for c in target_table_meta["columns"]}
+
+    # Ölçü ve boyut sütunlarını doğrula
+    if config.aggregation not in ALLOWED_AGGS:
+        raise ValueError(f"Geçersiz toplama fonksiyonu: {config.aggregation}")
+    if config.metric_column not in col_types:
+        raise ValueError(f"Geçersiz ölçü sütunu: {config.metric_column}")
+    if config.aggregation != "COUNT" and col_types[config.metric_column] != "number":
+        raise ValueError(f"'{config.metric_column}' sayısal olmadığı için {config.aggregation} uygulanamaz.")
+
+    if config.dimension_column and config.dimension_column not in col_types:
+        raise ValueError(f"Geçersiz boyut sütunu: {config.dimension_column}")
+    if config.date_column and config.date_column not in col_types:
+        raise ValueError(f"Geçersiz tarih sütunu: {config.date_column}")
+
+    # 3. Güvenli SQL parçalarını oluştur
+    safe_schema = f'"{config.schema_name}"'
+    safe_table = f'"{config.table_name}"'
+    agg_expr = f'{config.aggregation}("{config.metric_column}") AS metric_value'
+
+    if config.dimension_column:
+        safe_dim = f'"{config.dimension_column}"'
+        select_clause = f"SELECT {safe_dim} AS dimension_value, {agg_expr}"
+        group_by_clause = f"GROUP BY {safe_dim}"
+    else:
+        select_clause = f"SELECT {agg_expr}"
+        group_by_clause = ""
+
+    # 4. Parametreli WHERE koşulları ($1, $2, ...)
+    effective_filters: list[FilterCondition] = list(config.filters)
+
+    if config.date_column and (global_date_from or global_date_to):
+        if global_date_from and global_date_to:
+            effective_filters.append(
+                FilterCondition(
+                    column=config.date_column,
+                    operator="between",
+                    value=global_date_from,
+                    value_end=global_date_to,
+                )
+            )
+        elif global_date_from:
+            effective_filters.append(
+                FilterCondition(column=config.date_column, operator="gte", value=global_date_from)
+            )
+        elif global_date_to:
+            effective_filters.append(
+                FilterCondition(column=config.date_column, operator="lte", value=global_date_to)
+            )
+
+    where_sql, params = _build_where_clause(effective_filters, col_types)
+
+    # 5. Sıralama (ORDER BY) doğrulaması
+    order_sql = ""
+    if config.dimension_column:
+        direction = "ASC" if config.sort_dir == "ASC" else "DESC"
+        if config.sort_by == "dimension":
+            order_sql = f"ORDER BY dimension_value {direction}"
+        elif config.sort_by == "metric" or not config.sort_by:
+            order_sql = f"ORDER BY metric_value {direction}"
+        elif config.sort_by in col_types:
+            order_sql = f'ORDER BY "{config.sort_by}" {direction}'
+        else:
+            raise ValueError(f"Geçersiz sıralama sütunu: {config.sort_by}")
+
+    limit_sql = f"LIMIT {int(config.limit)}" if config.dimension_column else ""
+    final_sql = f"{select_clause} FROM {safe_schema}.{safe_table} {where_sql} {group_by_clause} {order_sql} {limit_sql}".strip()
+
+    # Önceki dönem KPI sorgusunu hazırla (yalnızca boyutsuz KPI sorgularında)
+    prev_sql: Optional[str] = None
+    prev_params: list[Any] = []
+    prev_period_label: Optional[str] = None
+    comparison_note: Optional[str] = None
+
+    if not config.dimension_column and config.kpi_compare_period:
+        prev_filters, prev_period_label, comparison_note = _resolve_previous_period_filters(
+            config, global_date_from, global_date_to
+        )
+        if prev_filters is not None:
+            prev_where_sql, prev_params = _build_where_clause(prev_filters, col_types)
+            prev_sql = f"SELECT {agg_expr} FROM {safe_schema}.{safe_table} {prev_where_sql}".strip()
+
+    # 6. Salt-okunur veritabanı bağlantısı üzerinden sorguları tek bağlantıda çalıştır
+    prev_value: Optional[float] = None
+    conn = await asyncpg.connect(dsn=target_info["dsn"], timeout=10)
+    try:
+        records = await conn.fetch(final_sql, *params)
+        if prev_sql:
+            prev_rec = await conn.fetchrow(prev_sql, *prev_params)
+            if prev_rec is not None and prev_rec["metric_value"] is not None:
+                prev_value = float(_serialize_row_value(prev_rec["metric_value"]))
+            else:
+                prev_value = 0.0
+    finally:
+        await conn.close()
+
+    rows = [
+        {k: _serialize_row_value(v) for k, v in dict(rec).items()}
+        for rec in records
+    ]
+
+    result_payload: dict[str, Any] = {
+        "rows": rows,
+        "row_count": len(rows),
+        "dimension_label": config.dimension_column,
+        "metric_label": f"{config.aggregation}({config.metric_column})",
+        "cached": False,
+        "execution_ms": round((time.perf_counter() - start_time) * 1000, 2),
+    }
+
+    # 7. KPI hedef ve önceki dönem meta verilerini hesapla
+    if not config.dimension_column and (
+        config.kpi_target is not None or config.kpi_unit or config.kpi_compare_period
+    ):
+        raw_curr = rows[0].get("metric_value") if rows else None
+        curr_val = float(raw_curr) if raw_curr is not None else 0.0
+
+        target_progress_pct: Optional[float] = None
+        target_met: Optional[bool] = None
+        if config.kpi_target is not None:
+            if config.kpi_target != 0:
+                target_progress_pct = round((curr_val / config.kpi_target) * 100, 1)
+            target_met = (
+                curr_val <= config.kpi_target
+                if config.kpi_direction == "lower_is_better"
+                else curr_val >= config.kpi_target
+            )
+
+        delta_value: Optional[float] = None
+        delta_pct: Optional[float] = None
+        if prev_value is not None:
+            delta_value = round(curr_val - prev_value, 2)
+            if prev_value != 0:
+                delta_pct = round(((curr_val - prev_value) / abs(prev_value)) * 100, 1)
+
+        result_payload["kpi_meta"] = {
+            "target": config.kpi_target,
+            "unit": config.kpi_unit,
+            "direction": config.kpi_direction,
+            "compare_period": config.kpi_compare_period,
+            "target_progress_pct": target_progress_pct,
+            "target_met": target_met,
+            "previous_value": prev_value,
+            "delta_value": delta_value,
+            "delta_pct": delta_pct,
+            "prev_period_label": prev_period_label,
+            "comparison_note": comparison_note,
+        }
+
+    # Sonucu Redis önbelleğine yaz
+    await redis_client.setex(cache_key, CACHE_TTL_SECONDS, json.dumps(result_payload, default=str))
+    return result_payload
+===== FILE: backend/app/report_schemas.py =====
+from datetime import datetime
+from typing import Any, Literal, Optional
+from pydantic import BaseModel, Field
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class FilterCondition(BaseModel):
+    column: str
+    operator: Literal["eq", "neq", "gt", "gte", "lt", "lte", "between"]
+    value: Any
+    value_end: Optional[Any] = None  # "between" (tarih/sayı aralığı) operatörü için ikinci değer
+
+
+class QueryConfig(BaseModel):
+    schema_name: str = "imported_data"
+    table_name: str
+    metric_column: str
+    aggregation: Literal["SUM", "COUNT", "AVG", "MIN", "MAX"] = "SUM"
+    dimension_column: Optional[str] = None  # KPI kartında boş bırakılabilir
+    date_column: Optional[str] = None       # Dashboard ortak tarih filtresi için hedef sütun
+    filters: list[FilterCondition] = Field(default_factory=list)
+    sort_by: Optional[str] = None           # "metric", "dimension" veya sütun adı
+    sort_dir: Literal["ASC", "DESC"] = "DESC"
+    limit: int = Field(default=100, ge=1, le=5000)
+
+    # KPI Hedef ve Dönem Kıyaslama Ayarları
+    kpi_target: Optional[float] = None
+    kpi_unit: Optional[str] = None
+    kpi_direction: Literal["higher_is_better", "lower_is_better"] = "higher_is_better"
+    kpi_compare_period: bool = False
+
+
+class ReportPreviewRequest(BaseModel):
+    datasource_id: int
+    chart_type: Literal["bar", "line", "pie", "table", "kpi"]
+    query_config: QueryConfig
+    force_refresh: bool = False
+
+
+class ReportCreate(BaseModel):
+    name: str = Field(..., min_length=2, max_length=150)
+    description: Optional[str] = None
+    datasource_id: int
+    chart_type: Literal["bar", "line", "pie", "table", "kpi"]
+    query_config: QueryConfig
+
+
+class ReportUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=2, max_length=150)
+    description: Optional[str] = None
+    datasource_id: Optional[int] = None
+    chart_type: Optional[Literal["bar", "line", "pie", "table", "kpi"]] = None
+    query_config: Optional[QueryConfig] = None
+
+
+class ReportOut(BaseModel):
+    id: int
+    name: str
+    description: Optional[str]
+    datasource_id: int
+    chart_type: str
+    query_config: dict[str, Any]
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class ReportExecuteRequest(BaseModel):
+    global_date_from: Optional[str] = None
+    global_date_to: Optional[str] = None
+    force_refresh: bool = False
+
+
+class WidgetAddRequest(BaseModel):
+    report_id: int
+    position: dict[str, int] = Field(default_factory=lambda: {"x": 0, "y": 0, "w": 6, "h": 4})
+
+
+class WidgetLayoutItem(BaseModel):
+    widget_id: int
+    position: dict[str, int]
+
+
+class DashboardCreate(BaseModel):
+    title: str = Field(..., min_length=2, max_length=150)
+    description: Optional[str] = None
+
+
+class DashboardUpdate(BaseModel):
+    title: Optional[str] = Field(None, min_length=2, max_length=150)
+    description: Optional[str] = None
+===== FILE: backend/app/routers/auth.py =====
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database import get_db
+from app.models import User
+from app.report_schemas import LoginRequest
+from app.schemas import TokenOut, UserCreate, UserOut
+from app.security import create_access_token, get_current_user, hash_password, verify_password
+
+router = APIRouter(prefix="/api/auth", tags=["Authentication"])
+
+
+@router.post("/register", response_model=UserOut, status_code=status.HTTP_201_CREATED)
+async def register(payload: UserCreate, db: AsyncSession = Depends(get_db)):
+    existing = await db.execute(select(User).where(User.email == payload.email))
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=400, detail="Bu e-posta adresi zaten kayıtlı.")
+
+    user = User(
+        email=payload.email,
+        full_name=payload.full_name,
+        hashed_password=hash_password(payload.password),
+        role=payload.role,
+    )
+    db.add(user)
+    await db.commit()
+    await db.refresh(user)
+    return user
+
+
+@router.post("/login", response_model=TokenOut)
+async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)):
+    result = await db.execute(select(User).where(User.email == payload.email))
+    user = result.scalar_one_or_none()
+    if not user or not verify_password(payload.password, user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="E-posta veya parola hatalı.",
+        )
+
+    token = create_access_token({"sub": user.email, "role": user.role})
+    return TokenOut(access_token=token, user=UserOut.model_validate(user))
+
+
+@router.get("/me", response_model=UserOut)
+async def get_me(current_user: User = Depends(get_current_user)):
+    return current_user
+===== FILE: backend/app/routers/dashboards.py =====
+import asyncio
+from typing import Optional
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.database import get_db
+from app.models import Dashboard, DashboardWidget, DataSource, Report, User
+from app.query_engine import execute_dynamic_query
+from app.report_schemas import (
+    DashboardCreate,
+    DashboardUpdate,
+    QueryConfig,
+    WidgetAddRequest,
+    WidgetLayoutItem,
+)
+from app.security import get_current_user
+
+router = APIRouter(prefix="/api/dashboards", tags=["Dashboards"])
+
+
+def _ensure_can_manage(user: User, dashboard: Dashboard) -> None:
+    if user.role in ("admin", "analyst") or dashboard.created_by == user.id:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Bu paneli düzenleme veya silme yetkiniz bulunmuyor.",
+    )
+
+
+@router.get("")
+async def list_dashboards(
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    stmt = (
+        select(Dashboard)
+        .options(selectinload(Dashboard.widgets))
+        .order_by(Dashboard.id.asc())
+    )
+    result = await db.execute(stmt)
+    dashboards = result.scalars().all()
+    return [
+        {
+            "id": d.id,
+            "title": d.title,
+            "description": d.description,
+            "created_by": d.created_by,
+            "widget_count": len(d.widgets),
+        }
+        for d in dashboards
+    ]
+
+
+@router.post("", status_code=status.HTTP_201_CREATED)
+async def create_dashboard(
+    payload: DashboardCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    dashboard = Dashboard(
+        title=payload.title.strip(),
+        description=(payload.description or "").strip() or None,
+        created_by=current_user.id,
+    )
+    db.add(dashboard)
+    await db.commit()
+    await db.refresh(dashboard)
+    return {
+        "id": dashboard.id,
+        "title": dashboard.title,
+        "description": dashboard.description,
+        "created_by": dashboard.created_by,
+        "widget_count": 0,
+    }
+
+
+@router.put("/{dashboard_id}")
+async def update_dashboard(
+    dashboard_id: int,
+    payload: DashboardUpdate,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    dashboard = await db.get(Dashboard, dashboard_id)
+    if not dashboard:
+        raise HTTPException(status_code=404, detail="Dashboard bulunamadı.")
+    _ensure_can_manage(current_user, dashboard)
+
+    if payload.title is not None:
+        dashboard.title = payload.title.strip()
+    if payload.description is not None:
+        dashboard.description = payload.description.strip() or None
+
+    await db.commit()
+    await db.refresh(dashboard)
+    return {
+        "id": dashboard.id,
+        "title": dashboard.title,
+        "description": dashboard.description,
+        "created_by": dashboard.created_by,
+    }
+
+
+@router.delete("/{dashboard_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_dashboard(
+    dashboard_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    dashboard = await db.get(Dashboard, dashboard_id)
+    if not dashboard:
+        raise HTTPException(status_code=404, detail="Dashboard bulunamadı.")
+    _ensure_can_manage(current_user, dashboard)
+
+    await db.delete(dashboard)
+    await db.commit()
+
+
+@router.get("/{dashboard_id}/load")
+async def load_dashboard_with_widgets(
+    dashboard_id: int,
+    global_date_from: Optional[str] = Query(None),
+    global_date_to: Optional[str] = Query(None),
+    force_refresh: bool = Query(False),
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    stmt = (
+        select(Dashboard)
+        .options(
+            selectinload(Dashboard.widgets)
+            .selectinload(DashboardWidget.report)
+            .selectinload(Report.datasource)
+        )
+        .where(Dashboard.id == dashboard_id)
+    )
+    result = await db.execute(stmt)
+    dashboard = result.scalar_one_or_none()
+    if not dashboard:
+        raise HTTPException(status_code=404, detail="Dashboard bulunamadı.")
+
+    async def _fetch_single_widget(widget: DashboardWidget) -> dict:
+        rep: Report = widget.report
+        ds: DataSource = rep.datasource
+        try:
+            config = QueryConfig(**rep.query_config)
+            query_res = await execute_dynamic_query(
+                ds,
+                config,
+                global_date_from=global_date_from,
+                global_date_to=global_date_to,
+                force_refresh=force_refresh,
+            )
+            return {
+                "widget_id": widget.id,
+                "position": widget.position or {"x": 0, "y": 0, "w": 6, "h": 4},
+                "report": {
+                    "id": rep.id,
+                    "name": rep.name,
+                    "description": rep.description,
+                    "chart_type": rep.chart_type,
+                    "datasource_name": ds.name,
+                },
+                "data": query_res,
+                "error": None,
+            }
+        except Exception as exc:
+            return {
+                "widget_id": widget.id,
+                "position": widget.position or {"x": 0, "y": 0, "w": 6, "h": 4},
+                "report": {
+                    "id": rep.id,
+                    "name": rep.name,
+                    "description": rep.description,
+                    "chart_type": rep.chart_type,
+                    "datasource_name": ds.name if ds else "",
+                },
+                "data": None,
+                "error": str(exc),
+            }
+
+    sorted_widgets = sorted(
+        dashboard.widgets,
+        key=lambda w: ((w.position or {}).get("y", 0), (w.position or {}).get("x", 0), w.id),
+    )
+    widget_results = await asyncio.gather(*[_fetch_single_widget(w) for w in sorted_widgets])
+
+    return {
+        "id": dashboard.id,
+        "title": dashboard.title,
+        "description": dashboard.description,
+        "created_by": dashboard.created_by,
+        "widgets": widget_results,
+    }
+
+
+@router.post("/{dashboard_id}/widgets", status_code=status.HTTP_201_CREATED)
+async def add_widget_to_dashboard(
+    dashboard_id: int,
+    payload: WidgetAddRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    dashboard = await db.get(Dashboard, dashboard_id)
+    if not dashboard:
+        raise HTTPException(status_code=404, detail="Dashboard bulunamadı.")
+    _ensure_can_manage(current_user, dashboard)
+
+    report = await db.get(Report, payload.report_id)
+    if not report:
+        raise HTTPException(status_code=404, detail="Eklenecek rapor bulunamadı.")
+
+    widget = DashboardWidget(
+        dashboard_id=dashboard_id,
+        report_id=payload.report_id,
+        position=payload.position,
+    )
+    db.add(widget)
+    await db.commit()
+    await db.refresh(widget)
+    return {"widget_id": widget.id, "report_id": widget.report_id, "position": widget.position}
+
+
+@router.put("/{dashboard_id}/layout")
+async def update_dashboard_layout(
+    dashboard_id: int,
+    items: list[WidgetLayoutItem],
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    dashboard = await db.get(Dashboard, dashboard_id)
+    if not dashboard:
+        raise HTTPException(status_code=404, detail="Dashboard bulunamadı.")
+    _ensure_can_manage(current_user, dashboard)
+
+    for item in items:
+        widget = await db.get(DashboardWidget, item.widget_id)
+        if widget and widget.dashboard_id == dashboard_id:
+            widget.position = item.position
+    await db.commit()
+    return {"success": True}
+
+
+@router.delete("/{dashboard_id}/widgets/{widget_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_widget_from_dashboard(
+    dashboard_id: int,
+    widget_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    dashboard = await db.get(Dashboard, dashboard_id)
+    if not dashboard:
+        raise HTTPException(status_code=404, detail="Dashboard bulunamadı.")
+    _ensure_can_manage(current_user, dashboard)
+
+    widget = await db.get(DashboardWidget, widget_id)
+    if not widget or widget.dashboard_id != dashboard_id:
+        raise HTTPException(status_code=404, detail="Widget bulunamadı.")
+    await db.delete(widget)
+    await db.commit()
+===== FILE: backend/app/routers/datasources.py =====
+import asyncio
+from datetime import datetime
+from typing import Optional
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.connectors import (
+    FileConnector,
+    NewsWebConnector,
+    PostgresConnector,
+    RestApiConnector,
+    drop_staging_table,
+    get_connector,
+    invalidate_datasource_cache,
+)
+from app.database import get_db
+from app.models import DataSource, User
+from app.schemas import (
+    DataSourceCreate,
+    DataSourceOut,
+    DataSourceTestRequest,
+    DataSourceUpdate,
+    TableSchema,
+)
+from app.security import get_current_user, require_roles, encrypt_secret
+
+router = APIRouter(prefix="/api/datasources", tags=["Data Sources"])
+
+
+def _to_out(ds: DataSource) -> DataSourceOut:
+    return DataSourceOut(
+        id=ds.id,
+        name=ds.name,
+        source_type=ds.source_type,
+        connection_meta=ds.connection_meta,
+        has_secret=bool(ds.encrypted_secret),
+        created_at=ds.created_at,
+    )
+
+
+@router.get("", response_model=list[DataSourceOut])
+async def list_datasources(
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    result = await db.execute(select(DataSource).order_by(DataSource.created_at.desc()))
+    return [_to_out(ds) for ds in result.scalars().all()]
+
+
+@router.post("/test")
+async def test_new_connection(
+    payload: DataSourceTestRequest,
+    _: User = Depends(require_roles(["admin"])),
+):
+    if payload.source_type == "postgresql":
+        connector = PostgresConnector("postgresql", payload.connection_meta, payload.secret)
+    elif payload.source_type == "news_web":
+        connector = NewsWebConnector("news_web", payload.connection_meta, None)
+    else:
+        connector = RestApiConnector("rest_api", payload.connection_meta, payload.secret)
+
+    ok, message = await connector.test_connection()
+    if not ok:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=message)
+    return {"success": True, "message": message}
+
+
+@router.post("/{ds_id}/test")
+async def test_existing_connection(
+    ds_id: int,
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(require_roles(["admin"])),
+):
+    ds = await db.get(DataSource, ds_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+    connector = get_connector(ds)
+    ok, message = await connector.test_connection()
+    if not ok:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=message)
+    return {"success": True, "message": message}
+
+
+@router.post("", response_model=DataSourceOut, status_code=status.HTTP_201_CREATED)
+async def create_datasource(
+    payload: DataSourceCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_roles(["admin"])),
+):
+    meta = dict(payload.connection_meta)
+
+    if payload.source_type == "postgresql":
+        connector = PostgresConnector("postgresql", meta, payload.secret)
+        ok, msg = await connector.test_connection()
+        if not ok:
+            raise HTTPException(status_code=400, detail=msg)
+
+    elif payload.source_type == "rest_api":
+        connector = RestApiConnector("rest_api", meta, payload.secret)
+        try:
+            table_name, row_count = await connector.sync_to_staging()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"REST API verisi çekilemedi: {exc}")
+        meta["target_table"] = table_name
+        meta["row_count"] = row_count
+        meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+
+    elif payload.source_type == "news_web":
+        connector = NewsWebConnector("news_web", meta, None)
+        try:
+            table_name, row_count = await connector.sync_to_staging()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Haber verisi çekilemedi: {exc}")
+        meta["target_table"] = table_name
+        meta["row_count"] = row_count
+        meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+
+    ds = DataSource(
+        name=payload.name,
+        source_type=payload.source_type,
+        connection_meta=meta,
+        encrypted_secret=encrypt_secret(payload.secret),
+        created_by=current_user.id,
+    )
+    db.add(ds)
+    await db.commit()
+    await db.refresh(ds)
+    return _to_out(ds)
+
+
+@router.post("/upload", response_model=DataSourceOut, status_code=status.HTTP_201_CREATED)
+async def upload_file_datasource(
+    name: str = Form(...),
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_roles(["admin"])),
+):
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Dosya adı geçersiz.")
+
+    content = await file.read()
+    try:
+        table_name, row_count = await FileConnector.ingest_file(content, file.filename)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Dosya işleme hatası: {exc}")
+
+    ds = DataSource(
+        name=name,
+        source_type="file",
+        connection_meta={
+            "filename": file.filename,
+            "target_table": table_name,
+            "row_count": row_count,
+        },
+        encrypted_secret=None,
+        created_by=current_user.id,
+    )
+    db.add(ds)
+    await db.commit()
+    await db.refresh(ds)
+    return _to_out(ds)
+
+
+@router.put("/{ds_id}", response_model=DataSourceOut)
+async def update_datasource(
+    ds_id: int,
+    payload: DataSourceUpdate,
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(require_roles(["admin"])),
+):
+    ds = await db.get(DataSource, ds_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+
+    if payload.name is not None:
+        ds.name = payload.name
+
+    if payload.connection_meta is not None:
+        merged_meta = dict(ds.connection_meta)
+        merged_meta.update(payload.connection_meta)
+        ds.connection_meta = merged_meta
+
+    if payload.secret is not None and payload.secret != "":
+        ds.encrypted_secret = encrypt_secret(payload.secret)
+
+    # REST API veya Haber/Web kaynağı ise güncel ayarlarla tabloyu yenile
+    if ds.source_type in ("rest_api", "news_web"):
+        connector = get_connector(ds)
+        assert isinstance(connector, (RestApiConnector, NewsWebConnector))
+        try:
+            existing_tbl = ds.connection_meta.get("target_table")
+            table_name, row_count = await connector.sync_to_staging(existing_table=existing_tbl)
+            updated_meta = dict(ds.connection_meta)
+            updated_meta["target_table"] = table_name
+            updated_meta["row_count"] = row_count
+            updated_meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+            ds.connection_meta = updated_meta
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Senkronizasyon hatası: {exc}")
+
+    await db.commit()
+    await db.refresh(ds)
+    await invalidate_datasource_cache(ds.id)
+    return _to_out(ds)
+
+
+@router.post("/{ds_id}/sync", response_model=DataSourceOut)
+async def sync_rest_api_datasource(
+    ds_id: int,
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(require_roles(["admin"])),
+):
+    ds = await db.get(DataSource, ds_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+    if ds.source_type not in ("rest_api", "news_web"):
+        raise HTTPException(
+            status_code=400,
+            detail="Yalnızca REST API ve Haber/Web İzleme kaynakları senkronize edilebilir.",
+        )
+
+    connector = get_connector(ds)
+    assert isinstance(connector, (RestApiConnector, NewsWebConnector))
+    try:
+        table_name, row_count = await connector.sync_to_staging(
+            existing_table=ds.connection_meta.get("target_table")
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Senkronizasyon hatası: {exc}")
+
+    updated_meta = dict(ds.connection_meta)
+    updated_meta["target_table"] = table_name
+    updated_meta["row_count"] = row_count
+    updated_meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+    ds.connection_meta = updated_meta
+
+    await db.commit()
+    await db.refresh(ds)
+    await invalidate_datasource_cache(ds.id)
+    return _to_out(ds)
+
+
+@router.delete("/{ds_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_datasource(
+    ds_id: int,
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(require_roles(["admin"])),
+):
+    ds = await db.get(DataSource, ds_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+
+    target_table = (
+        ds.connection_meta.get("target_table")
+        if ds.source_type in ("file", "rest_api", "news_web")
+        else None
+    )
+    await db.delete(ds)
+    await db.commit()
+
+    if target_table:
+        await asyncio.to_thread(drop_staging_table, target_table)
+    await invalidate_datasource_cache(ds_id)
+
+
+@router.get("/{ds_id}/schema", response_model=list[TableSchema])
+async def get_datasource_schema(
+    ds_id: int,
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(require_roles(["admin", "analyst"])),
+):
+    ds = await db.get(DataSource, ds_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+
+    connector = get_connector(ds)
+    try:
+        return await connector.discover_schema()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Şema keşfi başarısız: {exc}")
+
+===== FILE: backend/app/routers/__init__.py =====
+
+===== FILE: backend/app/routers/reports.py =====
+import asyncio
+import io
+from typing import Literal, Optional
+
+import pandas as pd
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import StreamingResponse
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database import get_db
+from app.models import DataSource, Report, User
+from app.query_engine import execute_dynamic_query
+from app.report_schemas import (
+    QueryConfig,
+    ReportCreate,
+    ReportExecuteRequest,
+    ReportOut,
+    ReportPreviewRequest,
+    ReportUpdate,
+)
+from app.security import get_current_user, require_roles
+
+router = APIRouter(prefix="/api/reports", tags=["Reports"])
+
+
+@router.get("", response_model=list[ReportOut])
+async def list_reports(
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    result = await db.execute(select(Report).order_by(Report.created_at.desc()))
+    return result.scalars().all()
+
+
+@router.get("/{report_id}", response_model=ReportOut)
+async def get_report(
+    report_id: int,
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    report = await db.get(Report, report_id)
+    if not report:
+        raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
+    return report
+
+
+@router.post("/preview")
+async def preview_report(
+    payload: ReportPreviewRequest,
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(require_roles(["admin", "analyst"])),
+):
+    ds = await db.get(DataSource, payload.datasource_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+
+    try:
+        data = await execute_dynamic_query(ds, payload.query_config, force_refresh=payload.force_refresh)
+        return {"chart_type": payload.chart_type, **data}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("", response_model=ReportOut, status_code=status.HTTP_201_CREATED)
+async def create_report(
+    payload: ReportCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
+):
+    ds = await db.get(DataSource, payload.datasource_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+
+    report = Report(
+        name=payload.name,
+        description=payload.description,
+        datasource_id=payload.datasource_id,
+        chart_type=payload.chart_type,
+        query_config=payload.query_config.model_dump(),
+        created_by=current_user.id,
+    )
+    db.add(report)
+    await db.commit()
+    await db.refresh(report)
+    return report
+
+
+@router.put("/{report_id}", response_model=ReportOut)
+async def update_report(
+    report_id: int,
+    payload: ReportUpdate,
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(require_roles(["admin", "analyst"])),
+):
+    report = await db.get(Report, report_id)
+    if not report:
+        raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
+
+    if payload.name is not None:
+        report.name = payload.name
+    if payload.description is not None:
+        report.description = payload.description
+    if payload.datasource_id is not None:
+        report.datasource_id = payload.datasource_id
+    if payload.chart_type is not None:
+        report.chart_type = payload.chart_type
+    if payload.query_config is not None:
+        report.query_config = payload.query_config.model_dump()
+
+    await db.commit()
+    await db.refresh(report)
+    return report
+
+
+@router.delete("/{report_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_report(
+    report_id: int,
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(require_roles(["admin", "analyst"])),
+):
+    report = await db.get(Report, report_id)
+    if not report:
+        raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
+    await db.delete(report)
+    await db.commit()
+
+
+@router.post("/{report_id}/execute")
+async def execute_saved_report(
+    report_id: int,
+    payload: ReportExecuteRequest = ReportExecuteRequest(),
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    report = await db.get(Report, report_id)
+    if not report:
+        raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
+    ds = await db.get(DataSource, report.datasource_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+
+    try:
+        config = QueryConfig(**report.query_config)
+        data = await execute_dynamic_query(
+            ds,
+            config,
+            global_date_from=payload.global_date_from,
+            global_date_to=payload.global_date_to,
+            force_refresh=payload.force_refresh,
+        )
+        return {"report_id": report.id, "name": report.name, "chart_type": report.chart_type, **data}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/{report_id}/export")
+async def export_report_data(
+    report_id: int,
+    format: Literal["csv", "xlsx"] = Query("csv"),
+    global_date_from: Optional[str] = Query(None),
+    global_date_to: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    _: User = Depends(get_current_user),
+):
+    report = await db.get(Report, report_id)
+    if not report:
+        raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
+    ds = await db.get(DataSource, report.datasource_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+
+    config = QueryConfig(**report.query_config)
+    result = await execute_dynamic_query(
+        ds, config, global_date_from=global_date_from, global_date_to=global_date_to
+    )
+
+    rows = result["rows"]
+    df = pd.DataFrame(rows) if rows else pd.DataFrame(columns=["dimension_value", "metric_value"])
+    rename_map = {}
+    if "dimension_value" in df.columns and result.get("dimension_label"):
+        rename_map["dimension_value"] = result["dimension_label"]
+    if "metric_value" in df.columns and result.get("metric_label"):
+        rename_map["metric_value"] = result["metric_label"]
+    df = df.rename(columns=rename_map)
+
+    safe_filename = f"rapor_{report.id}"
+
+    if format == "csv":
+        csv_buffer = io.StringIO()
+        df.to_csv(csv_buffer, index=False, encoding="utf-8-sig")
+        csv_buffer.seek(0)
+        return StreamingResponse(
+            iter([csv_buffer.getvalue()]),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{safe_filename}.csv"'},
+        )
+
+    def _build_excel() -> io.BytesIO:
+        excel_buffer = io.BytesIO()
+        with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+            df.to_excel(writer, index=False, sheet_name="Rapor Verisi")
+        excel_buffer.seek(0)
+        return excel_buffer
+
+    excel_stream = await asyncio.to_thread(_build_excel)
+    return StreamingResponse(
+        excel_stream,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{safe_filename}.xlsx"'},
+    )
+===== FILE: backend/app/schemas.py =====
+from datetime import datetime
+from typing import Any, Literal, Optional
+from pydantic import BaseModel, Field
+
+# --- Auth Şemaları ---
+class UserCreate(BaseModel):
+    email: str
+    full_name: str
+    password: str
+    role: Literal["admin", "analyst", "viewer"] = "viewer"
+
+class UserOut(BaseModel):
+    id: int
+    email: str
+    full_name: str
+    role: str
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+class TokenOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserOut
+
+# --- Veri Kaynağı Şemaları ---
+class DataSourceTestRequest(BaseModel):
+    source_type: Literal["postgresql", "rest_api", "news_web"]
+    connection_meta: dict[str, Any]
+    secret: Optional[str] = None  # PG şifresi veya API Bearer token
+
+class DataSourceCreate(BaseModel):
+    name: str = Field(..., min_length=2, max_length=150)
+    source_type: Literal["postgresql", "rest_api", "news_web"]
+    connection_meta: dict[str, Any]
+    secret: Optional[str] = None
+
+class DataSourceUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=2, max_length=150)
+    connection_meta: Optional[dict[str, Any]] = None
+    secret: Optional[str] = None  # Dolu gönderilirse şifreyi günceller, boşsa eskisini korur
+
+class DataSourceOut(BaseModel):
+    id: int
+    name: str
+    source_type: str
+    connection_meta: dict[str, Any]
+    has_secret: bool
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+class ColumnSchema(BaseModel):
+    name: str
+    raw_type: str
+    normalized_type: Literal["number", "date", "boolean", "text"]
+
+class TableSchema(BaseModel):
+    schema_name: str
+    table_name: str
+    full_name: str
+    columns: list[ColumnSchema]
+
+===== FILE: backend/app/security.py =====
+from datetime import datetime, timedelta
+from typing import Optional
+from cryptography.fernet import Fernet
+from fastapi import Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import settings
+from app.database import get_db
+from app.models import User
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
+fernet = Fernet(settings.FERNET_KEY.encode())
+
+ALGORITHM = "HS256"
+
+# --- Bağlantı Şifreleri İçin Simetrik Şifreleme ---
+def encrypt_secret(plain_text: Optional[str]) -> Optional[str]:
+    if not plain_text:
+        return None
+    return fernet.encrypt(plain_text.encode()).decode()
+
+def decrypt_secret(cipher_text: Optional[str]) -> Optional[str]:
+    if not cipher_text:
+        return None
+    return fernet.decrypt(cipher_text.encode()).decode()
+
+# --- Kullanıcı Parolası & JWT ---
+def hash_password(password: str) -> str:
+    return pwd_context.hash(password)
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    return pwd_context.verify(plain_password, hashed_password)
+
+def create_access_token(data: dict) -> str:
+    to_encode = data.copy()
+    expire = datetime.utcnow() + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    to_encode.update({"exp": expire})
+    return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=ALGORITHM)
+
+async def get_current_user(
+    token: str = Depends(oauth2_scheme),
+    db: AsyncSession = Depends(get_db)
+) -> User:
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Oturum doğrulanamadı",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    try:
+        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
+        email: str = payload.get("sub")
+        if email is None:
+            raise credentials_exception
+    except JWTError:
+        raise credentials_exception
+
+    result = await db.execute(select(User).where(User.email == email))
+    user = result.scalar_one_or_none()
+    if user is None:
+        raise credentials_exception
+    return user
+
+def require_roles(allowed_roles: list[str]):
+    async def role_checker(current_user: User = Depends(get_current_user)) -> User:
+        if current_user.role not in allowed_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Bu işlem için yetkiniz yok. Gerekli roller: {', '.join(allowed_roles)}"
+            )
+        return current_user
+    return role_checker

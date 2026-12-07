@@ -3,14 +3,50 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 
-from app.database import AsyncSessionLocal, Base, engine
+from app.config import settings
+from app.database import AsyncSessionLocal
 from app.models import Dashboard, DashboardWidget, DataSource, Report, User
 from app.routers import auth, dashboards, datasources, reports
 from app.security import hash_password
 
+INSECURE_DEFAULT_SECRETS = {
+    "super-secret-jwt-key-change-in-production",
+    "changeme",
+    "secret",
+}
+
+
+def _validate_runtime_security() -> None:
+    """Üretim ortamında zayıf veya varsayılan JWT anahtarıyla başlamayı engeller."""
+    if settings.APP_ENV.lower() == "production":
+        if settings.SECRET_KEY in INSECURE_DEFAULT_SECRETS or len(settings.SECRET_KEY) < 32:
+            raise RuntimeError(
+                "GÜVENLİK HATASI: Üretim ortamında güçlü ve en az 32 karakterlik bir SECRET_KEY tanımlanmalıdır."
+            )
+
+
+async def bootstrap_initial_admin() -> None:
+    """Üretim ortamında veritabanı boşsa .env üzerinden tanımlanan ilk yöneticiyi oluşturur."""
+    if not settings.INITIAL_ADMIN_EMAIL or not settings.INITIAL_ADMIN_PASSWORD:
+        return
+
+    async with AsyncSessionLocal() as db:
+        any_user = await db.execute(select(User.id).limit(1))
+        if any_user.scalar_one_or_none():
+            return
+
+        admin_user = User(
+            email=settings.INITIAL_ADMIN_EMAIL.strip().lower(),
+            full_name=settings.INITIAL_ADMIN_NAME.strip(),
+            hashed_password=hash_password(settings.INITIAL_ADMIN_PASSWORD),
+            role="admin",
+        )
+        db.add(admin_user)
+        await db.commit()
+
 
 async def seed_initial_data() -> None:
-    """İlk çalıştırmada kurumsal kullanıcıları, belediye veri ambarını, raporları ve panelleri oluşturur."""
+    """Yalnızca geliştirme (development) ortamında demo kullanıcıları, SBB veri ambarı, raporlar ve panelleri oluşturur."""
     async with AsyncSessionLocal() as db:
         existing_admin = await db.execute(select(User).where(User.email == "admin@minibi.local"))
         if existing_admin.scalar_one_or_none():
@@ -369,21 +405,38 @@ async def seed_initial_data() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    await seed_initial_data()
+    _validate_runtime_security()
+
+    is_dev = settings.APP_ENV.lower() == "development"
+    if is_dev and settings.ENABLE_DEMO_SEED:
+        await seed_initial_data()
+    else:
+        await bootstrap_initial_admin()
+
     yield
 
+
+is_development = settings.APP_ENV.lower() == "development"
 
 app = FastAPI(
     title="Samsun Büyükşehir Belediyesi | Veri Analitiği ve Raporlama API",
     version="1.0.0",
     lifespan=lifespan,
+    docs_url="/docs" if is_development else None,
+    redoc_url="/redoc" if is_development else None,
+    openapi_url="/openapi.json" if is_development else None,
 )
+
+allowed_origins = [o.strip() for o in settings.CORS_ORIGINS.split(",") if o.strip()]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"^http://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?$",
+    allow_origins=allowed_origins,
+    allow_origin_regex=(
+        r"^http://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?$"
+        if is_development
+        else None
+    ),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -400,14 +453,15 @@ async def health_check():
     return {"status": "ok"}
 
 
-@app.get("/api/external-feed", tags=["Kurumsal Canlı Akış"])
-async def external_municipal_feed():
-    """REST API veri kaynağı testleri için örnek Samsun belediye saha verisi."""
-    return [
-        {"ilce": "İlkadım", "birim": "Çevre Koruma", "hizmet": "Atık Toplama (Ton)", "miktar": 342, "ekip_sayisi": 28, "tarih": "2026-11-29"},
-        {"ilce": "Atakum", "birim": "Fen İşleri", "hizmet": "Sıcak Asfalt (Ton)", "miktar": 510, "ekip_sayisi": 16, "tarih": "2026-11-30"},
-        {"ilce": "Canik", "birim": "Park ve Bahçeler", "hizmet": "Yeşil Alan Bakımı (Dönüm)", "miktar": 86, "ekip_sayisi": 14, "tarih": "2026-12-01"},
-        {"ilce": "Bafra", "birim": "Fen İşleri", "hizmet": "Kırsal Yol Bakımı (Km)", "miktar": 44, "ekip_sayisi": 12, "tarih": "2026-12-02"},
-        {"ilce": "Çarşamba", "birim": "Sosyal Hizmetler", "hizmet": "Destek Alan Hane", "miktar": 275, "ekip_sayisi": 19, "tarih": "2026-12-03"},
-        {"ilce": "Tekkeköy", "birim": "Çevre Koruma", "hizmet": "Geri Dönüşüm (Ton)", "miktar": 128, "ekip_sayisi": 11, "tarih": "2026-12-04"},
-    ]
+if is_development:
+    @app.get("/api/external-feed", tags=["Kurumsal Canlı Akış"])
+    async def external_municipal_feed():
+        """Geliştirme ortamında REST API veri kaynağı testleri için örnek Samsun belediye saha verisi."""
+        return [
+            {"ilce": "İlkadım", "birim": "Çevre Koruma", "hizmet": "Atık Toplama (Ton)", "miktar": 342, "ekip_sayisi": 28, "tarih": "2026-11-29"},
+            {"ilce": "Atakum", "birim": "Fen İşleri", "hizmet": "Sıcak Asfalt (Ton)", "miktar": 510, "ekip_sayisi": 16, "tarih": "2026-11-30"},
+            {"ilce": "Canik", "birim": "Park ve Bahçeler", "hizmet": "Yeşil Alan Bakımı (Dönüm)", "miktar": 86, "ekip_sayisi": 14, "tarih": "2026-12-01"},
+            {"ilce": "Bafra", "birim": "Fen İşleri", "hizmet": "Kırsal Yol Bakımı (Km)", "miktar": 44, "ekip_sayisi": 12, "tarih": "2026-12-02"},
+            {"ilce": "Çarşamba", "birim": "Sosyal Hizmetler", "hizmet": "Destek Alan Hane", "miktar": 275, "ekip_sayisi": 19, "tarih": "2026-12-03"},
+            {"ilce": "Tekkeköy", "birim": "Çevre Koruma", "hizmet": "Geri Dönüşüm (Ton)", "miktar": 128, "ekip_sayisi": 11, "tarih": "2026-12-04"},
+        ]

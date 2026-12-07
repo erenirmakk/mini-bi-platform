@@ -1,6 +1,6 @@
 import asyncio
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -15,13 +15,27 @@ from app.report_schemas import (
     WidgetAddRequest,
     WidgetLayoutItem,
 )
-from app.security import get_current_user
+from app.security import (
+    apply_department_scope,
+    check_department_access,
+    get_current_user,
+    resolve_target_department_id,
+    write_audit_log,
+)
 
 router = APIRouter(prefix="/api/dashboards", tags=["Dashboards"])
 
 
 def _ensure_can_manage(user: User, dashboard: Dashboard) -> None:
-    if user.role in ("admin", "analyst") or dashboard.created_by == user.id:
+    if user.role == "admin":
+        return
+    check_department_access(dashboard.department_id, user)
+    if dashboard.department_id is None and dashboard.created_by != user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Kurumsal genel panelleri yalnızca yöneticiler veya oluşturan kullanıcı düzenleyebilir.",
+        )
+    if user.role == "analyst" or dashboard.created_by == user.id:
         return
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
@@ -32,13 +46,14 @@ def _ensure_can_manage(user: User, dashboard: Dashboard) -> None:
 @router.get("")
 async def list_dashboards(
     db: AsyncSession = Depends(get_db),
-    _: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
 ):
-    stmt = (
-        select(Dashboard)
-        .options(selectinload(Dashboard.widgets))
-        .order_by(Dashboard.id.asc())
-    )
+    stmt = apply_department_scope(
+        select(Dashboard).options(selectinload(Dashboard.widgets)),
+        Dashboard,
+        current_user,
+    ).order_by(Dashboard.id.asc())
+
     result = await db.execute(stmt)
     dashboards = result.scalars().all()
     return [
@@ -46,6 +61,7 @@ async def list_dashboards(
             "id": d.id,
             "title": d.title,
             "description": d.description,
+            "department_id": d.department_id,
             "created_by": d.created_by,
             "widget_count": len(d.widgets),
         }
@@ -56,21 +72,40 @@ async def list_dashboards(
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_dashboard(
     payload: DashboardCreate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    target_dept_id = resolve_target_department_id(
+        getattr(payload, "department_id", None), current_user
+    )
+
     dashboard = Dashboard(
         title=payload.title.strip(),
         description=(payload.description or "").strip() or None,
+        department_id=target_dept_id,
         created_by=current_user.id,
     )
     db.add(dashboard)
+    await db.flush()
+
+    await write_audit_log(
+        db,
+        action="dashboard.create",
+        user=current_user,
+        resource_type="dashboard",
+        resource_id=dashboard.id,
+        details={"title": dashboard.title, "department_id": dashboard.department_id},
+        request=request,
+        commit=False,
+    )
     await db.commit()
     await db.refresh(dashboard)
     return {
         "id": dashboard.id,
         "title": dashboard.title,
         "description": dashboard.description,
+        "department_id": dashboard.department_id,
         "created_by": dashboard.created_by,
         "widget_count": 0,
     }
@@ -80,6 +115,7 @@ async def create_dashboard(
 async def update_dashboard(
     dashboard_id: int,
     payload: DashboardUpdate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -92,13 +128,28 @@ async def update_dashboard(
         dashboard.title = payload.title.strip()
     if payload.description is not None:
         dashboard.description = payload.description.strip() or None
+    if "department_id" in payload.model_fields_set:
+        dashboard.department_id = resolve_target_department_id(
+            getattr(payload, "department_id", None), current_user
+        )
 
+    await write_audit_log(
+        db,
+        action="dashboard.update",
+        user=current_user,
+        resource_type="dashboard",
+        resource_id=dashboard.id,
+        details={"title": dashboard.title, "department_id": dashboard.department_id},
+        request=request,
+        commit=False,
+    )
     await db.commit()
     await db.refresh(dashboard)
     return {
         "id": dashboard.id,
         "title": dashboard.title,
         "description": dashboard.description,
+        "department_id": dashboard.department_id,
         "created_by": dashboard.created_by,
     }
 
@@ -106,6 +157,7 @@ async def update_dashboard(
 @router.delete("/{dashboard_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_dashboard(
     dashboard_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -114,6 +166,17 @@ async def delete_dashboard(
         raise HTTPException(status_code=404, detail="Dashboard bulunamadı.")
     _ensure_can_manage(current_user, dashboard)
 
+    dashboard_title = dashboard.title
+    await write_audit_log(
+        db,
+        action="dashboard.delete",
+        user=current_user,
+        resource_type="dashboard",
+        resource_id=dashboard_id,
+        details={"title": dashboard_title},
+        request=request,
+        commit=False,
+    )
     await db.delete(dashboard)
     await db.commit()
 
@@ -125,7 +188,7 @@ async def load_dashboard_with_widgets(
     global_date_to: Optional[str] = Query(None),
     force_refresh: bool = Query(False),
     db: AsyncSession = Depends(get_db),
-    _: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
 ):
     stmt = (
         select(Dashboard)
@@ -141,10 +204,16 @@ async def load_dashboard_with_widgets(
     if not dashboard:
         raise HTTPException(status_code=404, detail="Dashboard bulunamadı.")
 
+    check_department_access(dashboard.department_id, current_user)
+
     async def _fetch_single_widget(widget: DashboardWidget) -> dict:
         rep: Report = widget.report
         ds: DataSource = rep.datasource
         try:
+            check_department_access(rep.department_id, current_user)
+            if ds:
+                check_department_access(ds.department_id, current_user)
+
             config = QueryConfig(**rep.query_config)
             query_res = await execute_dynamic_query(
                 ds,
@@ -165,6 +234,20 @@ async def load_dashboard_with_widgets(
                 },
                 "data": query_res,
                 "error": None,
+            }
+        except HTTPException as exc:
+            return {
+                "widget_id": widget.id,
+                "position": widget.position or {"x": 0, "y": 0, "w": 6, "h": 4},
+                "report": {
+                    "id": rep.id,
+                    "name": rep.name,
+                    "description": rep.description,
+                    "chart_type": rep.chart_type,
+                    "datasource_name": ds.name if ds else "",
+                },
+                "data": None,
+                "error": exc.detail,
             }
         except Exception as exc:
             return {
@@ -191,6 +274,7 @@ async def load_dashboard_with_widgets(
         "id": dashboard.id,
         "title": dashboard.title,
         "description": dashboard.description,
+        "department_id": dashboard.department_id,
         "created_by": dashboard.created_by,
         "widgets": widget_results,
     }
@@ -200,6 +284,7 @@ async def load_dashboard_with_widgets(
 async def add_widget_to_dashboard(
     dashboard_id: int,
     payload: WidgetAddRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -211,6 +296,7 @@ async def add_widget_to_dashboard(
     report = await db.get(Report, payload.report_id)
     if not report:
         raise HTTPException(status_code=404, detail="Eklenecek rapor bulunamadı.")
+    check_department_access(report.department_id, current_user)
 
     widget = DashboardWidget(
         dashboard_id=dashboard_id,
@@ -218,6 +304,18 @@ async def add_widget_to_dashboard(
         position=payload.position,
     )
     db.add(widget)
+    await db.flush()
+
+    await write_audit_log(
+        db,
+        action="dashboard.widget.add",
+        user=current_user,
+        resource_type="dashboard",
+        resource_id=dashboard_id,
+        details={"widget_id": widget.id, "report_id": payload.report_id},
+        request=request,
+        commit=False,
+    )
     await db.commit()
     await db.refresh(widget)
     return {"widget_id": widget.id, "report_id": widget.report_id, "position": widget.position}
@@ -247,6 +345,7 @@ async def update_dashboard_layout(
 async def remove_widget_from_dashboard(
     dashboard_id: int,
     widget_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -258,5 +357,16 @@ async def remove_widget_from_dashboard(
     widget = await db.get(DashboardWidget, widget_id)
     if not widget or widget.dashboard_id != dashboard_id:
         raise HTTPException(status_code=404, detail="Widget bulunamadı.")
+
+    await write_audit_log(
+        db,
+        action="dashboard.widget.remove",
+        user=current_user,
+        resource_type="dashboard",
+        resource_id=dashboard_id,
+        details={"widget_id": widget_id, "report_id": widget.report_id},
+        request=request,
+        commit=False,
+    )
     await db.delete(widget)
     await db.commit()

@@ -9,7 +9,7 @@ from datetime import datetime
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from typing import Any, Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote_plus, urljoin, urlparse
 
 import asyncpg
 import httpx
@@ -81,9 +81,22 @@ class BaseConnector(ABC):
         """Dinamik sorgu motorunun kullanacağı bağlantı URL'si ve izinli şema bilgisini döner."""
         ...
 
-
+FORBIDDEN_SCHEMAS = frozenset({
+    "public",
+    "pg_catalog",
+    "information_schema",
+    "pg_toast",
+})
 class PostgresConnector(BaseConnector):
     """Harici (veya dahili örnek) PostgreSQL veritabanı bağlayıcısı."""
+
+    def _validate_schema(self, schema: Optional[str]) -> Optional[str]:
+        if not schema:
+            return None
+        normalized = schema.strip().lower()
+        if normalized in FORBIDDEN_SCHEMAS or normalized.startswith("pg_"):
+            raise ValueError(f"'{schema}' şemasına erişim güvenlik politikası gereği engellenmiştir.")
+        return schema.strip()
 
     def _build_dsn(self) -> str:
         if self.meta.get("use_internal_sample"):
@@ -91,9 +104,9 @@ class PostgresConnector(BaseConnector):
 
         host = self.meta.get("host", "localhost")
         port = int(self.meta.get("port", 5432))
-        dbname = self.meta.get("database", "")
-        user = self.meta.get("username", "")
-        password = self.secret or ""
+        dbname = quote_plus(str(self.meta.get("database", "")))
+        user = quote_plus(str(self.meta.get("username", "")))
+        password = quote_plus(str(self.secret or ""))
         return f"postgresql://{user}:{password}@{host}:{port}/{dbname}"
 
     async def test_connection(self) -> tuple[bool, str]:
@@ -108,7 +121,7 @@ class PostgresConnector(BaseConnector):
 
     async def discover_schema(self) -> list[dict[str, Any]]:
         dsn = self._build_dsn()
-        target_schema = self.meta.get("schema")
+        target_schema = self._validate_schema(self.meta.get("schema"))
 
         conn = await asyncpg.connect(dsn=dsn, timeout=8)
         try:
@@ -127,7 +140,8 @@ class PostgresConnector(BaseConnector):
                     """
                     SELECT table_schema, table_name, column_name, data_type
                     FROM information_schema.columns
-                    WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+                    WHERE LOWER(table_schema) NOT IN ('public', 'pg_catalog', 'information_schema', 'pg_toast')
+                      AND LOWER(table_schema) NOT LIKE 'pg_%'
                     ORDER BY table_schema, table_name, ordinal_position
                     """
                 )
@@ -156,7 +170,7 @@ class PostgresConnector(BaseConnector):
     def get_query_target(self) -> dict[str, Any]:
         return {
             "dsn": self._build_dsn(),
-            "allowed_schema": self.meta.get("schema"),
+            "allowed_schema": self._validate_schema(self.meta.get("schema")),
         }
 
 

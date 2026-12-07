@@ -40,6 +40,8 @@ services:
       REDIS_URL: redis://redis:6379/0
       SECRET_KEY: super-secret-jwt-key-change-in-production
       FERNET_KEY: ZmVybmV0X2tleV9mb3JfbWluaV9iaV9wcm9qZWN0XzE=
+      APP_ENV: "development"
+      ENABLE_DEMO_SEED: "true"
     volumes:
       - ./backend:/app
     depends_on:

@@ -1,7 +1,7 @@
 import asyncio
 from datetime import datetime
 from typing import Optional
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,7 +23,15 @@ from app.schemas import (
     DataSourceUpdate,
     TableSchema,
 )
-from app.security import get_current_user, require_roles, encrypt_secret
+from app.security import (
+    apply_department_scope,
+    check_department_access,
+    encrypt_secret,
+    get_current_user,
+    require_roles,
+    resolve_target_department_id,
+    write_audit_log,
+)
 
 router = APIRouter(prefix="/api/datasources", tags=["Data Sources"])
 
@@ -35,6 +43,7 @@ def _to_out(ds: DataSource) -> DataSourceOut:
         source_type=ds.source_type,
         connection_meta=ds.connection_meta,
         has_secret=bool(ds.encrypted_secret),
+        department_id=ds.department_id,
         created_at=ds.created_at,
     )
 
@@ -42,9 +51,11 @@ def _to_out(ds: DataSource) -> DataSourceOut:
 @router.get("", response_model=list[DataSourceOut])
 async def list_datasources(
     db: AsyncSession = Depends(get_db),
-    _: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
 ):
-    result = await db.execute(select(DataSource).order_by(DataSource.created_at.desc()))
+    stmt = apply_department_scope(select(DataSource), DataSource, current_user)
+    stmt = stmt.order_by(DataSource.created_at.desc())
+    result = await db.execute(stmt)
     return [_to_out(ds) for ds in result.scalars().all()]
 
 
@@ -85,9 +96,13 @@ async def test_existing_connection(
 @router.post("", response_model=DataSourceOut, status_code=status.HTTP_201_CREATED)
 async def create_datasource(
     payload: DataSourceCreate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_roles(["admin"])),
 ):
+    target_dept_id = resolve_target_department_id(
+        getattr(payload, "department_id", None), current_user
+    )
     meta = dict(payload.connection_meta)
 
     if payload.source_type == "postgresql":
@@ -120,10 +135,27 @@ async def create_datasource(
         name=payload.name,
         source_type=payload.source_type,
         connection_meta=meta,
-        encrypted_secret=encrypt_secret(payload.secret),
+        encrypted_secret=encrypt_secret(payload.secret) if payload.secret else None,
+        department_id=target_dept_id,
         created_by=current_user.id,
     )
     db.add(ds)
+    await db.flush()
+
+    await write_audit_log(
+        db,
+        action="datasource.create",
+        user=current_user,
+        resource_type="datasource",
+        resource_id=ds.id,
+        details={
+            "name": ds.name,
+            "source_type": ds.source_type,
+            "department_id": ds.department_id,
+        },
+        request=request,
+        commit=False,
+    )
     await db.commit()
     await db.refresh(ds)
     return _to_out(ds)
@@ -131,7 +163,9 @@ async def create_datasource(
 
 @router.post("/upload", response_model=DataSourceOut, status_code=status.HTTP_201_CREATED)
 async def upload_file_datasource(
+    request: Request,
     name: str = Form(...),
+    department_id: Optional[int] = Form(None),
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_roles(["admin"])),
@@ -139,6 +173,7 @@ async def upload_file_datasource(
     if not file.filename:
         raise HTTPException(status_code=400, detail="Dosya adı geçersiz.")
 
+    target_dept_id = resolve_target_department_id(department_id, current_user)
     content = await file.read()
     try:
         table_name, row_count = await FileConnector.ingest_file(content, file.filename)
@@ -154,9 +189,27 @@ async def upload_file_datasource(
             "row_count": row_count,
         },
         encrypted_secret=None,
+        department_id=target_dept_id,
         created_by=current_user.id,
     )
     db.add(ds)
+    await db.flush()
+
+    await write_audit_log(
+        db,
+        action="datasource.upload",
+        user=current_user,
+        resource_type="datasource",
+        resource_id=ds.id,
+        details={
+            "name": ds.name,
+            "filename": file.filename,
+            "row_count": row_count,
+            "department_id": ds.department_id,
+        },
+        request=request,
+        commit=False,
+    )
     await db.commit()
     await db.refresh(ds)
     return _to_out(ds)
@@ -166,8 +219,9 @@ async def upload_file_datasource(
 async def update_datasource(
     ds_id: int,
     payload: DataSourceUpdate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
-    _: User = Depends(require_roles(["admin"])),
+    current_user: User = Depends(require_roles(["admin"])),
 ):
     ds = await db.get(DataSource, ds_id)
     if not ds:
@@ -175,6 +229,11 @@ async def update_datasource(
 
     if payload.name is not None:
         ds.name = payload.name
+
+    if "department_id" in payload.model_fields_set:
+        ds.department_id = resolve_target_department_id(
+            getattr(payload, "department_id", None), current_user
+        )
 
     if payload.connection_meta is not None:
         merged_meta = dict(ds.connection_meta)
@@ -199,6 +258,16 @@ async def update_datasource(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Senkronizasyon hatası: {exc}")
 
+    await write_audit_log(
+        db,
+        action="datasource.update",
+        user=current_user,
+        resource_type="datasource",
+        resource_id=ds.id,
+        details={"name": ds.name, "department_id": ds.department_id},
+        request=request,
+        commit=False,
+    )
     await db.commit()
     await db.refresh(ds)
     await invalidate_datasource_cache(ds.id)
@@ -208,8 +277,9 @@ async def update_datasource(
 @router.post("/{ds_id}/sync", response_model=DataSourceOut)
 async def sync_rest_api_datasource(
     ds_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_db),
-    _: User = Depends(require_roles(["admin"])),
+    current_user: User = Depends(require_roles(["admin"])),
 ):
     ds = await db.get(DataSource, ds_id)
     if not ds:
@@ -235,6 +305,16 @@ async def sync_rest_api_datasource(
     updated_meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
     ds.connection_meta = updated_meta
 
+    await write_audit_log(
+        db,
+        action="datasource.sync",
+        user=current_user,
+        resource_type="datasource",
+        resource_id=ds.id,
+        details={"name": ds.name, "row_count": row_count},
+        request=request,
+        commit=False,
+    )
     await db.commit()
     await db.refresh(ds)
     await invalidate_datasource_cache(ds.id)
@@ -244,17 +324,30 @@ async def sync_rest_api_datasource(
 @router.delete("/{ds_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_datasource(
     ds_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_db),
-    _: User = Depends(require_roles(["admin"])),
+    current_user: User = Depends(require_roles(["admin"])),
 ):
     ds = await db.get(DataSource, ds_id)
     if not ds:
         raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
 
+    ds_name = ds.name
     target_table = (
         ds.connection_meta.get("target_table")
         if ds.source_type in ("file", "rest_api", "news_web")
         else None
+    )
+
+    await write_audit_log(
+        db,
+        action="datasource.delete",
+        user=current_user,
+        resource_type="datasource",
+        resource_id=ds_id,
+        details={"name": ds_name},
+        request=request,
+        commit=False,
     )
     await db.delete(ds)
     await db.commit()
@@ -268,11 +361,13 @@ async def delete_datasource(
 async def get_datasource_schema(
     ds_id: int,
     db: AsyncSession = Depends(get_db),
-    _: User = Depends(require_roles(["admin", "analyst"])),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
 ):
     ds = await db.get(DataSource, ds_id)
     if not ds:
         raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+
+    check_department_access(ds.department_id, current_user)
 
     connector = get_connector(ds)
     try:

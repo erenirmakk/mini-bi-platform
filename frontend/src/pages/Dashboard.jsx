@@ -6,9 +6,10 @@ import {
   BarChart3,
   Check,
   CheckCircle2,
+  Clock,
   Columns2,
-  Expand,
   Hash,
+  Info,
   LayoutDashboard,
   Layers,
   LineChart,
@@ -60,9 +61,11 @@ export default function Dashboard() {
   const [dashboardData, setDashboardData] = useState(null);
   const [allReports, setAllReports] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [lastUpdated, setLastUpdated] = useState(null);
 
-  // Düzenleme modu
+  // Düzenleme modu ve kart içi tablo görünümü
   const [editMode, setEditMode] = useState(false);
+  const [tableViewWidgets, setTableViewWidgets] = useState({});
 
   // Tarih filtresi
   const [dateFrom, setDateFrom] = useState('');
@@ -93,7 +96,6 @@ export default function Dashboard() {
     setTimeout(() => setToast(''), 3200);
   };
 
-  // Ana sayfadaysa ilk dashboard URL'sine yönlendir
   useEffect(() => {
     if (!dashboardId && dashboards.length > 0) {
       navigate(`/dashboards/${dashboards[0].id}`, { replace: true });
@@ -111,6 +113,7 @@ export default function Dashboard() {
 
       const { data } = await api.get(`/api/dashboards/${id}/load?${params.toString()}`);
       setDashboardData(data);
+      setLastUpdated(new Date());
       if (forceRefresh) triggerToast('Tüm panel verileri canlı kaynaktan yenilendi.');
     } catch (err) {
       if (err.response?.status === 404) {
@@ -123,9 +126,14 @@ export default function Dashboard() {
 
   useEffect(() => {
     setEditMode(false);
+    setTableViewWidgets({});
     if (activeId) loadDashboard(activeId);
     else setDashboardData(null);
   }, [activeId, dateFrom, dateTo]);
+
+  const toggleWidgetTable = (widgetId) => {
+    setTableViewWidgets((prev) => ({ ...prev, [widgetId]: !prev[widgetId] }));
+  };
 
   const openWidgetPicker = async () => {
     setWidgetSearch('');
@@ -265,7 +273,6 @@ export default function Dashboard() {
       )
     : allReports;
 
-  // Hiç dashboard yoksa karşılama ekranı
   if (!loadingDashboards && dashboards.length === 0) {
     return (
       <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center max-w-xl mx-auto mt-10 shadow-sm space-y-4">
@@ -290,10 +297,10 @@ export default function Dashboard() {
   return (
     <div className="space-y-5">
       {/* Üst Kontrol Çubuğu */}
-      <div className="bg-white p-5 rounded-xl border border-slate-200 border-l-4 border-l-[#0B2E59] shadow-sm space-y-4">
+      <div className="bg-white p-5 rounded-xl border border-slate-200/90 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1 min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2.5">
               <h1 className="text-xl font-extrabold text-[#0B2E59] tracking-tight truncate">
                 {dashboardData?.title || 'Panel Yükleniyor...'}
               </h1>
@@ -309,6 +316,14 @@ export default function Dashboard() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {lastUpdated && (
+              <span className="hidden sm:inline-flex items-center gap-1 text-[11px] text-slate-400 mr-1">
+                <Clock size={12} />
+                Son güncelleme:{' '}
+                {lastUpdated.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })}
+              </span>
+            )}
+
             {canManage && (
               <>
                 <button
@@ -325,7 +340,7 @@ export default function Dashboard() {
                   className={`px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition ${
                     editMode
                       ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 shadow-sm'
-                      : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-300'
+                      : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-200'
                   }`}
                 >
                   {editMode ? <Check size={14} /> : <SlidersHorizontal size={14} />}
@@ -412,7 +427,7 @@ export default function Dashboard() {
           {[1, 2].map((n) => (
             <div
               key={n}
-              className="col-span-12 lg:col-span-6 bg-white p-6 rounded-xl border border-slate-200 space-y-4 animate-pulse"
+              className="col-span-12 lg:col-span-6 bg-white p-6 rounded-xl border border-slate-200/80 space-y-4 animate-pulse"
             >
               <div className="h-5 w-1/3 bg-slate-200 rounded" />
               <div className="h-52 w-full bg-slate-100 rounded-lg" />
@@ -457,55 +472,61 @@ export default function Dashboard() {
           {dashboardData?.widgets?.map((w, idx) => {
             const wVal = w.position?.w || 6;
             const widthLabel = wVal === 4 ? '1/3' : wVal === 12 ? 'Tam' : '1/2';
+            const isTableView = Boolean(tableViewWidgets[w.widget_id]);
+            const canToggleTable = w.report.chart_type !== 'table' && w.report.chart_type !== 'kpi';
+
             return (
               <div
                 key={w.widget_id}
                 className={`${getColSpanClass(wVal)} bg-white p-5 rounded-xl border ${
                   editMode
                     ? 'border-dashed border-[#0066B2] ring-2 ring-[#0066B2]/10'
-                    : 'border-slate-200 border-t-2 border-t-[#0066B2]'
-                } shadow-sm hover:shadow-md transition-all flex flex-col justify-between`}
+                    : 'border-slate-200/90 hover:border-slate-300 shadow-[0_1px_3px_rgba(15,23,42,0.04)] hover:shadow-[0_4px_12px_rgba(15,23,42,0.06)]'
+                } transition-all flex flex-col justify-between`}
               >
-                <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3 mb-4">
-                  <div className="min-w-0">
-                    <h3 className="font-bold text-[#0B2E59] text-base truncate">{w.report.name}</h3>
-                    <div className="flex flex-wrap items-center gap-2 mt-1">
-                      <span className="text-[11px] text-slate-500 font-medium">
-                        Kaynak: <strong className="text-slate-700">{w.report.datasource_name}</strong>
+                {/* Sadeleştirilmiş Power BI Kart Başlığı */}
+                <div className="flex items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-100">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <h3 className="font-bold text-[#0B2E59] text-[15px] truncate">
+                      {w.report.name}
+                    </h3>
+
+                    {w.report.datasource_name && (
+                      <div className="relative group shrink-0">
+                        <Info
+                          size={14}
+                          className="text-slate-300 group-hover:text-[#0066B2] cursor-help transition"
+                        />
+                        <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute left-0 top-full mt-1.5 z-20 w-56 rounded-lg bg-[#0B2E59] text-white text-[11px] px-2.5 py-2 shadow-lg">
+                          <div className="font-semibold text-sky-200">Veri Kaynağı</div>
+                          <div className="truncate">{w.report.datasource_name}</div>
+                          {w.report.description && (
+                            <div className="text-slate-300 mt-1 line-clamp-2">{w.report.description}</div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {isTableView && (
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-sky-50 text-[#0066B2] shrink-0">
+                        Tablo Görünümü
                       </span>
-                      {w.data && (
-                        <span
-                          className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${
-                            w.data.cached
-                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                              : 'bg-sky-50 text-[#0066B2] border border-sky-200'
-                          }`}
-                        >
-                          {w.data.cached ? '⚡ Önbellek' : '● Canlı Sorgu'} ({w.data.execution_ms} ms)
-                        </span>
-                      )}
-                    </div>
+                    )}
                   </div>
 
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     {!editMode && (
-                      <>
-                        <ExportToolbar
-                          reportId={w.report.id}
-                          reportName={w.report.name}
-                          data={w.data}
-                          dateFrom={dateFrom}
-                          dateTo={dateTo}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setFocusedWidget(w)}
-                          title="Tam Ekran Brifing Modunda Aç"
-                          className="p-1.5 bg-slate-100 hover:bg-[#0B2E59] text-slate-600 hover:text-white rounded transition"
-                        >
-                          <Expand size={13} />
-                        </button>
-                      </>
+                      <ExportToolbar
+                        reportId={w.report.id}
+                        reportName={w.report.name}
+                        data={w.data}
+                        dateFrom={dateFrom}
+                        dateTo={dateTo}
+                        onExpand={() => setFocusedWidget(w)}
+                        canToggleTable={canToggleTable}
+                        isTableView={isTableView}
+                        onToggleTable={() => toggleWidgetTable(w.widget_id)}
+                      />
                     )}
 
                     {canManage && editMode && (
@@ -554,7 +575,11 @@ export default function Dashboard() {
                     {w.error}
                   </div>
                 ) : (
-                  <ChartRenderer chartType={w.report.chart_type} data={w.data} />
+                  <ChartRenderer
+                    chartType={w.report.chart_type}
+                    data={w.data}
+                    forceTable={isTableView}
+                  />
                 )}
               </div>
             );
@@ -582,7 +607,6 @@ export default function Dashboard() {
               </button>
             </div>
 
-            {/* Arama + Genişlik Seçimi */}
             <div className="p-4 border-b border-slate-100 bg-[#F8FAFC] flex flex-wrap items-center justify-between gap-3 shrink-0">
               <div className="relative flex-1 min-w-[200px]">
                 <Search size={14} className="absolute left-3 top-2.5 text-slate-400" />
@@ -615,7 +639,6 @@ export default function Dashboard() {
               </div>
             </div>
 
-            {/* Rapor Listesi */}
             <div className="flex-1 overflow-y-auto p-4 space-y-2">
               {filteredReports.length === 0 ? (
                 <div className="py-10 text-center space-y-2">
@@ -779,6 +802,7 @@ export default function Dashboard() {
                   data={focusedWidget.data}
                   dateFrom={dateFrom}
                   dateTo={dateTo}
+                  variant="modal"
                 />
                 <button
                   type="button"

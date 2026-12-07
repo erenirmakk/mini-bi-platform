@@ -2,15 +2,18 @@ from datetime import datetime
 from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
 
+
 class LoginRequest(BaseModel):
     email: str
     password: str
+
 
 class FilterCondition(BaseModel):
     column: str
     operator: Literal["eq", "neq", "gt", "gte", "lt", "lte", "between"]
     value: Any
     value_end: Optional[Any] = None  # "between" (tarih/sayı aralığı) operatörü için ikinci değer
+
 
 class QueryConfig(BaseModel):
     schema_name: str = "imported_data"
@@ -24,11 +27,19 @@ class QueryConfig(BaseModel):
     sort_dir: Literal["ASC", "DESC"] = "DESC"
     limit: int = Field(default=100, ge=1, le=5000)
 
+    # KPI Hedef ve Dönem Kıyaslama Ayarları
+    kpi_target: Optional[float] = None
+    kpi_unit: Optional[str] = None
+    kpi_direction: Literal["higher_is_better", "lower_is_better"] = "higher_is_better"
+    kpi_compare_period: bool = False
+
+
 class ReportPreviewRequest(BaseModel):
     datasource_id: int
     chart_type: Literal["bar", "line", "pie", "table", "kpi"]
     query_config: QueryConfig
     force_refresh: bool = False
+
 
 class ReportCreate(BaseModel):
     name: str = Field(..., min_length=2, max_length=150)
@@ -36,6 +47,8 @@ class ReportCreate(BaseModel):
     datasource_id: int
     chart_type: Literal["bar", "line", "pie", "table", "kpi"]
     query_config: QueryConfig
+    department_id: Optional[int] = None
+
 
 class ReportUpdate(BaseModel):
     name: Optional[str] = Field(None, min_length=2, max_length=150)
@@ -43,6 +56,8 @@ class ReportUpdate(BaseModel):
     datasource_id: Optional[int] = None
     chart_type: Optional[Literal["bar", "line", "pie", "table", "kpi"]] = None
     query_config: Optional[QueryConfig] = None
+    department_id: Optional[int] = None
+
 
 class ReportOut(BaseModel):
     id: int
@@ -51,27 +66,33 @@ class ReportOut(BaseModel):
     datasource_id: int
     chart_type: str
     query_config: dict[str, Any]
+    department_id: Optional[int] = None
     created_at: datetime
 
     class Config:
         from_attributes = True
+
 
 class ReportExecuteRequest(BaseModel):
     global_date_from: Optional[str] = None
     global_date_to: Optional[str] = None
     force_refresh: bool = False
 
+
 class WidgetAddRequest(BaseModel):
     report_id: int
     position: dict[str, int] = Field(default_factory=lambda: {"x": 0, "y": 0, "w": 6, "h": 4})
+
 
 class WidgetLayoutItem(BaseModel):
     widget_id: int
     position: dict[str, int]
 
+
 class DashboardCreate(BaseModel):
     title: str = Field(..., min_length=2, max_length=150)
     description: Optional[str] = None
+
 
 class DashboardUpdate(BaseModel):
     title: Optional[str] = Field(None, min_length=2, max_length=150)
