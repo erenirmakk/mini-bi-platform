@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -9,14 +9,23 @@ import {
   CheckCircle2,
   Clock,
   Columns2,
+  ExternalLink,
+  FileSpreadsheet,
+  FileText,
   Hash,
   Info,
   LayoutDashboard,
   Layers,
   LineChart,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  MonitorPlay,
   Pencil,
   PieChart,
+  Play,
   Plus,
+  Radio,
   RefreshCw,
   Search,
   SlidersHorizontal,
@@ -27,7 +36,11 @@ import {
 import api from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useDashboards } from '../context/DashboardContext';
-import ChartRenderer, { ExportToolbar } from '../components/ChartRenderer';
+import ChartRenderer, {
+  ExportToolbar,
+  formatDimensionValue,
+  formatFieldLabel,
+} from '../components/ChartRenderer';
 import DateRangePicker from '../components/DateRangePicker';
 import DepartmentScopeSelect from '../components/DepartmentScopeSelect';
 
@@ -43,6 +56,19 @@ const WIDTH_OPTIONS = [
   { w: 4, label: '1/3 Kart' },
   { w: 6, label: '1/2 Yarım' },
   { w: 12, label: 'Tam Genişlik' },
+];
+
+const AUTO_REFRESH_OPTIONS = [
+  { value: 0, label: 'Oto Yenileme: Kapalı' },
+  { value: 30, label: 'Canlı: Her 30 Sn' },
+  { value: 60, label: 'Canlı: Her 1 Dk' },
+  { value: 300, label: 'Canlı: Her 5 Dk' },
+];
+
+const KIOSK_ROTATE_OPTIONS = [
+  { value: 0, label: 'Sabit Pano' },
+  { value: 30, label: '30 Sn Slayt' },
+  { value: 60, label: '60 Sn Slayt' },
 ];
 
 export default function Dashboard() {
@@ -65,6 +91,11 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(false);
   const [lastUpdated, setLastUpdated] = useState(null);
 
+  // Canlı İzleme ve Kiosk Modu
+  const [autoRefreshSec, setAutoRefreshSec] = useState(0);
+  const [kioskMode, setKioskMode] = useState(false);
+  const [kioskRotateSec, setKioskRotateSec] = useState(0);
+
   // Düzenleme modu ve kart içi tablo görünümü
   const [editMode, setEditMode] = useState(false);
   const [tableViewWidgets, setTableViewWidgets] = useState({});
@@ -80,6 +111,14 @@ export default function Dashboard() {
   const [widgetSearch, setWidgetSearch] = useState('');
   const [selectedWidth, setSelectedWidth] = useState(6);
   const [addingReportId, setAddingReportId] = useState(null);
+
+  // Drill-Down (Detaya İnme) Modalı
+  const [drillDownTarget, setDrillDownTarget] = useState(null);
+  const [drillDownData, setDrillDownData] = useState(null);
+  const [drillDownLoading, setDrillDownLoading] = useState(false);
+  const [drillDownError, setDrillDownError] = useState('');
+  const [drillDownSearch, setDrillDownSearch] = useState('');
+  const [drillDownExporting, setDrillDownExporting] = useState(null);
 
   const [showEditBoardModal, setShowEditBoardModal] = useState(false);
   const [editTitle, setEditTitle] = useState('');
@@ -105,34 +144,143 @@ export default function Dashboard() {
     }
   }, [dashboardId, dashboards, navigate]);
 
-  const loadDashboard = async (id, forceRefresh = false) => {
-    if (!id) return;
-    setLoading(true);
-    try {
-      const params = new URLSearchParams();
-      if (dateFrom) params.append('global_date_from', dateFrom);
-      if (dateTo) params.append('global_date_to', dateTo);
-      if (forceRefresh) params.append('force_refresh', 'true');
+  const loadDashboard = useCallback(
+    async (id, forceRefresh = false, silent = false) => {
+      if (!id) return;
+      if (!silent) setLoading(true);
+      try {
+        const params = new URLSearchParams();
+        if (dateFrom) params.append('global_date_from', dateFrom);
+        if (dateTo) params.append('global_date_to', dateTo);
+        if (forceRefresh) params.append('force_refresh', 'true');
 
-      const { data } = await api.get(`/api/dashboards/${id}/load?${params.toString()}`);
-      setDashboardData(data);
-      setLastUpdated(new Date());
-      if (forceRefresh) triggerToast('Tüm panel verileri canlı kaynaktan yenilendi.');
-    } catch (err) {
-      if (err.response?.status === 404) {
-        setDashboardData(null);
+        const { data } = await api.get(`/api/dashboards/${id}/load?${params.toString()}`);
+        setDashboardData(data);
+        setLastUpdated(new Date());
+        if (forceRefresh && !silent) {
+          triggerToast('Tüm panel verileri canlı kaynaktan yenilendi.');
+        }
+      } catch (err) {
+        if (err.response?.status === 404 && !silent) {
+          setDashboardData(null);
+        }
+      } finally {
+        if (!silent) setLoading(false);
       }
-    } finally {
-      setLoading(false);
-    }
-  };
+    },
+    [dateFrom, dateTo]
+  );
 
   useEffect(() => {
     setEditMode(false);
     setTableViewWidgets({});
     if (activeId) loadDashboard(activeId);
     else setDashboardData(null);
-  }, [activeId, dateFrom, dateTo]);
+  }, [activeId, loadDashboard]);
+
+  // Canlı Otomatik Yenileme Zamanlayıcısı
+  useEffect(() => {
+    if (!activeId || autoRefreshSec <= 0 || editMode) return;
+    const timer = setInterval(() => {
+      loadDashboard(activeId, true, true);
+    }, autoRefreshSec * 1000);
+    return () => clearInterval(timer);
+  }, [activeId, autoRefreshSec, editMode, loadDashboard]);
+
+  // Kiosk Modu Slayt Geçişi
+  useEffect(() => {
+    if (!kioskMode || kioskRotateSec <= 0 || dashboards.length <= 1) return;
+    const timer = setInterval(() => {
+      const currIdx = dashboards.findIndex((d) => d.id === activeId);
+      const nextIdx = currIdx >= 0 ? (currIdx + 1) % dashboards.length : 0;
+      navigate(`/dashboards/${dashboards[nextIdx].id}`);
+    }, kioskRotateSec * 1000);
+    return () => clearInterval(timer);
+  }, [kioskMode, kioskRotateSec, dashboards, activeId, navigate]);
+
+  // ESC ile Kiosk Modundan Çıkış
+  useEffect(() => {
+    if (!kioskMode) return;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        exitKioskMode();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [kioskMode]);
+
+  const enterKioskMode = () => {
+    setEditMode(false);
+    setKioskMode(true);
+    if (autoRefreshSec === 0) setAutoRefreshSec(60);
+    if (document.documentElement.requestFullscreen) {
+      document.documentElement.requestFullscreen().catch(() => {});
+    }
+  };
+
+  const exitKioskMode = () => {
+    setKioskMode(false);
+    setKioskRotateSec(0);
+    if (document.fullscreenElement && document.exitFullscreen) {
+      document.exitFullscreen().catch(() => {});
+    }
+  };
+
+  // --- Grafik Üzerinden Detaya İnme (Drill-Down) ---
+  const handleDrillDown = async (report, dimensionValue) => {
+    if (editMode) return;
+    setDrillDownTarget({ report, dimensionValue });
+    setDrillDownData(null);
+    setDrillDownError('');
+    setDrillDownSearch('');
+    setDrillDownLoading(true);
+
+    try {
+      const { data } = await api.post(`/api/reports/${report.id}/drilldown`, {
+        dimension_value: dimensionValue,
+        global_date_from: dateFrom || null,
+        global_date_to: dateTo || null,
+        limit: 250,
+      });
+      setDrillDownData(data);
+    } catch (err) {
+      setDrillDownError(err.response?.data?.detail || 'Detay kayıtları yüklenemedi.');
+    } finally {
+      setDrillDownLoading(false);
+    }
+  };
+
+  const handleExportDrillDown = async (format) => {
+    if (!drillDownTarget || drillDownExporting) return;
+    setDrillDownExporting(format);
+    try {
+      const res = await api.post(
+        `/api/reports/${drillDownTarget.report.id}/drilldown/export?format=${format}`,
+        {
+          dimension_value: drillDownTarget.dimensionValue,
+          global_date_from: dateFrom || null,
+          global_date_to: dateTo || null,
+        },
+        { responseType: 'blob' }
+      );
+      const url = window.URL.createObjectURL(new Blob([res.data]));
+      const link = document.createElement('a');
+      link.href = url;
+      const safeName = (drillDownTarget.report.name || 'detay')
+        .replace(/[^\w\s-ğüşıöçĞÜŞİÖÇ]/gi, '')
+        .trim();
+      link.setAttribute('download', `${safeName}_detay.${format}`);
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+    } catch {
+      triggerToast('Detay dışa aktarma sırasında hata oluştu.');
+    } finally {
+      setDrillDownExporting(null);
+    }
+  };
 
   const toggleWidgetTable = (widgetId) => {
     setTableViewWidgets((prev) => ({ ...prev, [widgetId]: !prev[widgetId] }));
@@ -282,6 +430,17 @@ export default function Dashboard() {
       )
     : allReports;
 
+  const filteredDrillDownRows =
+    drillDownData?.rows && drillDownSearch.trim()
+      ? drillDownData.rows.filter((row) =>
+          Object.values(row).some((val) =>
+            String(val ?? '')
+              .toLocaleLowerCase('tr-TR')
+              .includes(drillDownSearch.toLocaleLowerCase('tr-TR'))
+          )
+        )
+      : drillDownData?.rows || [];
+
   if (!loadingDashboards && dashboards.length === 0) {
     return (
       <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center max-w-xl mx-auto mt-10 shadow-sm space-y-4">
@@ -306,145 +465,298 @@ export default function Dashboard() {
   const isScopedBoard =
     dashboardData?.department_id !== null && dashboardData?.department_id !== undefined;
 
+  const wrapperClass = kioskMode
+    ? 'fixed inset-0 z-40 bg-[#F1F5F9] overflow-y-auto p-5 sm:p-7 space-y-5'
+    : 'space-y-5';
+
   return (
-    <div className="space-y-5">
-      {/* Üst Kontrol Çubuğu */}
-      <div className="bg-white p-5 rounded-xl border border-slate-200/90 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="space-y-1 min-w-0">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <h1 className="text-xl font-extrabold text-[#0B2E59] tracking-tight truncate">
+    <div className={wrapperClass}>
+      {/* KİOSK / MAKAM EKRANI ÜST ÇUBUĞU */}
+      {kioskMode ? (
+        <div className="bg-[#0B2E59] text-white px-6 py-4 rounded-2xl shadow-lg border-b-4 border-b-[#F37021] flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="px-3 py-1.5 rounded-xl bg-white/10 border border-white/15 flex items-center gap-2 shrink-0">
+              <MonitorPlay size={18} className="text-[#F37021]" />
+              <span className="text-xs font-extrabold tracking-wider uppercase text-sky-100">
+                SBB Komuta Merkezi
+              </span>
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-lg sm:text-xl font-extrabold tracking-tight truncate">
                 {dashboardData?.title || 'Panel Yükleniyor...'}
               </h1>
-
-              {dashboardData && (
-                <span
-                  title={getDepartmentPath(dashboardData.department_id)}
-                  className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border inline-flex items-center gap-1 ${
-                    isScopedBoard
-                      ? 'bg-orange-50 text-[#C2410C] border-orange-200'
-                      : 'bg-slate-100 text-slate-600 border-slate-200'
-                  }`}
-                >
-                  <Building2 size={11} className={isScopedBoard ? 'text-[#F37021]' : 'text-slate-500'} />
-                  {getDepartmentName(dashboardData.department_id)}
-                </span>
-              )}
-
-              {editMode && (
-                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
-                  Yerleşim Düzenleme Modu
-                </span>
-              )}
+              <p className="text-xs text-sky-200 truncate">
+                {dashboardData?.description || 'Samsun Büyükşehir Belediyesi Canlı Veri İzleme Ekranı'}
+              </p>
             </div>
-            <p className="text-xs text-slate-500">
-              {dashboardData?.description || 'Kişiselleştirilmiş kurumsal gösterge ve karar destek paneli'}
-            </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {lastUpdated && (
-              <span className="hidden sm:inline-flex items-center gap-1 text-[11px] text-slate-400 mr-1">
-                <Clock size={12} />
-                Son güncelleme:{' '}
-                {lastUpdated.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })}
-              </span>
+          <div className="flex flex-wrap items-center gap-2.5">
+            {/* Panolar Arası Hızlı Geçiş */}
+            {dashboards.length > 1 && (
+              <div className="hidden xl:flex items-center gap-1 bg-white/10 p-1 rounded-xl">
+                {dashboards.map((d) => (
+                  <button
+                    key={d.id}
+                    type="button"
+                    onClick={() => navigate(`/dashboards/${d.id}`)}
+                    className={`px-3 py-1 rounded-lg text-xs font-semibold transition ${
+                      d.id === activeId
+                        ? 'bg-[#F37021] text-white shadow'
+                        : 'text-sky-100 hover:bg-white/10'
+                    }`}
+                  >
+                    {d.title}
+                  </button>
+                ))}
+              </div>
             )}
 
-            {canManage && (
-              <>
-                <button
-                  type="button"
-                  onClick={openWidgetPicker}
-                  className="px-3.5 py-2 bg-[#0066B2] hover:bg-[#0B2E59] text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-sm transition"
+            {/* Slayt Otomatik Geçiş */}
+            {dashboards.length > 1 && (
+              <div className="flex items-center gap-1.5 bg-white/10 border border-white/15 rounded-xl px-2.5 py-1.5 text-xs">
+                <Play size={13} className="text-[#FFB380]" />
+                <select
+                  value={kioskRotateSec}
+                  onChange={(e) => setKioskRotateSec(Number(e.target.value))}
+                  className="bg-transparent text-white font-semibold focus:outline-none cursor-pointer"
                 >
-                  <Plus size={14} /> Widget Ekle
-                </button>
+                  {KIOSK_ROTATE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value} className="text-slate-900">
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
-                <button
-                  type="button"
-                  onClick={openEditBoardModal}
-                  className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
-                >
-                  <Pencil size={13} /> Panel Ayarları
-                </button>
+            {/* Canlı Yenileme Periyodu */}
+            <div className="flex items-center gap-1.5 bg-white/10 border border-white/15 rounded-xl px-2.5 py-1.5 text-xs">
+              <Radio
+                size={13}
+                className={autoRefreshSec > 0 ? 'text-emerald-400 animate-pulse' : 'text-slate-300'}
+              />
+              <select
+                value={autoRefreshSec}
+                onChange={(e) => setAutoRefreshSec(Number(e.target.value))}
+                className="bg-transparent text-white font-semibold focus:outline-none cursor-pointer"
+              >
+                {AUTO_REFRESH_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value} className="text-slate-900">
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-                <button
-                  type="button"
-                  onClick={() => setEditMode((prev) => !prev)}
-                  className={`px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition ${
-                    editMode
-                      ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 shadow-sm'
-                      : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-200'
-                  }`}
-                >
-                  {editMode ? <Check size={14} /> : <SlidersHorizontal size={14} />}
-                  {editMode ? 'Düzenlemeyi Bitir' : 'Yerleşimi Düzenle'}
-                </button>
-
-                {editMode && (
-                  <button
-                    type="button"
-                    onClick={() => setShowDeleteConfirm(true)}
-                    title="Bu Paneli Sil"
-                    className="p-2 rounded-lg bg-red-50 hover:bg-[#C8102E] text-[#C8102E] hover:text-white transition"
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                )}
-              </>
+            {lastUpdated && (
+              <span className="text-xs text-sky-200 font-mono px-2">
+                {lastUpdated.toLocaleTimeString('tr-TR', {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  second: '2-digit',
+                })}
+              </span>
             )}
 
             <button
               type="button"
-              onClick={() => loadDashboard(activeId, true)}
-              className="px-3.5 py-2 bg-[#0B2E59] hover:bg-[#0066B2] text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-sm transition"
+              onClick={exitKioskMode}
+              className="px-3.5 py-2 rounded-xl bg-[#C8102E] hover:bg-red-700 text-white text-xs font-bold flex items-center gap-1.5 shadow transition"
             >
-              <RefreshCw size={14} className={loading ? 'animate-spin' : ''} /> Yenile
+              <Minimize2 size={14} /> Kiosk Modundan Çık
             </button>
           </div>
         </div>
+      ) : (
+        /* STANDART ÜST KONTROL ÇUBUĞU */
+        <div className="bg-white p-5 rounded-xl border border-slate-200/90 shadow-[0_1px_3px_rgba(15,23,42,0.04)] space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="space-y-1 min-w-0">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 className="text-xl font-extrabold text-[#0B2E59] tracking-tight truncate">
+                  {dashboardData?.title || 'Panel Yükleniyor...'}
+                </h1>
 
-        {/* Hızlı Dönem Seçiciler ve Tarih Aralığı */}
-        <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-1.5 text-xs">
-            <span className="text-slate-500 font-semibold mr-1">Dönem:</span>
-            {[
-              { id: 'today', label: 'Bugün' },
-              { id: '7d', label: 'Son 7 Gün' },
-              { id: 'month', label: 'Bu Ay' },
-              { id: 'year', label: 'Bu Yıl' },
-              { id: 'all', label: 'Tüm Zamanlar' },
-            ].map((p) => {
-              const active = activeQuickRange === p.id;
-              return (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => applyQuickRange(p.id)}
-                  className={`px-2.5 py-1 rounded-md border font-medium transition ${
-                    active
-                      ? 'bg-[#0B2E59] text-white border-[#0B2E59] border-b-2 border-b-[#F37021] shadow-sm'
-                      : 'bg-[#F8FAFC] hover:bg-[#0B2E59] text-slate-600 hover:text-white border-slate-200'
-                  }`}
+                {dashboardData && (
+                  <span
+                    title={getDepartmentPath(dashboardData.department_id)}
+                    className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border inline-flex items-center gap-1 ${
+                      isScopedBoard
+                        ? 'bg-orange-50 text-[#C2410C] border-orange-200'
+                        : 'bg-slate-100 text-slate-600 border-slate-200'
+                    }`}
+                  >
+                    <Building2
+                      size={11}
+                      className={isScopedBoard ? 'text-[#F37021]' : 'text-slate-500'}
+                    />
+                    {getDepartmentName(dashboardData.department_id)}
+                  </span>
+                )}
+
+                {autoRefreshSec > 0 && (
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping" />
+                    Canlı Akış ({autoRefreshSec < 60 ? `${autoRefreshSec} sn` : `${autoRefreshSec / 60} dk`})
+                  </span>
+                )}
+
+                {editMode && (
+                  <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+                    Yerleşim Düzenleme Modu
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-500">
+                {dashboardData?.description || 'Kişiselleştirilmiş kurumsal gösterge ve karar destek paneli'}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {lastUpdated && (
+                <span className="hidden sm:inline-flex items-center gap-1 text-[11px] text-slate-400 mr-1">
+                  <Clock size={12} />
+                  {lastUpdated.toLocaleTimeString('tr-TR', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                  })}
+                </span>
+              )}
+
+              {/* Canlı Otomatik Yenileme Seçici */}
+              <div
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition ${
+                  autoRefreshSec > 0
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-white border-slate-200 text-slate-600'
+                }`}
+              >
+                <Radio
+                  size={13}
+                  className={autoRefreshSec > 0 ? 'text-emerald-600 animate-pulse' : 'text-slate-400'}
+                />
+                <select
+                  value={autoRefreshSec}
+                  onChange={(e) => setAutoRefreshSec(Number(e.target.value))}
+                  aria-label="Otomatik Yenileme Periyodu"
+                  className="bg-transparent focus:outline-none cursor-pointer"
                 >
-                  {p.label}
-                </button>
-              );
-            })}
+                  {AUTO_REFRESH_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Tam Ekran / Kiosk Modu */}
+              <button
+                type="button"
+                onClick={enterKioskMode}
+                title="Makam ve Çağrı Merkezi Ekranı (Tam Ekran Kiosk Modu)"
+                className="px-3 py-2 bg-white hover:bg-slate-50 text-[#0B2E59] border border-slate-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
+              >
+                <Maximize2 size={13} className="text-[#F37021]" />
+                <span className="hidden md:inline">Kiosk Modu</span>
+              </button>
+
+              {canManage && (
+                <>
+                  <button
+                    type="button"
+                    onClick={openWidgetPicker}
+                    className="px-3.5 py-2 bg-[#0066B2] hover:bg-[#0B2E59] text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-sm transition"
+                  >
+                    <Plus size={14} /> Widget Ekle
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={openEditBoardModal}
+                    className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
+                  >
+                    <Pencil size={13} /> Ayarlar
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setEditMode((prev) => !prev)}
+                    className={`px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition ${
+                      editMode
+                        ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 shadow-sm'
+                        : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-200'
+                    }`}
+                  >
+                    {editMode ? <Check size={14} /> : <SlidersHorizontal size={14} />}
+                    {editMode ? 'Bitir' : 'Yerleşim'}
+                  </button>
+
+                  {editMode && (
+                    <button
+                      type="button"
+                      onClick={() => setShowDeleteConfirm(true)}
+                      title="Bu Paneli Sil"
+                      className="p-2 rounded-lg bg-red-50 hover:bg-[#C8102E] text-[#C8102E] hover:text-white transition"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  )}
+                </>
+              )}
+
+              <button
+                type="button"
+                onClick={() => loadDashboard(activeId, true)}
+                className="px-3.5 py-2 bg-[#0B2E59] hover:bg-[#0066B2] text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-sm transition"
+              >
+                <RefreshCw size={14} className={loading ? 'animate-spin' : ''} /> Yenile
+              </button>
+            </div>
           </div>
 
-          <DateRangePicker
-            dateFrom={dateFrom}
-            dateTo={dateTo}
-            onChange={(from, to) => {
-              setDateFrom(from);
-              setDateTo(to);
-              setActiveQuickRange(from || to ? '' : 'all');
-            }}
-          />
+          {/* Hızlı Dönem Seçiciler ve Tarih Aralığı */}
+          <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="text-slate-500 font-semibold mr-1">Dönem:</span>
+              {[
+                { id: 'today', label: 'Bugün' },
+                { id: '7d', label: 'Son 7 Gün' },
+                { id: 'month', label: 'Bu Ay' },
+                { id: 'year', label: 'Bu Yıl' },
+                { id: 'all', label: 'Tüm Zamanlar' },
+              ].map((p) => {
+                const active = activeQuickRange === p.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => applyQuickRange(p.id)}
+                    className={`px-2.5 py-1 rounded-md border font-medium transition ${
+                      active
+                        ? 'bg-[#0B2E59] text-white border-[#0B2E59] border-b-2 border-b-[#F37021] shadow-sm'
+                        : 'bg-[#F8FAFC] hover:bg-[#0B2E59] text-slate-600 hover:text-white border-slate-200'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <DateRangePicker
+              dateFrom={dateFrom}
+              dateTo={dateTo}
+              onChange={(from, to) => {
+                setDateFrom(from);
+                setDateTo(to);
+                setActiveQuickRange(from || to ? '' : 'all');
+              }}
+            />
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Yükleme İskeleti, Boş Panel veya Widget Grid */}
       {loading && !dashboardData ? (
@@ -472,7 +784,7 @@ export default function Dashboard() {
               Kayıtlı raporlarınızdan grafik, KPI kartı veya tablo seçip bu panele ekleyebilirsiniz.
             </p>
           </div>
-          {canManage && (
+          {canManage && !kioskMode && (
             <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
               <button
                 type="button"
@@ -525,7 +837,9 @@ export default function Dashboard() {
                           <div className="font-semibold text-sky-200">Veri Kaynağı</div>
                           <div className="truncate">{w.report.datasource_name}</div>
                           {w.report.description && (
-                            <div className="text-slate-300 mt-1 line-clamp-2">{w.report.description}</div>
+                            <div className="text-slate-300 mt-1 line-clamp-2">
+                              {w.report.description}
+                            </div>
                           )}
                         </div>
                       </div>
@@ -541,7 +855,7 @@ export default function Dashboard() {
                   <div className="flex items-center gap-1.5 shrink-0">
                     {!editMode && (
                       <>
-                        {canManage && (
+                        {canManage && !kioskMode && (
                           <button
                             type="button"
                             onClick={() => openEditWidgetReport(w.report.id)}
@@ -623,11 +937,169 @@ export default function Dashboard() {
                     chartType={w.report.chart_type}
                     data={w.data}
                     forceTable={isTableView}
+                    onDataPointClick={
+                      !editMode ? (dimVal) => handleDrillDown(w.report, dimVal) : null
+                    }
                   />
                 )}
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* DETAYA İNME (DRILL-DOWN) MODALI */}
+      {drillDownTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/70 flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-6xl rounded-2xl shadow-2xl border border-slate-200 overflow-hidden max-h-[88vh] flex flex-col">
+            <div className="bg-[#0B2E59] text-white px-6 py-4 flex flex-wrap items-center justify-between gap-3 border-b-2 border-[#F37021] shrink-0">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[10px] uppercase tracking-widest text-[#FFB380] font-bold">
+                    Detay Kayıt İncelemesi (Drill-Down)
+                  </span>
+                  <span className="px-2.5 py-0.5 rounded-full bg-[#F37021] text-white text-xs font-bold">
+                    {formatDimensionValue(drillDownTarget.dimensionValue, true) || 'Boş Değer'}
+                  </span>
+                </div>
+                <h3 className="text-base sm:text-lg font-bold truncate mt-0.5">
+                  {drillDownTarget.report.name}
+                </h3>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={!drillDownData?.rows?.length || Boolean(drillDownExporting)}
+                  onClick={() => handleExportDrillDown('xlsx')}
+                  className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 transition"
+                >
+                  {drillDownExporting === 'xlsx' ? (
+                    <Loader2 size={14} className="animate-spin" />
+                  ) : (
+                    <FileSpreadsheet size={14} className="text-emerald-300" />
+                  )}
+                  Excel
+                </button>
+                <button
+                  type="button"
+                  disabled={!drillDownData?.rows?.length || Boolean(drillDownExporting)}
+                  onClick={() => handleExportDrillDown('csv')}
+                  className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 transition"
+                >
+                  {drillDownExporting === 'csv' ? (
+                    <Loader2 size={14} className="animate-spin" />
+                  ) : (
+                    <FileText size={14} className="text-[#FFB380]" />
+                  )}
+                  CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDrillDownTarget(null)}
+                  className="p-1.5 bg-white/10 hover:bg-[#C8102E] rounded-lg text-white transition"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+            </div>
+
+            {/* Arama ve Özet Bilgi Çubuğu */}
+            {drillDownData && (
+              <div className="px-6 py-3 bg-[#F8FAFC] border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
+                <div className="relative flex-1 min-w-[220px] max-w-md">
+                  <Search size={14} className="absolute left-3 top-2.5 text-slate-400" />
+                  <input
+                    type="text"
+                    value={drillDownSearch}
+                    onChange={(e) => setDrillDownSearch(e.target.value)}
+                    placeholder="Detay kayıtları içinde ara..."
+                    className="w-full pl-9 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#0066B2]"
+                  />
+                </div>
+                <div className="text-xs text-slate-600 font-medium">
+                  Toplam <strong className="text-[#0B2E59]">{drillDownData.total_count}</strong> eşleşen kayıttan{' '}
+                  <strong className="text-[#0066B2]">{filteredDrillDownRows.length}</strong> satır gösteriliyor
+                </div>
+              </div>
+            )}
+
+            {/* Tablo İçeriği */}
+            <div className="overflow-auto flex-1">
+              {drillDownLoading ? (
+                <div className="p-12 flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
+                  <Loader2 size={24} className="animate-spin text-[#0066B2]" />
+                  <span>Seçilen kategoriye ait alt kayıtlar getiriliyor...</span>
+                </div>
+              ) : drillDownError ? (
+                <div className="p-6">
+                  <div className="p-4 rounded-xl bg-red-50 border border-red-200 text-xs text-[#C8102E]">
+                    {drillDownError}
+                  </div>
+                </div>
+              ) : filteredDrillDownRows.length === 0 ? (
+                <div className="p-12 text-center text-xs text-slate-400">
+                  Gösterilecek detay kaydı bulunamadı.
+                </div>
+              ) : (
+                <table className="w-full text-xs text-left border-collapse">
+                  <thead className="bg-slate-50 text-slate-700 border-b border-slate-200 sticky top-0 z-10">
+                    <tr>
+                      <th className="px-3.5 py-2.5 font-semibold text-slate-400 w-10">#</th>
+                      {drillDownData.columns.map((col) => (
+                        <th
+                          key={col.name}
+                          className="px-3.5 py-2.5 font-bold text-[#0B2E59] whitespace-nowrap"
+                        >
+                          {formatFieldLabel(col.name)}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredDrillDownRows.map((row, rIdx) => (
+                      <tr key={rIdx} className="odd:bg-white even:bg-slate-50/50 hover:bg-sky-50/60">
+                        <td className="px-3.5 py-2 font-mono text-slate-400">{rIdx + 1}</td>
+                        {drillDownData.columns.map((col) => {
+                          const cellVal = row[col.name];
+                          const strVal = cellVal === null || cellVal === undefined ? '' : String(cellVal);
+                          const isUrl = /^https?:\/\//i.test(strVal);
+                          return (
+                            <td
+                              key={col.name}
+                              className={`px-3.5 py-2 ${
+                                col.normalized_type === 'number'
+                                  ? 'font-mono font-semibold text-[#0B2E59] whitespace-nowrap'
+                                  : 'text-slate-700 max-w-xs truncate'
+                              }`}
+                              title={strVal}
+                            >
+                              {cellVal === null || cellVal === undefined || strVal === '' ? (
+                                <span className="text-slate-300 italic">—</span>
+                              ) : isUrl ? (
+                                <a
+                                  href={strVal}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-[#0066B2] hover:text-[#F37021] font-semibold underline"
+                                >
+                                  Kaynağa Git <ExternalLink size={11} />
+                                </a>
+                              ) : col.normalized_type === 'number' && typeof cellVal === 'number' ? (
+                                cellVal.toLocaleString('tr-TR', { maximumFractionDigits: 2 })
+                              ) : (
+                                strVal
+                              )}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
         </div>
       )}
 
@@ -820,10 +1292,13 @@ export default function Dashboard() {
       {showDeleteConfirm && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl border border-slate-200 p-6 space-y-4">
-            <h3 className="font-bold text-base text-[#0B2E59]">Paneli Silmek İstediğinize Emin misiniz?</h3>
+            <h3 className="font-bold text-base text-[#0B2E59]">
+              Paneli Silmek İstediğinize Emin misiniz?
+            </h3>
             <p className="text-xs text-slate-600">
-              <strong>&quot;{dashboardData?.title}&quot;</strong> paneli ve üzerindeki yerleşim kaldırılacak. Kayıtlı
-              raporlarınız silinmez, başka panellerde kullanmaya devam edebilirsiniz.
+              <strong>&quot;{dashboardData?.title}&quot;</strong> paneli ve üzerindeki yerleşim
+              kaldırılacak. Kayıtlı raporlarınız silinmez, başka panellerde kullanmaya devam
+              edebilirsiniz.
             </p>
             <div className="flex justify-end gap-2 pt-2">
               <button
@@ -885,7 +1360,11 @@ export default function Dashboard() {
             </div>
             <div className="p-8 bg-white">
               <div className="min-h-[360px] flex flex-col justify-center">
-                <ChartRenderer chartType={focusedWidget.report.chart_type} data={focusedWidget.data} />
+                <ChartRenderer
+                  chartType={focusedWidget.report.chart_type}
+                  data={focusedWidget.data}
+                  onDataPointClick={(dimVal) => handleDrillDown(focusedWidget.report, dimVal)}
+                />
               </div>
             </div>
           </div>

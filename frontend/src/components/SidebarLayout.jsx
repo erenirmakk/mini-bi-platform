@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Navigate, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   Building2,
@@ -15,10 +15,13 @@ import {
   Settings,
   ShieldCheck,
   X,
+  Bell,
+  CheckCircle2,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useDashboards } from '../context/DashboardContext';
 import VarsLogo from './VarsLogo';
+import api from '../api/client';
 
 const ROLE_LABELS = {
   admin: 'Sistem Yöneticisi',
@@ -47,7 +50,35 @@ export default function SidebarLayout({ children }) {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [boardSearch, setBoardSearch] = useState('');
+  const [unreadAlerts, setUnreadAlerts] = useState(0);
+  const [recentAlerts, setRecentAlerts] = useState([]);
+  const [bellOpen, setBellOpen] = useState(false);
 
+  const fetchAlertSummary = async () => {
+    try {
+      const { data } = await api.get('/api/alerts/notifications?unread_only=true&limit=6');
+      setUnreadAlerts(data?.unread_count ?? 0);
+      setRecentAlerts(data?.items || []);
+    } catch {
+      // Sessiz geç
+    }
+  };
+
+  useEffect(() => {
+    if (!user) return;
+    fetchAlertSummary();
+    const timer = setInterval(fetchAlertSummary, 45000);
+    return () => clearInterval(timer);
+  }, [user?.id]);
+
+  const handleQuickAcknowledge = async (notifId) => {
+    try {
+      await api.post(`/api/alerts/notifications/${notifId}/read`);
+      await fetchAlertSummary();
+    } catch {
+      // Sessiz geç
+    }
+  };
   // Yeni Panel Oluşturma Modal State
   const [selectedDeptId, setSelectedDeptId] = useState('');
   const [newTitle, setNewTitle] = useState('');
@@ -289,6 +320,24 @@ export default function SidebarLayout({ children }) {
               <Database size={17} className="shrink-0" />
               {!collapsed && <span>Veri Kaynakları</span>}
             </NavLink>
+            <NavLink
+              to="/alerts"
+              onClick={() => setMobileOpen(false)}
+              className={toolNavClass}
+              title="Alarmlar & Uyarılar"
+            >
+              <Bell size={17} className="shrink-0" />
+              {!collapsed && (
+                <span className="flex-1 flex items-center justify-between">
+                  <span>Alarmlar &amp; Uyarılar</span>
+                  {unreadAlerts > 0 && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[#C8102E] text-white font-bold">
+                      {unreadAlerts}
+                    </span>
+                  )}
+                </span>
+              )}
+            </NavLink>
           </nav>
         </div>
 
@@ -403,6 +452,73 @@ export default function SidebarLayout({ children }) {
       <div className="flex-1 min-w-0 flex flex-col min-h-screen">
         {/* Mobil Üst Çubuk */}
         <header className="lg:hidden sticky top-0 z-20 bg-[#0B2E59] text-white px-4 py-3 flex items-center justify-between shadow border-b-2 border-[#F37021]">
+        {/* Masaüstü Üst Bilgi ve Bildirim Zili Çubuğu */}
+        <header className="hidden lg:flex sticky top-0 z-20 bg-white/95 backdrop-blur border-b border-slate-200 px-6 py-2.5 items-center justify-between">
+          <div className="flex items-center gap-2 text-xs text-slate-500">
+            <span className="font-bold text-[#0B2E59]">Samsun Büyükşehir Belediyesi</span>
+            <span>•</span>
+            <span>{getDepartmentName(user.department_id)}</span>
+          </div>
+
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setBellOpen((o) => !o)}
+              className="relative inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-slate-200 bg-[#F8FAFC] hover:bg-slate-100 text-xs font-semibold text-[#0B2E59] transition"
+            >
+              <Bell size={15} className={unreadAlerts > 0 ? 'text-[#F37021]' : 'text-slate-500'} />
+              <span>Uyarılar</span>
+              {unreadAlerts > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-[#C8102E] text-white text-[10px] font-bold">
+                  {unreadAlerts}
+                </span>
+              )}
+            </button>
+
+            {bellOpen && (
+              <div className="absolute right-0 mt-2 w-96 bg-white rounded-xl shadow-2xl border border-slate-200 overflow-hidden z-50">
+                <div className="bg-[#0B2E59] text-white px-4 py-3 flex items-center justify-between border-b-2 border-[#F37021]">
+                  <span className="text-xs font-bold">Okunmamış Eşik Uyarıları ({unreadAlerts})</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBellOpen(false);
+                      navigate('/alerts');
+                    }}
+                    className="text-[11px] text-[#FFB380] hover:underline font-semibold"
+                  >
+                    Tümünü Yönet →
+                  </button>
+                </div>
+
+                <div className="max-h-80 overflow-y-auto divide-y divide-slate-100">
+                  {recentAlerts.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-slate-400">
+                      Okunmamış yeni alarm bulunmuyor.
+                    </div>
+                  ) : (
+                    recentAlerts.map((item) => (
+                      <div key={item.id} className="p-3.5 hover:bg-slate-50 space-y-1.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="text-xs font-bold text-[#0B2E59]">{item.title}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleQuickAcknowledge(item.id)}
+                            title="İncelendi olarak işaretle"
+                            className="text-[11px] text-emerald-700 hover:underline font-semibold inline-flex items-center gap-0.5 shrink-0"
+                          >
+                            <CheckCircle2 size={12} /> İncelendi
+                          </button>
+                        </div>
+                        <p className="text-[11px] text-slate-600 leading-snug">{item.message}</p>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </header>  
           <div className="flex items-center gap-3">
             <button
               type="button"

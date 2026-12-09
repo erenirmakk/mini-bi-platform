@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, JSON, String, Text
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, JSON, String, Text
 from sqlalchemy.orm import relationship
 from app.database import Base
 
@@ -106,3 +106,53 @@ class AuditLog(Base):
     details = Column(JSON, nullable=True)
     ip_address = Column(String(64), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+
+class AlertRule(Base):
+    __tablename__ = "alert_rules"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(150), nullable=False)
+    description = Column(Text, nullable=True)
+    report_id = Column(Integer, ForeignKey("reports.id", ondelete="CASCADE"), nullable=False)
+    # Koşullar: "gt" (>), "gte" (>=), "lt" (<), "lte" (<=)
+    condition = Column(String(10), nullable=False, default="gt")
+    threshold = Column(Float, nullable=False)
+    # Önem derecesi: "info", "warning", "critical"
+    severity = Column(String(20), nullable=False, default="warning")
+    # Aynı alarmın tekrar üretilmesi için minimum bekleme süresi (dakika)
+    cooldown_minutes = Column(Integer, nullable=False, default=60)
+    is_active = Column(Boolean, nullable=False, default=True)
+    department_id = Column(Integer, ForeignKey("departments.id", ondelete="SET NULL"), nullable=True)
+    last_evaluated_at = Column(DateTime, nullable=True)
+    last_triggered_at = Column(DateTime, nullable=True)
+    last_value = Column(Float, nullable=True)
+    created_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    report = relationship("Report")
+    department = relationship("Department")
+    notifications = relationship("AlertNotification", back_populates="rule", cascade="all, delete-orphan")
+
+
+class AlertNotification(Base):
+    __tablename__ = "alert_notifications"
+
+    id = Column(Integer, primary_key=True, index=True)
+    rule_id = Column(Integer, ForeignKey("alert_rules.id", ondelete="CASCADE"), nullable=False)
+    report_id = Column(Integer, ForeignKey("reports.id", ondelete="CASCADE"), nullable=False)
+    department_id = Column(Integer, ForeignKey("departments.id", ondelete="SET NULL"), nullable=True)
+    severity = Column(String(20), nullable=False, default="warning")
+    title = Column(String(200), nullable=False)
+    message = Column(Text, nullable=False)
+    metric_value = Column(Float, nullable=False)
+    threshold = Column(Float, nullable=False)
+    dimension_label = Column(String(200), nullable=True)
+    is_read = Column(Boolean, nullable=False, default=False, index=True)
+    acknowledged_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    acknowledged_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+    rule = relationship("AlertRule", back_populates="notifications")
+    report = relationship("Report")
+    department = relationship("Department")

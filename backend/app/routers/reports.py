@@ -12,10 +12,11 @@ from sqlalchemy.orm import selectinload
 from app.audit import can_access_scoped_resource, get_allowed_department_ids, log_audit
 from app.database import get_db
 from app.models import DataSource, Report, User
-from app.query_engine import execute_dynamic_query
+from app.query_engine import execute_drilldown_query, execute_dynamic_query
 from app.report_schemas import (
     QueryConfig,
     ReportCreate,
+    ReportDrillDownRequest,
     ReportExecuteRequest,
     ReportOut,
     ReportPreviewRequest,
@@ -249,6 +250,123 @@ async def execute_saved_report(
         return {"report_id": report.id, "name": report.name, "chart_type": report.chart_type, **data}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/{report_id}/drilldown")
+async def drilldown_saved_report(
+    report_id: int,
+    payload: ReportDrillDownRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Grafikteki seçili kategoriye (boyut değerine) ait ham tablo kayıtlarını getirir."""
+    report = await db.get(Report, report_id)
+    if not report:
+        raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
+
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, report.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu rapora erişim yetkiniz yok.")
+
+    ds = await db.get(DataSource, report.datasource_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+
+    try:
+        config = QueryConfig(**report.query_config)
+        result = await execute_drilldown_query(
+            ds,
+            config,
+            dimension_value=payload.dimension_value,
+            global_date_from=payload.global_date_from,
+            global_date_to=payload.global_date_to,
+            limit=payload.limit,
+            user=current_user,
+        )
+        return {"report_id": report.id, "report_name": report.name, **result}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/{report_id}/drilldown/export")
+async def export_drilldown_data(
+    report_id: int,
+    payload: ReportDrillDownRequest,
+    request: Request,
+    format: Literal["csv", "xlsx"] = Query("xlsx"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Detaya inilen alt kayıtları CSV veya Excel (.xlsx) dosyası olarak indirir."""
+    report = await db.get(Report, report_id)
+    if not report:
+        raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
+
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, report.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu raporu dışa aktarma yetkiniz yok.")
+
+    ds = await db.get(DataSource, report.datasource_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+
+    try:
+        config = QueryConfig(**report.query_config)
+        result = await execute_drilldown_query(
+            ds,
+            config,
+            dimension_value=payload.dimension_value,
+            global_date_from=payload.global_date_from,
+            global_date_to=payload.global_date_to,
+            limit=2000,
+            user=current_user,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    await log_audit(
+        db,
+        action="report.drilldown_export",
+        user=current_user,
+        resource_type="report",
+        resource_id=report.id,
+        details={
+            "name": report.name,
+            "dimension_value": str(payload.dimension_value),
+            "format": format,
+        },
+        request=request,
+        commit=True,
+    )
+
+    rows = result["rows"]
+    col_names = [c["name"] for c in result["columns"]]
+    df = pd.DataFrame(rows) if rows else pd.DataFrame(columns=col_names)
+    safe_filename = f"detay_rapor_{report.id}"
+
+    if format == "csv":
+        csv_buffer = io.StringIO()
+        df.to_csv(csv_buffer, index=False, encoding="utf-8-sig")
+        csv_buffer.seek(0)
+        return StreamingResponse(
+            iter([csv_buffer.getvalue()]),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{safe_filename}.csv"'},
+        )
+
+    def _build_excel() -> io.BytesIO:
+        excel_buffer = io.BytesIO()
+        with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+            df.to_excel(writer, index=False, sheet_name="Detay Kayitlar")
+        excel_buffer.seek(0)
+        return excel_buffer
+
+    excel_stream = await asyncio.to_thread(_build_excel)
+    return StreamingResponse(
+        excel_stream,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{safe_filename}.xlsx"'},
+    )
 
 
 @router.get("/{report_id}/export")

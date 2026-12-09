@@ -247,7 +247,12 @@ def _clean_dataframe_columns(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def _write_dataframe_to_staging(df: pd.DataFrame, table_name: str, mode: str = "replace") -> int:
+def _write_dataframe_to_staging(
+    df: pd.DataFrame,
+    table_name: str,
+    mode: str = "replace",
+    enforce_existing_schema: bool = False,
+) -> int:
     """DataFrame sütunlarını temizler ve imported_data şemasına yazar (replace veya append)."""
     if df.empty:
         raise ValueError("Aktarılacak veri seti boş.")
@@ -256,44 +261,45 @@ def _write_dataframe_to_staging(df: pd.DataFrame, table_name: str, mode: str = "
     safe_tbl = sanitize_identifier(table_name, "tbl")
 
     with sync_engine.begin() as conn:
-        if mode == "append":
-            existing_cols_rows = conn.execute(
-                text(
-                    """
-                    SELECT column_name
-                    FROM information_schema.columns
-                    WHERE table_schema = 'imported_data' AND table_name = :tbl
-                    ORDER BY ordinal_position
-                    """
-                ),
-                {"tbl": safe_tbl},
-            ).fetchall()
+        existing_cols_rows = conn.execute(
+            text(
+                """
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = 'imported_data' AND table_name = :tbl
+                ORDER BY ordinal_position
+                """
+            ),
+            {"tbl": safe_tbl},
+        ).fetchall()
 
-            if existing_cols_rows:
-                existing_cols = [r[0] for r in existing_cols_rows]
-                matching = [c for c in df.columns if c in existing_cols]
-                if not matching:
-                    raise ValueError(
-                        "Yüklenen dosyadaki sütun adları mevcut tabloyla uyuşmuyor. "
-                        f"Beklenen sütunlar: {', '.join(existing_cols)}"
-                    )
-                aligned_df = pd.DataFrame()
-                for col in existing_cols:
-                    aligned_df[col] = df[col] if col in df.columns else None
-
-                aligned_df.to_sql(
-                    name=safe_tbl,
-                    con=conn,
-                    schema="imported_data",
-                    if_exists="append",
-                    index=False,
-                    method="multi",
-                    chunksize=1000,
+        if existing_cols_rows and (mode == "append" or enforce_existing_schema):
+            existing_cols = [r[0] for r in existing_cols_rows]
+            missing_cols = [c for c in existing_cols if c not in df.columns]
+            if missing_cols:
+                raise ValueError(
+                    "Yüklenen dosya mevcut tablo yapısıyla uyuşmuyor. "
+                    f"Eksik sütunlar: {', '.join(missing_cols)}"
                 )
-                total = conn.execute(
-                    text(f'SELECT COUNT(*) FROM imported_data."{safe_tbl}"')
-                ).scalar_one()
-                return int(total)
+
+            aligned_df = df[existing_cols].copy()
+
+            if mode == "replace":
+                conn.execute(text(f'TRUNCATE TABLE imported_data."{safe_tbl}"'))
+
+            aligned_df.to_sql(
+                name=safe_tbl,
+                con=conn,
+                schema="imported_data",
+                if_exists="append",
+                index=False,
+                method="multi",
+                chunksize=1000,
+            )
+            total = conn.execute(
+                text(f'SELECT COUNT(*) FROM imported_data."{safe_tbl}"')
+            ).scalar_one()
+            return int(total)
 
         df.to_sql(
             name=safe_tbl,
@@ -344,7 +350,12 @@ class FileConnector(StagingTableConnector):
                 existing_table
                 or f"file_{sanitize_identifier(filename.rsplit('.', 1)[0], 'tbl')}_{uuid.uuid4().hex[:6]}"
             )
-            row_count = _write_dataframe_to_staging(df, table_name, mode=mode)
+            row_count = _write_dataframe_to_staging(
+                df,
+                table_name,
+                mode=mode,
+                enforce_existing_schema=bool(existing_table),
+            )
             return table_name, row_count
 
         return await asyncio.to_thread(_parse_and_load)

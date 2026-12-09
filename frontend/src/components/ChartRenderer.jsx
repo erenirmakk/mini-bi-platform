@@ -14,6 +14,7 @@ import {
   Loader2,
   Minus,
   MoreVertical,
+  MousePointerClick,
   Table2,
   Target,
   TrendingUp
@@ -41,6 +42,7 @@ const TURKISH_WORD_MAP = {
   mahalle: 'Mahalle',
   mudurluk: 'Müdürlük',
   daire: 'Daire',
+  baskanligi: 'Başkanlığı',
   tutar: 'Tutar',
   miktar: 'Miktar',
   adet: 'Adet',
@@ -63,6 +65,15 @@ const TURKISH_WORD_MAP = {
   gider: 'Gider',
   butce: 'Bütçe',
   alo153: 'ALO 153',
+  baslik: 'Başlık',
+  ozet: 'Özet',
+  kaynak: 'Kaynak',
+  site: 'Site',
+  yayin: 'Yayın',
+  eslesen: 'Eşleşen',
+  kelime: 'Kelime',
+  haber: 'Haber',
+  linki: 'Bağlantısı',
 };
 
 const AGG_LABELS_TR = {
@@ -73,7 +84,7 @@ const AGG_LABELS_TR = {
   MAX: 'En Yüksek',
 };
 
-const formatFieldLabel = (raw) => {
+export const formatFieldLabel = (raw) => {
   if (!raw) return '';
   return String(raw)
     .split('_')
@@ -86,7 +97,7 @@ const formatFieldLabel = (raw) => {
     .join(' ');
 };
 
-const formatMetricLabel = (raw) => {
+export const formatMetricLabel = (raw) => {
   if (!raw) return 'Değer';
   const match = String(raw).match(/^(SUM|COUNT|AVG|MIN|MAX)\((.+)\)$/i);
   if (!match) return formatFieldLabel(raw);
@@ -101,7 +112,7 @@ const formatMetricLabel = (raw) => {
   return `${AGG_LABELS_TR[agg] || agg} ${colLabel}`;
 };
 
-const formatDimensionValue = (val, fullMonth = false) => {
+export const formatDimensionValue = (val, fullMonth = false) => {
   if (val === null || val === undefined) return '';
   const text = String(val);
   const ymMatch = text.match(/^(\d{4})-(\d{2})$/);
@@ -223,7 +234,6 @@ export function ExportToolbar({
       const title = toPdfSafeText(reportName || 'Kurumsal Rapor');
       const hasDim = rows[0]?.dimension_value !== undefined;
 
-      // SBB Lacivert Başlık + SBB Turuncu Alt Çizgi
       doc.setFillColor(11, 46, 89);
       doc.rect(0, 0, 210, 22, 'F');
       doc.setFillColor(243, 112, 33);
@@ -411,19 +421,33 @@ export function ExportToolbar({
   );
 }
 
-export default function ChartRenderer({ chartType, data, forceTable = false }) {
+export default function ChartRenderer({
+  chartType,
+  data,
+  forceTable = false,
+  onDataPointClick = null,
+}) {
   if (!data || !data.rows) {
-    return <div className="h-56 flex items-center justify-center text-slate-400 text-sm">Veri yükleniyor...</div>;
+    return (
+      <div className="h-56 flex items-center justify-center text-slate-400 text-sm">
+        Veri yükleniyor...
+      </div>
+    );
   }
 
   const rows = data.rows;
   if (rows.length === 0) {
-    return <div className="h-56 flex items-center justify-center text-slate-400 text-sm">Seçili kriterlere uygun kayıt bulunamadı.</div>;
+    return (
+      <div className="h-56 flex items-center justify-center text-slate-400 text-sm">
+        Seçili kriterlere uygun kayıt bulunamadı.
+      </div>
+    );
   }
 
   const effectiveType = forceTable ? 'table' : chartType;
   const metricTitle = formatMetricLabel(data.metric_label);
   const dimensionTitle = formatFieldLabel(data.dimension_label) || 'Kategori';
+  const isInteractive = Boolean(onDataPointClick && data.dimension_label);
 
   if (effectiveType === 'kpi') {
     const val = rows[0]?.metric_value ?? 0;
@@ -443,9 +467,10 @@ export default function ChartRenderer({ chartType, data, forceTable = false }) {
 
     const hasTarget = kpi.target !== null && kpi.target !== undefined;
     const progressPct = kpi.target_progress_pct;
-    const barWidth = progressPct !== null && progressPct !== undefined
-      ? Math.min(Math.max(progressPct, 0), 100)
-      : 0;
+    const barWidth =
+      progressPct !== null && progressPct !== undefined
+        ? Math.min(Math.max(progressPct, 0), 100)
+        : 0;
 
     let progressBarColor = 'bg-[#0066B2]';
     let progressTextColor = 'text-[#0B2E59]';
@@ -474,15 +499,15 @@ export default function ChartRenderer({ chartType, data, forceTable = false }) {
             {formatTrNumber(val)}
           </span>
           {kpi.unit && (
-            <span className="text-lg sm:text-xl font-bold text-slate-500">
-              {kpi.unit}
-            </span>
+            <span className="text-lg sm:text-xl font-bold text-slate-500">{kpi.unit}</span>
           )}
         </div>
 
         {hasDelta && (
           <div className="mt-3 flex flex-col items-center gap-1">
-            <div className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-xs font-semibold ${deltaBadgeClass}`}>
+            <div
+              className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-xs font-semibold ${deltaBadgeClass}`}
+            >
               {isNeutral ? (
                 <Minus size={13} />
               ) : deltaVal > 0 ? (
@@ -498,7 +523,11 @@ export default function ChartRenderer({ chartType, data, forceTable = false }) {
               <span className="font-normal opacity-80">önceki döneme göre</span>
             </div>
             <span className="text-[11px] text-slate-500">
-              Önceki: <strong className="text-slate-700">{formatTrNumber(kpi.previous_value)}{kpi.unit ? ` ${kpi.unit}` : ''}</strong>
+              Önceki:{' '}
+              <strong className="text-slate-700">
+                {formatTrNumber(kpi.previous_value)}
+                {kpi.unit ? ` ${kpi.unit}` : ''}
+              </strong>
               {kpi.prev_period_label ? ` (${kpi.prev_period_label})` : ''}
             </span>
           </div>
@@ -516,7 +545,11 @@ export default function ChartRenderer({ chartType, data, forceTable = false }) {
             <div className="flex items-center justify-between text-xs">
               <span className="inline-flex items-center gap-1 text-slate-500 font-medium">
                 <Target size={12} className="text-[#F37021]" />
-                Hedef: <strong className="text-slate-700">{formatTrNumber(kpi.target)}{kpi.unit ? ` ${kpi.unit}` : ''}</strong>
+                Hedef:{' '}
+                <strong className="text-slate-700">
+                  {formatTrNumber(kpi.target)}
+                  {kpi.unit ? ` ${kpi.unit}` : ''}
+                </strong>
               </span>
               {progressPct !== null && progressPct !== undefined && (
                 <span className={`font-bold tabular-nums ${progressTextColor}`}>
@@ -549,7 +582,17 @@ export default function ChartRenderer({ chartType, data, forceTable = false }) {
           </thead>
           <tbody className="divide-y divide-slate-100">
             {rows.map((r, i) => (
-              <tr key={i} className="odd:bg-white even:bg-slate-50/60 hover:bg-sky-50/60 transition">
+              <tr
+                key={i}
+                onClick={
+                  isInteractive && hasDim
+                    ? () => onDataPointClick(r.dimension_value)
+                    : undefined
+                }
+                className={`odd:bg-white even:bg-slate-50/60 hover:bg-sky-50/80 transition ${
+                  isInteractive && hasDim ? 'cursor-pointer' : ''
+                }`}
+              >
                 {hasDim && (
                   <td className="px-3.5 py-2 font-medium text-slate-800">
                     {formatDimensionValue(r.dimension_value, true)}
@@ -569,103 +612,159 @@ export default function ChartRenderer({ chartType, data, forceTable = false }) {
   const needsAngledLabels = rows.length > 7;
   const xAxisInterval = rows.length <= 15 ? 0 : 'preserveStartEnd';
 
+  const handleCartesianClick = (state) => {
+    if (!isInteractive || !state) return;
+    const activeItem = state.activePayload?.[0]?.payload;
+    if (activeItem && activeItem.dimension_value !== undefined) {
+      onDataPointClick(activeItem.dimension_value);
+    }
+  };
+
   if (effectiveType === 'bar') {
     return (
-      <div className="h-72 w-full">
-        <ResponsiveContainer width="100%" height="100%">
-          <BarChart data={rows} margin={{ top: 8, right: 12, left: 4, bottom: needsAngledLabels ? 20 : 6 }}>
-            <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-            <XAxis
-              dataKey="dimension_value"
-              interval={xAxisInterval}
-              tickFormatter={formatXAxisTick}
-              angle={needsAngledLabels ? -30 : 0}
-              textAnchor={needsAngledLabels ? 'end' : 'middle'}
-              height={needsAngledLabels ? 54 : 30}
-              tick={{ fontSize: 11, fill: '#475569' }}
-            />
-            <YAxis tickFormatter={formatYAxisTick} tick={{ fontSize: 11, fill: '#475569' }} />
-            <Tooltip
-              contentStyle={{ borderRadius: '8px', borderColor: '#CBD5E1', fontSize: '12px' }}
-              labelFormatter={(label) => formatDimensionValue(label, true)}
-              formatter={(v) => [Number(v).toLocaleString('tr-TR'), metricTitle]}
-            />
-            <Bar
-              dataKey="metric_value"
-              name={metricTitle}
-              fill="#0B2E59"
-              activeBar={{ fill: '#F37021' }}
-              radius={[4, 4, 0, 0]}
-              maxBarSize={48}
-            />
-          </BarChart>
-        </ResponsiveContainer>
+      <div className="space-y-1">
+        <div className="h-72 w-full">
+          <ResponsiveContainer width="100%" height="100%">
+            <BarChart
+              data={rows}
+              onClick={handleCartesianClick}
+              margin={{ top: 8, right: 12, left: 4, bottom: needsAngledLabels ? 20 : 6 }}
+            >
+              <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
+              <XAxis
+                dataKey="dimension_value"
+                interval={xAxisInterval}
+                tickFormatter={formatXAxisTick}
+                angle={needsAngledLabels ? -30 : 0}
+                textAnchor={needsAngledLabels ? 'end' : 'middle'}
+                height={needsAngledLabels ? 54 : 30}
+                tick={{ fontSize: 11, fill: '#475569' }}
+              />
+              <YAxis tickFormatter={formatYAxisTick} tick={{ fontSize: 11, fill: '#475569' }} />
+              <Tooltip
+                contentStyle={{ borderRadius: '8px', borderColor: '#CBD5E1', fontSize: '12px' }}
+                labelFormatter={(label) => formatDimensionValue(label, true)}
+                formatter={(v) => [Number(v).toLocaleString('tr-TR'), metricTitle]}
+              />
+              <Bar
+                dataKey="metric_value"
+                name={metricTitle}
+                fill="#0B2E59"
+                cursor={isInteractive ? 'pointer' : 'default'}
+                activeBar={{ fill: '#F37021' }}
+                radius={[4, 4, 0, 0]}
+                maxBarSize={48}
+              />
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+        {isInteractive && (
+          <div className="flex items-center justify-end gap-1 text-[10px] text-slate-400">
+            <MousePointerClick size={11} className="text-[#F37021]" />
+            <span>Alt kayıtları incelemek için çubuğa tıklayın</span>
+          </div>
+        )}
       </div>
     );
   }
 
   if (effectiveType === 'line') {
     return (
-      <div className="h-72 w-full">
-        <ResponsiveContainer width="100%" height="100%">
-          <LineChart data={rows} margin={{ top: 8, right: 12, left: 4, bottom: needsAngledLabels ? 20 : 6 }}>
-            <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-            <XAxis
-              dataKey="dimension_value"
-              interval={xAxisInterval}
-              tickFormatter={formatXAxisTick}
-              angle={needsAngledLabels ? -30 : 0}
-              textAnchor={needsAngledLabels ? 'end' : 'middle'}
-              height={needsAngledLabels ? 54 : 30}
-              tick={{ fontSize: 11, fill: '#475569' }}
-            />
-            <YAxis tickFormatter={formatYAxisTick} tick={{ fontSize: 11, fill: '#475569' }} />
-            <Tooltip
-              contentStyle={{ borderRadius: '8px', borderColor: '#CBD5E1', fontSize: '12px' }}
-              labelFormatter={(label) => formatDimensionValue(label, true)}
-              formatter={(v) => [Number(v).toLocaleString('tr-TR'), metricTitle]}
-            />
-            <Line
-              type="monotone"
-              dataKey="metric_value"
-              name={metricTitle}
-              stroke="#0066B2"
-              strokeWidth={3}
-              dot={{ r: 4, fill: '#0B2E59', strokeWidth: 2, stroke: '#fff' }}
-              activeDot={{ r: 6, fill: '#F37021', stroke: '#fff', strokeWidth: 2 }}
-            />
-          </LineChart>
-        </ResponsiveContainer>
+      <div className="space-y-1">
+        <div className="h-72 w-full">
+          <ResponsiveContainer width="100%" height="100%">
+            <LineChart
+              data={rows}
+              onClick={handleCartesianClick}
+              margin={{ top: 8, right: 12, left: 4, bottom: needsAngledLabels ? 20 : 6 }}
+            >
+              <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
+              <XAxis
+                dataKey="dimension_value"
+                interval={xAxisInterval}
+                tickFormatter={formatXAxisTick}
+                angle={needsAngledLabels ? -30 : 0}
+                textAnchor={needsAngledLabels ? 'end' : 'middle'}
+                height={needsAngledLabels ? 54 : 30}
+                tick={{ fontSize: 11, fill: '#475569' }}
+              />
+              <YAxis tickFormatter={formatYAxisTick} tick={{ fontSize: 11, fill: '#475569' }} />
+              <Tooltip
+                contentStyle={{ borderRadius: '8px', borderColor: '#CBD5E1', fontSize: '12px' }}
+                labelFormatter={(label) => formatDimensionValue(label, true)}
+                formatter={(v) => [Number(v).toLocaleString('tr-TR'), metricTitle]}
+              />
+              <Line
+                type="monotone"
+                dataKey="metric_value"
+                name={metricTitle}
+                stroke="#0066B2"
+                strokeWidth={3}
+                dot={{ r: 4, fill: '#0B2E59', strokeWidth: 2, stroke: '#fff' }}
+                activeDot={{
+                  r: 6,
+                  fill: '#F37021',
+                  stroke: '#fff',
+                  strokeWidth: 2,
+                  cursor: isInteractive ? 'pointer' : 'default',
+                }}
+              />
+            </LineChart>
+          </ResponsiveContainer>
+        </div>
+        {isInteractive && (
+          <div className="flex items-center justify-end gap-1 text-[10px] text-slate-400">
+            <MousePointerClick size={11} className="text-[#F37021]" />
+            <span>Alt kayıtları incelemek için noktaya tıklayın</span>
+          </div>
+        )}
       </div>
     );
   }
 
   if (effectiveType === 'pie') {
     return (
-      <div className="h-72 w-full">
-        <ResponsiveContainer width="100%" height="100%">
-          <PieChart>
-            <Pie
-              data={rows}
-              dataKey="metric_value"
-              nameKey="dimension_value"
-              cx="50%"
-              cy="50%"
-              outerRadius={86}
-              label={({ dimension_value, percent }) =>
-                `${formatDimensionValue(dimension_value, false)} (${(percent * 100).toFixed(0)}%)`
-              }
-            >
-              {rows.map((_, index) => (
-                <Cell key={`cell-${index}`} fill={SBB_COLORS[index % SBB_COLORS.length]} />
-              ))}
-            </Pie>
-            <Tooltip
-              formatter={(v, name) => [Number(v).toLocaleString('tr-TR'), formatDimensionValue(name, true)]}
-            />
-            <Legend formatter={(val) => formatDimensionValue(val, false)} />
-          </PieChart>
-        </ResponsiveContainer>
+      <div className="space-y-1">
+        <div className="h-72 w-full">
+          <ResponsiveContainer width="100%" height="100%">
+            <PieChart>
+              <Pie
+                data={rows}
+                dataKey="metric_value"
+                nameKey="dimension_value"
+                cx="50%"
+                cy="50%"
+                outerRadius={86}
+                cursor={isInteractive ? 'pointer' : 'default'}
+                onClick={(entry) => {
+                  if (!isInteractive || !entry) return;
+                  const val = entry.dimension_value ?? entry.payload?.dimension_value;
+                  if (val !== undefined) onDataPointClick(val);
+                }}
+                label={({ dimension_value, percent }) =>
+                  `${formatDimensionValue(dimension_value, false)} (${(percent * 100).toFixed(0)}%)`
+                }
+              >
+                {rows.map((_, index) => (
+                  <Cell key={`cell-${index}`} fill={SBB_COLORS[index % SBB_COLORS.length]} />
+                ))}
+              </Pie>
+              <Tooltip
+                formatter={(v, name) => [
+                  Number(v).toLocaleString('tr-TR'),
+                  formatDimensionValue(name, true),
+                ]}
+              />
+              <Legend formatter={(val) => formatDimensionValue(val, false)} />
+            </PieChart>
+          </ResponsiveContainer>
+        </div>
+        {isInteractive && (
+          <div className="flex items-center justify-end gap-1 text-[10px] text-slate-400">
+            <MousePointerClick size={11} className="text-[#F37021]" />
+            <span>Alt kayıtları incelemek için dilime tıklayın</span>
+          </div>
+        )}
       </div>
     );
   }

@@ -1,0 +1,25 @@
+# Python & Sanal Ortam
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+env/
+.pytest_cache/
+
+# Node / React / Vite
+node_modules/
+dist/
+build/
+.vite/
+
+# Ortam Değişkenleri
+.env
+.env.local
+.env.*.local
+
+# Yerel Veri / Log / Sistem
+pgdata/
+postgres_data/
+*.log
+.DS_Store
+Thumbs.db

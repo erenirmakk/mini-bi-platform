@@ -10,8 +10,9 @@ from app.config import settings
 from app.connectors import NewsWebConnector, RestApiConnector, get_connector, invalidate_datasource_cache
 from app.database import AsyncSessionLocal, Base, engine
 from app.models import Dashboard, DashboardWidget, DataSource, Department, Report, User
-from app.routers import admin, auth, dashboards, datasources, departments, reports
+from app.routers import admin, alerts, auth, dashboards, datasources, departments, reports
 from app.security import hash_password
+from app.alert_engine import evaluate_all_active_rules
 
 logger = logging.getLogger("vars.scheduler")
 
@@ -554,6 +555,7 @@ async def _scheduled_datasource_sync_worker() -> None:
     while True:
         try:
             await _run_due_datasource_syncs()
+            await evaluate_all_active_rules()
         except asyncio.CancelledError:
             break
         except Exception as exc:
@@ -612,6 +614,7 @@ app.include_router(admin.router)
 app.include_router(datasources.router)
 app.include_router(reports.router)
 app.include_router(dashboards.router)
+app.include_router(alerts.router)
 
 
 @app.get("/api/health")

@@ -7,6 +7,7 @@ import Dashboard from './pages/Dashboard';
 import ReportBuilder from './pages/ReportBuilder';
 import DataSources from './pages/DataSources';
 import AdminManagement from './pages/AdminManagement';
+import Alerts from './pages/Alerts';
 
 export default function App() {
   return (
@@ -52,6 +53,14 @@ export default function App() {
               element={
                 <SidebarLayout>
                   <AdminManagement />
+                </SidebarLayout>
+              }
+            />
+            <Route
+              path="/alerts"
+              element={
+                <SidebarLayout>
+                  <Alerts />
                 </SidebarLayout>
               }
             />
