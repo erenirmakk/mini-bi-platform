@@ -13,6 +13,7 @@ import {
   FolderOpen,
   Hash,
   LineChart,
+  MapPin,
   PieChart,
   Plus,
   Save,
@@ -32,6 +33,7 @@ const CHART_TYPES = [
   { id: 'bar', label: 'Çubuk', icon: BarChart3 },
   { id: 'line', label: 'Çizgi', icon: LineChart },
   { id: 'pie', label: 'Pasta', icon: PieChart },
+  { id: 'samsun_map', label: 'Harita', icon: MapPin },
   { id: 'table', label: 'Tablo', icon: Table2 },
   { id: 'kpi', label: 'KPI Kartı', icon: Hash },
 ];
@@ -40,6 +42,7 @@ const CHART_LABELS = {
   bar: 'Çubuk Grafik',
   line: 'Çizgi Grafik',
   pie: 'Pasta Grafik',
+  samsun_map: 'Samsun İlçe Haritası',
   table: 'Veri Tablosu',
   kpi: 'KPI Kartı',
 };
@@ -355,6 +358,21 @@ export default function ReportBuilder() {
     }
   };
 
+  const handleSelectChartType = (nextType) => {
+    setChartType(nextType);
+    if (nextType === 'samsun_map' && columns.length > 0) {
+      const currentIsDistrict = /(ilce|district)/i.test(dimensionCol || '');
+      if (!currentIsDistrict) {
+        const districtCol = columns.find((c) => /(ilce|district)/i.test(c.name));
+        if (districtCol) {
+          setDimensionCol(districtCol.name);
+          setSortBy('metric');
+          setSortDir('DESC');
+        }
+      }
+    }
+  };
+
   const buildQueryConfig = () => {
     const validFilters = filters.filter((f) => f.column && f.value !== '');
     const parsedTarget =
@@ -657,7 +675,7 @@ export default function ReportBuilder() {
             <label className="block text-xs font-bold uppercase tracking-wider text-[#0B2E59] border-b border-slate-100 pb-2.5">
               <span className="text-[#F37021]">2.</span> Görselleştirme Tipi
             </label>
-            <div className="grid grid-cols-5 gap-2 text-xs">
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-xs">
               {CHART_TYPES.map((v) => {
                 const IconComp = v.icon;
                 const active = chartType === v.id;
@@ -665,7 +683,7 @@ export default function ReportBuilder() {
                   <button
                     key={v.id}
                     type="button"
-                    onClick={() => setChartType(v.id)}
+                    onClick={() => handleSelectChartType(v.id)}
                     className={`py-2.5 px-1 rounded-xl font-semibold border flex flex-col items-center gap-1.5 transition ${
                       active
                         ? 'bg-[#0B2E59] text-white border-[#0B2E59] border-b-2 border-b-[#F37021] shadow-sm'
@@ -678,6 +696,25 @@ export default function ReportBuilder() {
                 );
               })}
             </div>
+
+            {chartType === 'samsun_map' && (
+              <div className="mt-2 pt-2.5 px-3 py-2 rounded-lg bg-sky-50/70 border border-sky-100 text-[11px] text-[#0B2E59] flex items-center gap-2">
+                <MapPin size={14} className="text-[#F37021] shrink-0" />
+                <span>
+                  {/(ilce|district)/i.test(dimensionCol || '') ? (
+                    <>
+                      <strong>Samsun 17 İlçe Haritası:</strong> Veriler{' '}
+                      <strong>{formatIdentifier(dimensionCol)}</strong> sütunu üzerinden 17 ilçe poligonuna eşleniyor.
+                    </>
+                  ) : (
+                    <>
+                      <strong>Samsun İlçeler Haritası:</strong> Harita dağılımı için aşağıdaki{' '}
+                      <strong>Gruplama</strong> alanından ilçe bilgisini içeren sütunu seçin.
+                    </>
+                  )}
+                </span>
+              </div>
+            )}
 
             {chartType === 'kpi' && (
               <div className="mt-2 pt-3 space-y-3 bg-sky-50/60 p-3.5 rounded-xl border border-sky-100">

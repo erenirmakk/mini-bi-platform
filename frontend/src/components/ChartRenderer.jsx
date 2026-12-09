@@ -22,6 +22,7 @@ import {
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import api from '../api/client';
+import SamsunDistrictMap from './SamsunDistrictMap';
 
 // SBB Kurumsal Grafik Renk Dizisi (Lacivert, Mavi, Turuncu, Turkuaz, Kırmızı...)
 const SBB_COLORS = ['#0B2E59', '#0066B2', '#F37021', '#00B4D8', '#C8102E', '#0D9488', '#475569'];
@@ -768,6 +769,20 @@ export default function ChartRenderer({
       </div>
     );
   }
+
+  if (effectiveType === 'samsun_map') {
+  return (
+    <SamsunDistrictMap
+      rows={rows}
+      metricTitle={metricTitle}
+      rawMetricLabel={data.metric_label}
+      isInteractive={isInteractive}
+      onDistrictClick={onDataPointClick}
+    />
+  );
+}
+
+
 
   return null;
 }

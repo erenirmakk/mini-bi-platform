@@ -35,7 +35,7 @@ class QueryConfig(BaseModel):
 
 class ReportPreviewRequest(BaseModel):
     datasource_id: int
-    chart_type: Literal["bar", "line", "pie", "table", "kpi"]
+    chart_type: Literal["bar", "line", "pie", "table", "kpi", "samsun_map"]
     query_config: QueryConfig
     force_refresh: bool = False
 
@@ -44,7 +44,7 @@ class ReportCreate(BaseModel):
     name: str = Field(..., min_length=2, max_length=150)
     description: Optional[str] = None
     datasource_id: int
-    chart_type: Literal["bar", "line", "pie", "table", "kpi"]
+    chart_type: Literal["bar", "line", "pie", "table", "kpi", "samsun_map"]
     query_config: QueryConfig
     department_id: Optional[int] = None
 
@@ -53,7 +53,7 @@ class ReportUpdate(BaseModel):
     name: Optional[str] = Field(None, min_length=2, max_length=150)
     description: Optional[str] = None
     datasource_id: Optional[int] = None
-    chart_type: Optional[Literal["bar", "line", "pie", "table", "kpi"]] = None
+    chart_type: Optional[Literal["bar", "line", "pie", "table", "kpi", "samsun_map"]] = None
     query_config: Optional[QueryConfig] = None
     department_id: Optional[int] = None
 
