@@ -80,6 +80,13 @@ class ReportExecuteRequest(BaseModel):
     force_refresh: bool = False
 
 
+class ReportDrillDownRequest(BaseModel):
+    dimension_value: Any = None
+    global_date_from: Optional[str] = None
+    global_date_to: Optional[str] = None
+    limit: int = Field(default=250, ge=1, le=2000)
+
+
 class WidgetAddRequest(BaseModel):
     report_id: int
     position: dict[str, int] = Field(default_factory=lambda: {"x": 0, "y": 0, "w": 6, "h": 4})

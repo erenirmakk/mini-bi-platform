@@ -28,6 +28,8 @@ if sync_url.startswith("postgresql://"):
 
 sync_engine = create_engine(sync_url, pool_pre_ping=True)
 
+CTID_PATTERN = re.compile(r"^\(\d+,\d+\)$")
+
 
 def sanitize_identifier(raw: str, prefix: str = "col") -> str:
     """Tablo ve sütun adlarını güvenli PostgreSQL tanımlayıcılarına dönüştürür."""
@@ -81,12 +83,15 @@ class BaseConnector(ABC):
         """Dinamik sorgu motorunun kullanacağı bağlantı URL'si ve izinli şema bilgisini döner."""
         ...
 
+
 FORBIDDEN_SCHEMAS = frozenset({
     "public",
     "pg_catalog",
     "information_schema",
     "pg_toast",
 })
+
+
 class PostgresConnector(BaseConnector):
     """Harici (veya dahili örnek) PostgreSQL veritabanı bağlayıcısı."""
 
@@ -219,11 +224,7 @@ class StagingTableConnector(BaseConnector):
         }
 
 
-def _write_dataframe_to_staging(df: pd.DataFrame, table_name: str) -> int:
-    """DataFrame sütunlarını temizler, tarih tiplerini algılar ve imported_data şemasına yazar."""
-    if df.empty:
-        raise ValueError("Aktarılacak veri seti boş.")
-
+def _clean_dataframe_columns(df: pd.DataFrame) -> pd.DataFrame:
     used_cols: set[str] = set()
     clean_cols: list[str] = []
     for idx, col in enumerate(df.columns):
@@ -243,10 +244,59 @@ def _write_dataframe_to_staging(df: pd.DataFrame, table_name: str) -> int:
             parsed = pd.to_datetime(df[col], errors="coerce")
             if parsed.notna().sum() > 0:
                 df[col] = parsed
+    return df
+
+
+def _write_dataframe_to_staging(df: pd.DataFrame, table_name: str, mode: str = "replace") -> int:
+    """DataFrame sütunlarını temizler ve imported_data şemasına yazar (replace veya append)."""
+    if df.empty:
+        raise ValueError("Aktarılacak veri seti boş.")
+
+    df = _clean_dataframe_columns(df)
+    safe_tbl = sanitize_identifier(table_name, "tbl")
 
     with sync_engine.begin() as conn:
+        if mode == "append":
+            existing_cols_rows = conn.execute(
+                text(
+                    """
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = 'imported_data' AND table_name = :tbl
+                    ORDER BY ordinal_position
+                    """
+                ),
+                {"tbl": safe_tbl},
+            ).fetchall()
+
+            if existing_cols_rows:
+                existing_cols = [r[0] for r in existing_cols_rows]
+                matching = [c for c in df.columns if c in existing_cols]
+                if not matching:
+                    raise ValueError(
+                        "Yüklenen dosyadaki sütun adları mevcut tabloyla uyuşmuyor. "
+                        f"Beklenen sütunlar: {', '.join(existing_cols)}"
+                    )
+                aligned_df = pd.DataFrame()
+                for col in existing_cols:
+                    aligned_df[col] = df[col] if col in df.columns else None
+
+                aligned_df.to_sql(
+                    name=safe_tbl,
+                    con=conn,
+                    schema="imported_data",
+                    if_exists="append",
+                    index=False,
+                    method="multi",
+                    chunksize=1000,
+                )
+                total = conn.execute(
+                    text(f'SELECT COUNT(*) FROM imported_data."{safe_tbl}"')
+                ).scalar_one()
+                return int(total)
+
         df.to_sql(
-            name=table_name,
+            name=safe_tbl,
             con=conn,
             schema="imported_data",
             if_exists="replace",
@@ -254,7 +304,7 @@ def _write_dataframe_to_staging(df: pd.DataFrame, table_name: str) -> int:
             method="multi",
             chunksize=1000,
         )
-    return len(df)
+        return len(df)
 
 
 class FileConnector(StagingTableConnector):
@@ -274,7 +324,12 @@ class FileConnector(StagingTableConnector):
         return await self._discover_single_staging_table(table_name)
 
     @staticmethod
-    async def ingest_file(file_bytes: bytes, filename: str, existing_table: Optional[str] = None) -> tuple[str, int]:
+    async def ingest_file(
+        file_bytes: bytes,
+        filename: str,
+        existing_table: Optional[str] = None,
+        mode: str = "replace",
+    ) -> tuple[str, int]:
         lower_name = filename.lower()
 
         def _parse_and_load() -> tuple[str, int]:
@@ -285,11 +340,209 @@ class FileConnector(StagingTableConnector):
             else:
                 raise ValueError("Yalnızca .csv, .xlsx veya .xls dosyaları desteklenir.")
 
-            table_name = existing_table or f"file_{sanitize_identifier(filename.rsplit('.', 1)[0], 'tbl')}_{uuid.uuid4().hex[:6]}"
-            row_count = _write_dataframe_to_staging(df, table_name)
+            table_name = (
+                existing_table
+                or f"file_{sanitize_identifier(filename.rsplit('.', 1)[0], 'tbl')}_{uuid.uuid4().hex[:6]}"
+            )
+            row_count = _write_dataframe_to_staging(df, table_name, mode=mode)
             return table_name, row_count
 
         return await asyncio.to_thread(_parse_and_load)
+
+
+# --- Staging Tablo Satır Düzenleme Yardımcıları ---
+
+def _get_staging_columns_sync(conn, safe_tbl: str) -> list[dict[str, str]]:
+    rows = conn.execute(
+        text(
+            """
+            SELECT column_name, data_type
+            FROM information_schema.columns
+            WHERE table_schema = 'imported_data' AND table_name = :tbl
+            ORDER BY ordinal_position
+            """
+        ),
+        {"tbl": safe_tbl},
+    ).fetchall()
+    if not rows:
+        raise ValueError("Hedef veri tablosu veritabanında bulunamadı.")
+    return [
+        {
+            "name": r[0],
+            "raw_type": r[1],
+            "normalized_type": normalize_pg_type(r[1]),
+        }
+        for r in rows
+    ]
+
+
+def _coerce_cell_value(val: Any, normalized_type: str) -> Any:
+    if val is None:
+        return None
+    if isinstance(val, str):
+        trimmed = val.strip()
+        if trimmed == "" or trimmed.lower() == "null":
+            return None
+        val = trimmed
+
+    if normalized_type == "number":
+        if isinstance(val, (int, float)):
+            return val
+        s = str(val).replace(" ", "")
+        if "," in s and "." in s:
+            s = s.replace(".", "").replace(",", ".")
+        elif "," in s:
+            s = s.replace(",", ".")
+        try:
+            num = float(s)
+            return int(num) if num.is_integer() else num
+        except ValueError:
+            raise ValueError(f"Sayısal alana geçersiz değer girildi: '{val}'")
+
+    if normalized_type == "date":
+        parsed = pd.to_datetime(val, errors="coerce")
+        if pd.isna(parsed):
+            raise ValueError(f"Tarih alanına geçersiz değer girildi: '{val}'")
+        return parsed.to_pydatetime().replace(tzinfo=None)
+
+    if normalized_type == "boolean":
+        if isinstance(val, bool):
+            return val
+        low = str(val).lower()
+        if low in ("true", "1", "evet", "yes"):
+            return True
+        if low in ("false", "0", "hayır", "hayir", "no"):
+            return False
+        raise ValueError(f"Mantıksal alana geçersiz değer girildi: '{val}'")
+
+    return str(val)
+
+
+def _serialize_cell(val: Any) -> Any:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.strftime("%Y-%m-%d %H:%M:%S") if (val.hour or val.minute) else val.strftime("%Y-%m-%d")
+    if hasattr(val, "isoformat"):
+        return val.isoformat()
+    return val
+
+
+async def fetch_staging_rows(table_name: str, limit: int = 200) -> dict[str, Any]:
+    safe_tbl = sanitize_identifier(table_name, "tbl")
+
+    def _query() -> dict[str, Any]:
+        with sync_engine.begin() as conn:
+            cols = _get_staging_columns_sync(conn, safe_tbl)
+            total = conn.execute(
+                text(f'SELECT COUNT(*) FROM imported_data."{safe_tbl}"')
+            ).scalar_one()
+            raw_rows = conn.execute(
+                text(f'SELECT ctid::text AS _row_id, * FROM imported_data."{safe_tbl}" LIMIT :lim'),
+                {"lim": limit},
+            ).mappings().all()
+
+            items = []
+            for r in raw_rows:
+                row_dict = {"_row_id": r["_row_id"]}
+                for c in cols:
+                    row_dict[c["name"]] = _serialize_cell(r[c["name"]])
+                items.append(row_dict)
+
+            return {"columns": cols, "rows": items, "total_count": int(total)}
+
+    return await asyncio.to_thread(_query)
+
+
+async def insert_staging_row(table_name: str, row_data: dict[str, Any]) -> int:
+    safe_tbl = sanitize_identifier(table_name, "tbl")
+
+    def _insert() -> int:
+        with sync_engine.begin() as conn:
+            cols = _get_staging_columns_sync(conn, safe_tbl)
+            col_names = []
+            placeholders = []
+            params: dict[str, Any] = {}
+
+            for idx, c in enumerate(cols):
+                cname = c["name"]
+                if cname in row_data:
+                    col_names.append(f'"{cname}"')
+                    placeholders.append(f":v_{idx}")
+                    params[f"v_{idx}"] = _coerce_cell_value(row_data[cname], c["normalized_type"])
+
+            if not col_names:
+                raise ValueError("Eklenecek geçerli sütun verisi bulunamadı.")
+
+            sql = (
+                f'INSERT INTO imported_data."{safe_tbl}" ({", ".join(col_names)}) '
+                f'VALUES ({", ".join(placeholders)})'
+            )
+            conn.execute(text(sql), params)
+            total = conn.execute(
+                text(f'SELECT COUNT(*) FROM imported_data."{safe_tbl}"')
+            ).scalar_one()
+            return int(total)
+
+    return await asyncio.to_thread(_insert)
+
+
+async def update_staging_row(table_name: str, row_id: str, row_data: dict[str, Any]) -> int:
+    if not CTID_PATTERN.match(row_id or ""):
+        raise ValueError("Geçersiz satır kimliği.")
+    safe_tbl = sanitize_identifier(table_name, "tbl")
+
+    def _update() -> int:
+        with sync_engine.begin() as conn:
+            cols = _get_staging_columns_sync(conn, safe_tbl)
+            assignments = []
+            params: dict[str, Any] = {"row_id": row_id}
+
+            for idx, c in enumerate(cols):
+                cname = c["name"]
+                if cname in row_data:
+                    assignments.append(f'"{cname}" = :v_{idx}')
+                    params[f"v_{idx}"] = _coerce_cell_value(row_data[cname], c["normalized_type"])
+
+            if not assignments:
+                raise ValueError("Güncellenecek alan belirtilmedi.")
+
+            sql = (
+                f'UPDATE imported_data."{safe_tbl}" '
+                f'SET {", ".join(assignments)} '
+                f'WHERE ctid = CAST(:row_id AS tid)'
+            )
+            res = conn.execute(text(sql), params)
+            if res.rowcount == 0:
+                raise ValueError("Güncellenecek satır bulunamadı; tablo yenilenmiş olabilir.")
+            total = conn.execute(
+                text(f'SELECT COUNT(*) FROM imported_data."{safe_tbl}"')
+            ).scalar_one()
+            return int(total)
+
+    return await asyncio.to_thread(_update)
+
+
+async def delete_staging_row(table_name: str, row_id: str) -> int:
+    if not CTID_PATTERN.match(row_id or ""):
+        raise ValueError("Geçersiz satır kimliği.")
+    safe_tbl = sanitize_identifier(table_name, "tbl")
+
+    def _delete() -> int:
+        with sync_engine.begin() as conn:
+            _get_staging_columns_sync(conn, safe_tbl)
+            res = conn.execute(
+                text(f'DELETE FROM imported_data."{safe_tbl}" WHERE ctid = CAST(:row_id AS tid)'),
+                {"row_id": row_id},
+            )
+            if res.rowcount == 0:
+                raise ValueError("Silinecek satır bulunamadı.")
+            total = conn.execute(
+                text(f'SELECT COUNT(*) FROM imported_data."{safe_tbl}"')
+            ).scalar_one()
+            return int(total)
+
+    return await asyncio.to_thread(_delete)
 
 
 class RestApiConnector(StagingTableConnector):
@@ -348,7 +601,7 @@ class RestApiConnector(StagingTableConnector):
                 if df[col].apply(lambda v: isinstance(v, (list, dict))).any():
                     df[col] = df[col].astype(str)
             table_name = existing_table or f"api_{uuid.uuid4().hex[:8]}"
-            row_count = _write_dataframe_to_staging(df, table_name)
+            row_count = _write_dataframe_to_staging(df, table_name, mode="replace")
             return table_name, row_count
 
         return await asyncio.to_thread(_normalize_and_store)
@@ -457,7 +710,6 @@ class _HtmlNewsParser(HTMLParser):
         if t == "a" and self._in_anchor:
             text_val = re.sub(r"\s+", " ", "".join(self._current_text)).strip()
             title = text_val if len(text_val) >= len(self._current_title_attr) else self._current_title_attr
-            # Haber başlığı niteliği taşıyan bağlantıları seç (en az 20 karakter veya başlık etiketi içinde)
             if title and (len(title) >= 24 or (self._heading_depth > 0 and len(title) >= 12)):
                 self.articles.append(
                     {
@@ -595,14 +847,12 @@ class NewsWebConnector(StagingTableConnector):
         content_type = resp.headers.get("content-type", "").lower()
         body = resp.text
 
-        # 1) Doğrudan RSS / Atom XML
         stripped_head = body.lstrip()[:200].lower()
         if any(k in content_type for k in ("xml", "rss", "atom")) or stripped_head.startswith(("<?xml", "<rss", "<feed")):
             rss_articles = self._parse_rss_or_atom(body, domain)
             if rss_articles:
                 return rss_articles
 
-        # 2) Doğrudan JSON (ör. WordPress REST API veya haber JSON servisi)
         if "json" in content_type or stripped_head.startswith("["):
             try:
                 wp_articles = self._parse_wp_json(resp.json(), domain)
@@ -611,7 +861,6 @@ class NewsWebConnector(StagingTableConnector):
             except Exception:
                 pass
 
-        # 3) HTML içinden RSS akışını otomatik keşfet
         parser = _HtmlNewsParser(url)
         try:
             parser.feed(body)
@@ -634,7 +883,6 @@ class NewsWebConnector(StagingTableConnector):
             except Exception:
                 continue
 
-        # 4) WordPress JSON API yedek kontrolü
         try:
             wp_resp = await client.get(f"{base_root}/wp-json/wp/v2/posts?per_page=50", headers=self._headers(), timeout=8.0)
             if wp_resp.status_code == 200:
@@ -644,7 +892,6 @@ class NewsWebConnector(StagingTableConnector):
         except Exception:
             pass
 
-        # 5) Son çare: HTML sayfasındaki haber başlık ve linkleri
         seen_links: set[str] = set()
         html_articles: list[dict[str, Any]] = []
         now_dt = datetime.utcnow().replace(microsecond=0)
@@ -670,8 +917,8 @@ class NewsWebConnector(StagingTableConnector):
 
         keywords = self._parse_list_field(self.meta.get("keywords"))
         exclude_keywords = self._parse_list_field(self.meta.get("exclude_keywords"))
-        match_mode = (self.meta.get("match_mode") or "any").lower()  # "any" | "all"
-        search_scope = (self.meta.get("search_scope") or "title_and_summary").lower()  # "title_only" | "title_and_summary"
+        match_mode = (self.meta.get("match_mode") or "any").lower()
+        search_scope = (self.meta.get("search_scope") or "title_and_summary").lower()
         max_items = max(10, min(int(self.meta.get("max_items") or 200), 1000))
 
         all_articles: list[dict[str, Any]] = []
@@ -688,7 +935,6 @@ class NewsWebConnector(StagingTableConnector):
         if not all_articles and errors:
             raise ValueError("Haber kaynaklarına erişilemedi: " + " | ".join(errors))
 
-        # Aynı linkteki mükerrer haberleri temizle
         dedup_articles: list[dict[str, Any]] = []
         seen_keys: set[str] = set()
         for art in all_articles:
@@ -706,7 +952,6 @@ class NewsWebConnector(StagingTableConnector):
             haystack = art["baslik"] if search_scope == "title_only" else f"{art['baslik']} {art['ozet']}"
             norm_haystack = _tr_lower(haystack)
 
-            # Hariç tutulan kelimeler kontrolü
             if exclude_keywords and any(_tr_lower(ex) in norm_haystack for ex in exclude_keywords):
                 continue
 
@@ -753,7 +998,6 @@ class NewsWebConnector(StagingTableConnector):
                         continue
                     unique_matched += 1
                     all_matched_str = ", ".join(matched)
-                    # Her eşleşen X, Y, Z kelimesi ayrı satır olarak yazılır ki BI grafikleri kelime kırılımını doğru sayabilsin
                     for kw in matched:
                         filtered_rows.append(
                             {
@@ -807,7 +1051,7 @@ class NewsWebConnector(StagingTableConnector):
         def _store() -> tuple[str, int]:
             df = pd.DataFrame(rows)
             table_name = existing_table or f"news_{uuid.uuid4().hex[:8]}"
-            row_count = _write_dataframe_to_staging(df, table_name)
+            row_count = _write_dataframe_to_staging(df, table_name, mode="replace")
             return table_name, row_count
 
         return await asyncio.to_thread(_store)

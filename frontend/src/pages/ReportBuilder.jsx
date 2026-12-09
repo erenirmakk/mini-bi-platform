@@ -156,6 +156,7 @@ export default function ReportBuilder() {
   // Canlı önizleme durumu
   const [previewData, setPreviewData] = useState(null);
   const [previewError, setPreviewError] = useState('');
+  const [schemaWarning, setSchemaWarning] = useState('');
   const [saveStatus, setSaveStatus] = useState({ type: '', text: '' });
   const [saving, setSaving] = useState(false);
 
@@ -207,22 +208,32 @@ export default function ReportBuilder() {
 
   // Kayıtlı raporun query_config ayarlarını forma yükle
   const hydrateFromQueryConfig = (cfg, loadedTables) => {
-    if (!cfg) return;
-    const matchedTbl =
-      loadedTables.find(
-        (t) => t.schema_name === cfg.schema_name && t.table_name === cfg.table_name
-      ) || loadedTables[0];
+    if (!cfg || !loadedTables?.length) return;
 
+    const exactTbl = loadedTables.find(
+      (t) => t.schema_name === cfg.schema_name && t.table_name === cfg.table_name
+    );
+    const matchedTbl = exactTbl || loadedTables[0];
     const colNames = new Set((matchedTbl?.columns || []).map((c) => c.name));
+    const warnings = [];
 
-    if (matchedTbl) {
-      setSelectedTableKey(matchedTbl.full_name);
+    if (!exactTbl && cfg.table_name) {
+      warnings.push(
+        `Kayıtlı "${cfg.table_name}" tablosu bu kaynakta bulunamadı; "${formatIdentifier(matchedTbl.table_name)}" tablosuna geçildi.`
+      );
     }
+
+    setSelectedTableKey(matchedTbl.full_name);
 
     if (cfg.metric_column && colNames.has(cfg.metric_column)) {
       setMetricCol(cfg.metric_column);
       setAggregation(cfg.aggregation || 'COUNT');
-    } else if (matchedTbl) {
+    } else {
+      if (cfg.metric_column) {
+        warnings.push(
+          `Kayıtlı "${cfg.metric_column}" ölçü sütunu tabloda bulunmadığı için varsayılan alana geçildi.`
+        );
+      }
       applySmartDefaults(matchedTbl);
     }
 
@@ -250,6 +261,7 @@ export default function ReportBuilder() {
     setKpiUnit(cfg.kpi_unit || '');
     setKpiDirection(cfg.kpi_direction || 'higher_is_better');
     setKpiComparePeriod(Boolean(cfg.kpi_compare_period));
+    setSchemaWarning(warnings.join(' '));
   };
 
   useEffect(() => {
@@ -297,6 +309,7 @@ export default function ReportBuilder() {
         hydrateFromQueryConfig(cfg, data);
         return;
       }
+      setSchemaWarning('');
       if (data.length > 0) {
         const firstTbl = data[0];
         setSelectedTableKey(firstTbl.full_name);
@@ -311,6 +324,7 @@ export default function ReportBuilder() {
   const columns = currentTable?.columns || [];
 
   const handleTableChange = (nextKey) => {
+    setSchemaWarning('');
     setSelectedTableKey(nextKey);
     const nextTbl = tables.find((t) => t.full_name === nextKey);
     applySmartDefaults(nextTbl);
@@ -423,6 +437,7 @@ export default function ReportBuilder() {
     setKpiUnit('');
     setKpiDirection('higher_is_better');
     setKpiComparePeriod(false);
+    setSchemaWarning('');
     setSaveStatus({ type: '', text: '' });
     if (searchParams.get('editReportId')) {
       const next = new URLSearchParams(searchParams);
@@ -523,6 +538,7 @@ export default function ReportBuilder() {
         });
       }
 
+      setSchemaWarning('');
       await fetchSavedReports();
 
       if (returnAfterSave && returnDashboardId) {
@@ -945,6 +961,13 @@ export default function ReportBuilder() {
                 </div>
               )}
             </div>
+
+            {schemaWarning && (
+              <div className="mb-4 p-3 bg-amber-50 text-amber-900 rounded-lg text-xs font-medium border border-amber-200 flex items-start gap-2">
+                <AlertCircle size={16} className="shrink-0 mt-0.5 text-amber-600" />
+                <span>{schemaWarning} Lütfen doğru veri kaynağını ve ölçü alanını seçip kaydedin.</span>
+              </div>
+            )}
 
             {previewError ? (
               <div className="p-4 bg-red-50 text-[#C8102E] rounded-lg text-xs font-medium border border-red-200 flex items-center gap-2">

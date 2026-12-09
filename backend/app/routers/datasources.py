@@ -1,7 +1,8 @@
 import asyncio
 from datetime import datetime
-from typing import Optional
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from typing import Any, Optional
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,9 +12,13 @@ from app.connectors import (
     NewsWebConnector,
     PostgresConnector,
     RestApiConnector,
+    delete_staging_row,
     drop_staging_table,
+    fetch_staging_rows,
     get_connector,
+    insert_staging_row,
     invalidate_datasource_cache,
+    update_staging_row,
 )
 from app.database import get_db
 from app.models import DataSource, User
@@ -27,6 +32,10 @@ from app.schemas import (
 from app.security import encrypt_secret, get_current_user, require_roles
 
 router = APIRouter(prefix="/api/datasources", tags=["Data Sources"])
+
+
+class StagingRowPayload(BaseModel):
+    values: dict[str, Any]
 
 
 def _to_out(ds: DataSource) -> DataSourceOut:
@@ -49,6 +58,32 @@ def _validate_target_scope(user: User, target_dept_id: Optional[int], allowed_id
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Yalnızca kendi biriminiz kapsamında kaynak tanımlayabilirsiniz.",
         )
+
+
+async def _get_editable_staging_ds(
+    ds_id: int,
+    db: AsyncSession,
+    current_user: User,
+    only_file: bool = False,
+) -> DataSource:
+    ds = await db.get(DataSource, ds_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu veri kaynağına erişim yetkiniz yok.")
+
+    if only_file and ds.source_type != "file":
+        raise HTTPException(
+            status_code=400,
+            detail="Bu işlem yalnızca Excel / CSV veri kaynakları için desteklenir.",
+        )
+
+    if ds.source_type not in ("file", "rest_api", "news_web") or not ds.connection_meta.get("target_table"):
+        raise HTTPException(status_code=400, detail="Bu kaynak düzenlenebilir yerel tablo içermiyor.")
+
+    return ds
 
 
 @router.get("", response_model=list[DataSourceOut])
@@ -129,6 +164,8 @@ async def create_datasource(
         meta["target_table"] = table_name
         meta["row_count"] = row_count
         meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+        meta["last_sync_status"] = "ok"
+        meta["last_sync_error"] = None
     elif payload.source_type == "news_web":
         connector = NewsWebConnector("news_web", meta, None)
         try:
@@ -138,6 +175,8 @@ async def create_datasource(
         meta["target_table"] = table_name
         meta["row_count"] = row_count
         meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+        meta["last_sync_status"] = "ok"
+        meta["last_sync_error"] = None
 
     ds = DataSource(
         name=payload.name,
@@ -180,7 +219,7 @@ async def upload_file_datasource(
 
     content = await file.read()
     try:
-        table_name, row_count = await FileConnector.ingest_file(content, file.filename)
+        table_name, row_count = await FileConnector.ingest_file(content, file.filename, mode="replace")
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Dosya işleme hatası: {exc}")
 
@@ -191,6 +230,7 @@ async def upload_file_datasource(
             "filename": file.filename,
             "target_table": table_name,
             "row_count": row_count,
+            "last_synced_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M"),
         },
         encrypted_secret=None,
         department_id=department_id,
@@ -210,6 +250,170 @@ async def upload_file_datasource(
     await db.commit()
     await db.refresh(ds)
     return _to_out(ds)
+
+
+@router.post("/{ds_id}/reupload", response_model=DataSourceOut)
+async def reupload_file_datasource(
+    ds_id: int,
+    request: Request,
+    mode: str = Form("append"),
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
+):
+    """Mevcut Excel/CSV veri kaynağına yeni dönem satırları ekler (append) veya üzerine yazar (replace)."""
+    if mode not in ("append", "replace"):
+        raise HTTPException(status_code=400, detail="Geçersiz yükleme modu ('append' veya 'replace').")
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Dosya adı geçersiz.")
+
+    ds = await _get_editable_staging_ds(ds_id, db, current_user, only_file=True)
+    content = await file.read()
+    existing_tbl = ds.connection_meta.get("target_table")
+
+    try:
+        table_name, total_rows = await FileConnector.ingest_file(
+            content,
+            file.filename,
+            existing_table=existing_tbl,
+            mode=mode,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Dosya güncelleme hatası: {exc}")
+
+    updated_meta = dict(ds.connection_meta)
+    updated_meta["filename"] = file.filename
+    updated_meta["target_table"] = table_name
+    updated_meta["row_count"] = total_rows
+    updated_meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+    ds.connection_meta = updated_meta
+
+    await log_audit(
+        db,
+        action="datasource.reupload",
+        user=current_user,
+        resource_type="datasource",
+        resource_id=ds.id,
+        details={"name": ds.name, "mode": mode, "filename": file.filename, "row_count": total_rows},
+        request=request,
+    )
+    await db.commit()
+    await db.refresh(ds)
+    await invalidate_datasource_cache(ds.id)
+    return _to_out(ds)
+
+
+@router.get("/{ds_id}/rows")
+async def get_datasource_rows(
+    ds_id: int,
+    limit: int = Query(200, ge=1, le=500),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
+):
+    ds = await _get_editable_staging_ds(ds_id, db, current_user, only_file=True)
+    try:
+        return await fetch_staging_rows(ds.connection_meta["target_table"], limit=limit)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Tablo verileri okunamadı: {exc}")
+
+
+@router.post("/{ds_id}/rows")
+async def create_datasource_row(
+    ds_id: int,
+    payload: StagingRowPayload,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
+):
+    ds = await _get_editable_staging_ds(ds_id, db, current_user, only_file=True)
+    try:
+        total_rows = await insert_staging_row(ds.connection_meta["target_table"], payload.values)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Satır eklenemedi: {exc}")
+
+    updated_meta = dict(ds.connection_meta)
+    updated_meta["row_count"] = total_rows
+    updated_meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+    ds.connection_meta = updated_meta
+
+    await log_audit(
+        db,
+        action="datasource.row_insert",
+        user=current_user,
+        resource_type="datasource",
+        resource_id=ds.id,
+        details={"name": ds.name, "row_count": total_rows},
+        request=request,
+    )
+    await db.commit()
+    await invalidate_datasource_cache(ds.id)
+    return {"success": True, "total_count": total_rows}
+
+
+@router.put("/{ds_id}/rows/{row_id}")
+async def edit_datasource_row(
+    ds_id: int,
+    row_id: str,
+    payload: StagingRowPayload,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
+):
+    ds = await _get_editable_staging_ds(ds_id, db, current_user, only_file=True)
+    try:
+        total_rows = await update_staging_row(ds.connection_meta["target_table"], row_id, payload.values)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Satır güncellenemedi: {exc}")
+
+    updated_meta = dict(ds.connection_meta)
+    updated_meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+    ds.connection_meta = updated_meta
+
+    await log_audit(
+        db,
+        action="datasource.row_update",
+        user=current_user,
+        resource_type="datasource",
+        resource_id=ds.id,
+        details={"name": ds.name, "row_id": row_id},
+        request=request,
+    )
+    await db.commit()
+    await invalidate_datasource_cache(ds.id)
+    return {"success": True, "total_count": total_rows}
+
+
+@router.delete("/{ds_id}/rows/{row_id}")
+async def remove_datasource_row(
+    ds_id: int,
+    row_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
+):
+    ds = await _get_editable_staging_ds(ds_id, db, current_user, only_file=True)
+    try:
+        total_rows = await delete_staging_row(ds.connection_meta["target_table"], row_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Satır silinemedi: {exc}")
+
+    updated_meta = dict(ds.connection_meta)
+    updated_meta["row_count"] = total_rows
+    updated_meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+    ds.connection_meta = updated_meta
+
+    await log_audit(
+        db,
+        action="datasource.row_delete",
+        user=current_user,
+        resource_type="datasource",
+        resource_id=ds.id,
+        details={"name": ds.name, "row_id": row_id, "row_count": total_rows},
+        request=request,
+    )
+    await db.commit()
+    await invalidate_datasource_cache(ds.id)
+    return {"success": True, "total_count": total_rows}
 
 
 @router.put("/{ds_id}", response_model=DataSourceOut)
@@ -253,6 +457,8 @@ async def update_datasource(
             updated_meta["target_table"] = table_name
             updated_meta["row_count"] = row_count
             updated_meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+            updated_meta["last_sync_status"] = "ok"
+            updated_meta["last_sync_error"] = None
             ds.connection_meta = updated_meta
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Senkronizasyon hatası: {exc}")
@@ -299,12 +505,19 @@ async def sync_rest_api_datasource(
             existing_table=ds.connection_meta.get("target_table")
         )
     except Exception as exc:
+        err_meta = dict(ds.connection_meta)
+        err_meta["last_sync_status"] = "error"
+        err_meta["last_sync_error"] = str(exc)
+        ds.connection_meta = err_meta
+        await db.commit()
         raise HTTPException(status_code=400, detail=f"Senkronizasyon hatası: {exc}")
 
     updated_meta = dict(ds.connection_meta)
     updated_meta["target_table"] = table_name
     updated_meta["row_count"] = row_count
     updated_meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+    updated_meta["last_sync_status"] = "ok"
+    updated_meta["last_sync_error"] = None
     ds.connection_meta = updated_meta
 
     await log_audit(

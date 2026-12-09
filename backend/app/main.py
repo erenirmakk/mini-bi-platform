@@ -1,13 +1,19 @@
+import asyncio
+import logging
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select, text
 
 from app.config import settings
+from app.connectors import NewsWebConnector, RestApiConnector, get_connector, invalidate_datasource_cache
 from app.database import AsyncSessionLocal, Base, engine
 from app.models import Dashboard, DashboardWidget, DataSource, Department, Report, User
 from app.routers import admin, auth, dashboards, datasources, departments, reports
 from app.security import hash_password
+
+logger = logging.getLogger("vars.scheduler")
 
 INSECURE_DEFAULT_SECRETS = {
     "super-secret-jwt-key-change-in-production",
@@ -50,7 +56,6 @@ async def ensure_database_schema() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
-        # Mevcut PostgreSQL hacimlerinde veri kaybı olmadan birim sütunlarını ekle
         for table_name in ("users", "data_sources", "reports", "dashboards"):
             await conn.execute(
                 text(
@@ -60,7 +65,6 @@ async def ensure_database_schema() -> None:
                 )
             )
 
-        # Yerel staging/imported_data tablolarının salt-okunur kullanıcı tarafından okunabilmesini garanti et
         await conn.execute(text("CREATE SCHEMA IF NOT EXISTS imported_data"))
         await conn.execute(
             text(
@@ -449,21 +453,18 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
         ])
         await db.flush()
 
-        # --- DASHBOARD 1: GENEL YÖNETİM ---
         dash_genel = Dashboard(
             title="Genel Yönetim ve Stratejik Performans",
             description="Başkanlık ve Genel Sekreterlik için bütçe, harcama ve vatandaş hizmeti özeti",
             department_id=None,
             created_by=admin_user.id,
         )
-        # --- DASHBOARD 2: ALO 153 ÇÖZÜM MERKEZİ ---
         dash_153 = Dashboard(
             title="ALO 153 Çözüm Merkezi İzleme Paneli",
             description="İlçe ve daire başkanlığı bazında vatandaş talepleri, SLA süreleri ve memnuniyet",
             department_id=None,
             created_by=admin_user.id,
         )
-        # --- DASHBOARD 3: YATIRIM VE ULAŞIM ---
         dash_yatirim = Dashboard(
             title="Yatırım Projeleri ve Toplu Taşıma (SAMULAŞ)",
             description="Fen İşleri proje ödenekleri, ilçe yatırımları ve toplu taşıma biniş istatistikleri",
@@ -474,7 +475,6 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
         await db.flush()
 
         db.add_all([
-            # Panel 1 widget'ları
             DashboardWidget(dashboard_id=dash_genel.id, report_id=r_butce_kpi.id, position={"x": 0, "y": 0, "w": 4, "h": 3}),
             DashboardWidget(dashboard_id=dash_genel.id, report_id=r_153_kpi.id, position={"x": 4, "y": 0, "w": 4, "h": 3}),
             DashboardWidget(dashboard_id=dash_genel.id, report_id=r_sla_kpi.id, position={"x": 8, "y": 0, "w": 4, "h": 3}),
@@ -482,19 +482,83 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
             DashboardWidget(dashboard_id=dash_genel.id, report_id=r_153_kategori.id, position={"x": 7, "y": 3, "w": 5, "h": 4}),
             DashboardWidget(dashboard_id=dash_genel.id, report_id=r_aylik_butce.id, position={"x": 0, "y": 7, "w": 12, "h": 4}),
 
-            # Panel 2 widget'ları
             DashboardWidget(dashboard_id=dash_153.id, report_id=r_153_ilce.id, position={"x": 0, "y": 0, "w": 7, "h": 4}),
             DashboardWidget(dashboard_id=dash_153.id, report_id=r_153_durum.id, position={"x": 7, "y": 0, "w": 5, "h": 4}),
             DashboardWidget(dashboard_id=dash_153.id, report_id=r_153_daire_sla.id, position={"x": 0, "y": 4, "w": 6, "h": 4}),
             DashboardWidget(dashboard_id=dash_153.id, report_id=r_153_memnuniyet.id, position={"x": 6, "y": 4, "w": 6, "h": 4}),
 
-            # Panel 3 widget'ları
             DashboardWidget(dashboard_id=dash_yatirim.id, report_id=r_yatirim_kpi.id, position={"x": 0, "y": 0, "w": 4, "h": 3}),
             DashboardWidget(dashboard_id=dash_yatirim.id, report_id=r_ulasim_hat.id, position={"x": 4, "y": 0, "w": 8, "h": 4}),
             DashboardWidget(dashboard_id=dash_yatirim.id, report_id=r_yatirim_ilce.id, position={"x": 0, "y": 4, "w": 6, "h": 4}),
             DashboardWidget(dashboard_id=dash_yatirim.id, report_id=r_ulasim_trend.id, position={"x": 6, "y": 4, "w": 6, "h": 4}),
         ])
         await db.commit()
+
+
+async def _run_due_datasource_syncs() -> None:
+    """Otomatik senkronizasyon periyodu dolmuş REST API ve Haber/Web kaynaklarını eşitler."""
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(
+            select(DataSource).where(DataSource.source_type.in_(("rest_api", "news_web")))
+        )
+        sources = result.scalars().all()
+        now = datetime.utcnow()
+
+        for ds in sources:
+            meta = ds.connection_meta or {}
+            interval_min = int(meta.get("sync_interval_minutes") or 0)
+            if interval_min <= 0:
+                continue
+
+            last_str = meta.get("last_synced_at")
+            is_due = True
+            if last_str:
+                try:
+                    last_dt = datetime.strptime(last_str, "%Y-%m-%d %H:%M")
+                    if now - last_dt < timedelta(minutes=interval_min):
+                        is_due = False
+                except ValueError:
+                    is_due = True
+
+            if not is_due:
+                continue
+
+            try:
+                connector = get_connector(ds)
+                assert isinstance(connector, (RestApiConnector, NewsWebConnector))
+                table_name, row_count = await connector.sync_to_staging(
+                    existing_table=meta.get("target_table")
+                )
+                updated_meta = dict(meta)
+                updated_meta["target_table"] = table_name
+                updated_meta["row_count"] = row_count
+                updated_meta["last_synced_at"] = now.strftime("%Y-%m-%d %H:%M")
+                updated_meta["last_sync_status"] = "ok"
+                updated_meta["last_sync_error"] = None
+                ds.connection_meta = updated_meta
+                await db.commit()
+                await invalidate_datasource_cache(ds.id)
+                logger.info("Otomatik senkronizasyon tamamlandı: ds_id=%s (%s kayıt)", ds.id, row_count)
+            except Exception as exc:
+                err_meta = dict(meta)
+                err_meta["last_synced_at"] = now.strftime("%Y-%m-%d %H:%M")
+                err_meta["last_sync_status"] = "error"
+                err_meta["last_sync_error"] = str(exc)
+                ds.connection_meta = err_meta
+                await db.commit()
+                logger.warning("Otomatik senkronizasyon hatası: ds_id=%s -> %s", ds.id, exc)
+
+
+async def _scheduled_datasource_sync_worker() -> None:
+    await asyncio.sleep(20)
+    while True:
+        try:
+            await _run_due_datasource_syncs()
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.error("Zamanlayıcı döngü hatası: %s", exc)
+        await asyncio.sleep(60)
 
 
 @asynccontextmanager
@@ -509,7 +573,11 @@ async def lifespan(app: FastAPI):
     else:
         await bootstrap_initial_admin()
 
-    yield
+    sync_task = asyncio.create_task(_scheduled_datasource_sync_worker())
+    try:
+        yield
+    finally:
+        sync_task.cancel()
 
 
 is_development = settings.APP_ENV.lower() == "development"

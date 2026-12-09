@@ -2,10 +2,13 @@ import { useEffect, useState } from 'react';
 import {
   AlertCircle,
   Building2,
+  Check,
   CheckCircle2,
+  Clock,
   Database,
   Edit3,
   Eye,
+  FilePlus2,
   FileUp,
   Globe,
   Newspaper,
@@ -13,6 +16,7 @@ import {
   RefreshCw,
   Server,
   Shield,
+  Table2,
   Trash2,
   UploadCloud,
   X,
@@ -47,6 +51,19 @@ const TYPE_LABELS_TR = {
   boolean: 'Evet/Hayır',
 };
 
+const SYNC_INTERVAL_OPTIONS = [
+  { value: 0, label: 'Manuel (Yalnızca elle eşitlendiğinde)' },
+  { value: 60, label: 'Otomatik: Her 1 Saatte Bir' },
+  { value: 360, label: 'Otomatik: Her 6 Saatte Bir' },
+  { value: 1440, label: 'Otomatik: Günde 1 Kez (24 Saat)' },
+];
+
+const SYNC_INTERVAL_BADGES = {
+  60: 'Oto: Saatlik',
+  360: 'Oto: 6 Saatte Bir',
+  1440: 'Oto: Günlük',
+};
+
 export default function DataSources() {
   const { user, getDepartmentName, getDepartmentPath } = useAuth();
   const canManage = user?.role === 'admin' || user?.role === 'analyst';
@@ -59,11 +76,29 @@ export default function DataSources() {
   const [editingId, setEditingId] = useState(null);
   const [syncingId, setSyncingId] = useState(null);
 
+  // Excel/CSV Yeni Veri Ekleme / Güncelleme Modalı
+  const [reuploadDs, setReuploadDs] = useState(null);
+  const [reuploadFile, setReuploadFile] = useState(null);
+  const [reuploadMode, setReuploadMode] = useState('append');
+  const [reuploading, setReuploading] = useState(false);
+
+  // Excel/CSV Satır Editörü Modalı
+  const [rowEditorDs, setRowEditorDs] = useState(null);
+  const [tableColumns, setTableColumns] = useState([]);
+  const [tableRows, setTableRows] = useState([]);
+  const [tableTotalCount, setTableTotalCount] = useState(0);
+  const [loadingRows, setLoadingRows] = useState(false);
+  const [editingRowId, setEditingRowId] = useState(null);
+  const [editingRowValues, setEditingRowValues] = useState({});
+  const [newRowValues, setNewRowValues] = useState(null);
+  const [rowSaving, setRowSaving] = useState(false);
+
   // Ortak form durumları
   const [sourceType, setSourceType] = useState('postgresql');
   const [name, setName] = useState('');
   const [departmentId, setDepartmentId] = useState(user?.department_id ?? null);
   const [secret, setSecret] = useState('');
+  const [syncIntervalMinutes, setSyncIntervalMinutes] = useState(0);
 
   // PostgreSQL form durumları
   const [host, setHost] = useState('db');
@@ -109,6 +144,7 @@ export default function DataSources() {
     setName('');
     setDepartmentId(user?.department_id ?? null);
     setSecret('');
+    setSyncIntervalMinutes(0);
     setFile(null);
     setHost('db');
     setPort('5432');
@@ -136,6 +172,7 @@ export default function DataSources() {
       return {
         url: apiUrl.trim(),
         data_path: dataPath.trim(),
+        sync_interval_minutes: Number(syncIntervalMinutes) || 0,
       };
     }
     if (sourceType === 'news_web') {
@@ -145,6 +182,7 @@ export default function DataSources() {
         exclude_keywords: excludeKeywords.trim(),
         match_mode: matchMode,
         search_scope: searchScope,
+        sync_interval_minutes: Number(syncIntervalMinutes) || 0,
       };
     }
     return undefined;
@@ -235,6 +273,7 @@ export default function DataSources() {
     setName(ds.name);
     setDepartmentId(ds.department_id ?? null);
     setSecret('');
+    setSyncIntervalMinutes(Number(ds.connection_meta?.sync_interval_minutes) || 0);
 
     if (ds.source_type === 'postgresql') {
       setHost(ds.connection_meta?.host || '');
@@ -317,8 +356,139 @@ export default function DataSources() {
         type: 'error',
         text: err.response?.data?.detail || 'Senkronizasyon başarısız.',
       });
+      await fetchSources();
     } finally {
       setSyncingId(null);
+    }
+  };
+
+  // --- Excel / CSV Yeni Veri Ekleme / Üzerine Yazma ---
+  const openReuploadModal = (ds) => {
+    setReuploadDs(ds);
+    setReuploadFile(null);
+    setReuploadMode('append');
+  };
+
+  const handleReuploadSubmit = async (e) => {
+    e.preventDefault();
+    if (!reuploadDs || !reuploadFile) return;
+
+    setReuploading(true);
+    try {
+      const fd = new FormData();
+      fd.append('mode', reuploadMode);
+      fd.append('file', reuploadFile);
+      const { data } = await api.post(`/api/datasources/${reuploadDs.id}/reupload`, fd);
+      const total = data.connection_meta?.row_count ?? 0;
+      setStatusMsg({
+        type: 'success',
+        text:
+          reuploadMode === 'append'
+            ? `"${reuploadDs.name}" tablosuna yeni kayıtlar eklendi (Toplam: ${total} satır).`
+            : `"${reuploadDs.name}" tablosu yeni dosyayla güncellendi (Toplam: ${total} satır).`,
+      });
+      setReuploadDs(null);
+      setReuploadFile(null);
+      await fetchSources();
+    } catch (err) {
+      setStatusMsg({
+        type: 'error',
+        text: err.response?.data?.detail || 'Dosya güncellenemedi.',
+      });
+    } finally {
+      setReuploading(false);
+    }
+  };
+
+  // --- Excel / CSV Satır Editörü ---
+  const loadRowsForEditor = async (ds) => {
+    setLoadingRows(true);
+    try {
+      const { data } = await api.get(`/api/datasources/${ds.id}/rows?limit=200`);
+      setTableColumns(data.columns || []);
+      setTableRows(data.rows || []);
+      setTableTotalCount(data.total_count ?? 0);
+    } catch (err) {
+      setStatusMsg({
+        type: 'error',
+        text: err.response?.data?.detail || 'Tablo satırları yüklenemedi.',
+      });
+    } finally {
+      setLoadingRows(false);
+    }
+  };
+
+  const openRowEditor = async (ds) => {
+    setRowEditorDs(ds);
+    setEditingRowId(null);
+    setEditingRowValues({});
+    setNewRowValues(null);
+    await loadRowsForEditor(ds);
+  };
+
+  const handleStartAddRow = () => {
+    const emptyObj = {};
+    tableColumns.forEach((c) => {
+      emptyObj[c.name] = '';
+    });
+    setNewRowValues(emptyObj);
+    setEditingRowId(null);
+  };
+
+  const handleSaveNewRow = async () => {
+    if (!rowEditorDs || !newRowValues) return;
+    setRowSaving(true);
+    try {
+      await api.post(`/api/datasources/${rowEditorDs.id}/rows`, { values: newRowValues });
+      setNewRowValues(null);
+      await loadRowsForEditor(rowEditorDs);
+      await fetchSources();
+    } catch (err) {
+      alert(err.response?.data?.detail || 'Yeni satır eklenemedi.');
+    } finally {
+      setRowSaving(false);
+    }
+  };
+
+  const handleStartEditRow = (row) => {
+    setNewRowValues(null);
+    setEditingRowId(row._row_id);
+    const copy = {};
+    tableColumns.forEach((c) => {
+      copy[c.name] = row[c.name] ?? '';
+    });
+    setEditingRowValues(copy);
+  };
+
+  const handleSaveEditRow = async () => {
+    if (!rowEditorDs || !editingRowId) return;
+    setRowSaving(true);
+    try {
+      await api.put(`/api/datasources/${rowEditorDs.id}/rows/${encodeURIComponent(editingRowId)}`, {
+        values: editingRowValues,
+      });
+      setEditingRowId(null);
+      setEditingRowValues({});
+      await loadRowsForEditor(rowEditorDs);
+    } catch (err) {
+      alert(err.response?.data?.detail || 'Satır güncellenemedi.');
+    } finally {
+      setRowSaving(false);
+    }
+  };
+
+  const handleDeleteRow = async (rowId) => {
+    if (!rowEditorDs) return;
+    if (!window.confirm('Bu satırı tablodan silmek istediğinize emin misiniz?')) return;
+    setRowSaving(true);
+    try {
+      await api.delete(`/api/datasources/${rowEditorDs.id}/rows/${encodeURIComponent(rowId)}`);
+      await loadRowsForEditor(rowEditorDs);
+      await fetchSources();
+    } catch (err) {
+      alert(err.response?.data?.detail || 'Satır silinemedi.');
+    } finally {
+      setRowSaving(false);
     }
   };
 
@@ -590,6 +760,23 @@ export default function DataSources() {
                     className="w-full px-3 py-2 text-xs bg-[#F8FAFC] border border-slate-300 rounded-lg"
                   />
                 </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Otomatik Eşitleme Periyodu
+                  </label>
+                  <select
+                    value={syncIntervalMinutes}
+                    onChange={(e) => setSyncIntervalMinutes(Number(e.target.value))}
+                    className="w-full px-3 py-2 text-xs bg-[#F8FAFC] border border-slate-300 rounded-lg font-medium text-slate-700"
+                  >
+                    {SYNC_INTERVAL_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             )}
 
@@ -665,6 +852,23 @@ export default function DataSources() {
                     </select>
                   </div>
                 </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Otomatik Tarama ve Eşitleme Periyodu
+                  </label>
+                  <select
+                    value={syncIntervalMinutes}
+                    onChange={(e) => setSyncIntervalMinutes(Number(e.target.value))}
+                    className="w-full px-3 py-2 text-xs bg-[#F8FAFC] border border-slate-300 rounded-lg font-medium text-slate-700"
+                  >
+                    {SYNC_INTERVAL_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             )}
 
@@ -732,6 +936,11 @@ export default function DataSources() {
                   const rowCount = ds.connection_meta?.row_count;
                   const lastSynced = ds.connection_meta?.last_synced_at;
                   const targetTable = ds.connection_meta?.target_table;
+                  const intervalMin = Number(ds.connection_meta?.sync_interval_minutes) || 0;
+                  const syncError =
+                    ds.connection_meta?.last_sync_status === 'error'
+                      ? ds.connection_meta?.last_sync_error
+                      : null;
 
                   return (
                     <div
@@ -763,6 +972,20 @@ export default function DataSources() {
                               />
                               {getDepartmentName(ds.department_id)}
                             </span>
+                            {intervalMin > 0 && (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                <Clock size={11} />
+                                {SYNC_INTERVAL_BADGES[intervalMin] || `Oto: ${intervalMin} dk`}
+                              </span>
+                            )}
+                            {syncError && (
+                              <span
+                                title={syncError}
+                                className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-red-50 text-[#C8102E] border border-red-200"
+                              >
+                                <AlertCircle size={11} /> Eşitleme Hatası
+                              </span>
+                            )}
                           </div>
 
                           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-500">
@@ -778,7 +1001,7 @@ export default function DataSources() {
                             )}
                             {targetTable && <span>Tablo: {targetTable}</span>}
                             {rowCount !== undefined && <span>{rowCount} Kayıt</span>}
-                            {lastSynced && <span>Son Eşitleme: {lastSynced}</span>}
+                            {lastSynced && <span>Son Güncelleme: {lastSynced}</span>}
                           </div>
                         </div>
 
@@ -793,6 +1016,27 @@ export default function DataSources() {
                             >
                               <Eye size={13} /> Şema
                             </button>
+                          )}
+
+                          {canManage && ds.source_type === 'file' && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openReuploadModal(ds)}
+                                title="Mevcut tabloya yeni dosya ekle veya üzerine yaz"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-xs font-semibold transition"
+                              >
+                                <FilePlus2 size={13} /> Veri Ekle
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openRowEditor(ds)}
+                                title="Tablo satırlarını görüntüle ve düzenle"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-semibold transition"
+                              >
+                                <Table2 size={13} /> Satırlar
+                              </button>
+                            </>
                           )}
 
                           {canManage && ds.source_type !== 'file' && (
@@ -849,6 +1093,285 @@ export default function DataSources() {
           </div>
         </div>
       </div>
+
+      {/* EXCEL / CSV YENİ VERİ EKLEME / GÜNCELLEME MODALI */}
+      {reuploadDs && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleReuploadSubmit}
+            className="bg-white w-full max-w-lg rounded-2xl shadow-2xl border border-slate-200 overflow-hidden"
+          >
+            <div className="bg-[#0B2E59] text-white px-6 py-4 flex items-center justify-between border-b-2 border-[#F37021]">
+              <div>
+                <h3 className="font-bold text-base">{reuploadDs.name} — Veri Güncelle</h3>
+                <p className="text-[11px] text-sky-200">
+                  Mevcut tabloya yeni dönem kayıtları ekleyin veya tabloyu baştan yenileyin
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReuploadDs(null)}
+                className="text-white/80 hover:text-white"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4">
+              <div className="space-y-2">
+                <label className="block text-xs font-bold text-slate-700">Aktarım Yöntemi</label>
+                <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 bg-[#F8FAFC] cursor-pointer hover:border-[#0066B2]">
+                  <input
+                    type="radio"
+                    name="reuploadMode"
+                    value="append"
+                    checked={reuploadMode === 'append'}
+                    onChange={() => setReuploadMode('append')}
+                    className="mt-0.5 text-[#0B2E59]"
+                  />
+                  <div>
+                    <div className="text-xs font-bold text-[#0B2E59]">
+                      Mevcut Tablonun Altına Ekle (Yeni Dönem Verisi)
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      Eski kayıtlar korunur; yeni dosyadaki satırlar aynı sütun yapısıyla tablonun sonuna eklenir.
+                    </div>
+                  </div>
+                </label>
+
+                <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 bg-[#F8FAFC] cursor-pointer hover:border-[#0066B2]">
+                  <input
+                    type="radio"
+                    name="reuploadMode"
+                    value="replace"
+                    checked={reuploadMode === 'replace'}
+                    onChange={() => setReuploadMode('replace')}
+                    className="mt-0.5 text-[#0B2E59]"
+                  />
+                  <div>
+                    <div className="text-xs font-bold text-[#0B2E59]">
+                      Mevcut Verilerin Üzerine Yaz
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      Tablodaki eski veriler temizlenir ve yalnızca yeni dosyadaki kayıtlar tutulur.
+                    </div>
+                  </div>
+                </label>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                  Excel (.xlsx, .xls) veya CSV Dosyası *
+                </label>
+                <label className="flex flex-col items-center justify-center p-5 border-2 border-dashed border-slate-300 rounded-xl bg-[#F8FAFC] hover:border-[#0066B2] cursor-pointer transition">
+                  <UploadCloud size={26} className="text-[#0066B2] mb-1.5" />
+                  <span className="text-xs font-semibold text-slate-700 text-center">
+                    {reuploadFile ? reuploadFile.name : 'Dosya seçmek için tıklayın'}
+                  </span>
+                  <input
+                    type="file"
+                    required
+                    accept=".csv,.xlsx,.xls"
+                    onChange={(e) => setReuploadFile(e.target.files?.[0] || null)}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setReuploadDs(null)}
+                  className="px-4 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold"
+                >
+                  Vazgeç
+                </button>
+                <button
+                  type="submit"
+                  disabled={reuploading || !reuploadFile}
+                  className="px-5 py-2 rounded-lg bg-[#0B2E59] hover:bg-[#0066B2] text-white text-xs font-semibold disabled:opacity-50"
+                >
+                  {reuploading ? 'Aktarılıyor...' : 'Verileri Aktar'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* EXCEL / CSV SATIR EDİTÖRÜ MODALI */}
+      {rowEditorDs && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-6xl rounded-2xl shadow-2xl border border-slate-200 overflow-hidden max-h-[88vh] flex flex-col">
+            <div className="bg-[#0B2E59] text-white px-6 py-4 flex items-center justify-between border-b-2 border-[#F37021]">
+              <div>
+                <h3 className="font-bold text-base">{rowEditorDs.name} — Tablo Veri Editörü</h3>
+                <p className="text-[11px] text-sky-200">
+                  Toplam {tableTotalCount} kayıt (İlk {tableRows.length} satır görüntüleniyor). Yapılan değişiklikler rapor ve panellere anında yansır.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleStartAddRow}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#F37021] hover:bg-[#d95f16] text-white text-xs font-semibold transition"
+                >
+                  <Plus size={14} /> Yeni Satır Ekle
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRowEditorDs(null)}
+                  className="text-white/80 hover:text-white p-1"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-auto flex-1">
+              {loadingRows ? (
+                <div className="p-10 text-center text-xs text-slate-400">
+                  Tablo verileri yükleniyor...
+                </div>
+              ) : (
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-slate-50 text-slate-700 border-b border-slate-200 sticky top-0 z-10">
+                    <tr>
+                      <th className="px-3 py-2.5 font-semibold w-12">#</th>
+                      {tableColumns.map((col) => (
+                        <th key={col.name} className="px-3 py-2.5 font-mono font-bold whitespace-nowrap">
+                          <div>{col.name}</div>
+                          <div className="text-[10px] font-sans font-normal text-slate-400">
+                            {TYPE_LABELS_TR[col.normalized_type] || col.normalized_type}
+                          </div>
+                        </th>
+                      ))}
+                      <th className="px-4 py-2.5 text-right font-semibold whitespace-nowrap">İşlem</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {/* Yeni Satır Ekleme Form Satırı */}
+                    {newRowValues && (
+                      <tr className="bg-emerald-50/70">
+                        <td className="px-3 py-2 font-bold text-emerald-700">Yeni</td>
+                        {tableColumns.map((col) => (
+                          <td key={col.name} className="px-2 py-2">
+                            <input
+                              type="text"
+                              value={newRowValues[col.name] ?? ''}
+                              onChange={(e) =>
+                                setNewRowValues({ ...newRowValues, [col.name]: e.target.value })
+                              }
+                              placeholder={col.normalized_type === 'date' ? 'YYYY-AA-GG' : ''}
+                              className="w-full min-w-[110px] px-2 py-1 bg-white border border-emerald-300 rounded text-xs"
+                            />
+                          </td>
+                        ))}
+                        <td className="px-3 py-2 text-right whitespace-nowrap space-x-1">
+                          <button
+                            type="button"
+                            disabled={rowSaving}
+                            onClick={handleSaveNewRow}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold"
+                          >
+                            <Check size={12} /> Ekle
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setNewRowValues(null)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-200 text-slate-700 font-semibold"
+                          >
+                            İptal
+                          </button>
+                        </td>
+                      </tr>
+                    )}
+
+                    {tableRows.length === 0 && !newRowValues ? (
+                      <tr>
+                        <td colSpan={tableColumns.length + 2} className="px-5 py-8 text-center text-slate-400">
+                          Tabloda kayıt bulunmuyor. Sağ üstten yeni satır ekleyebilirsiniz.
+                        </td>
+                      </tr>
+                    ) : (
+                      tableRows.map((row, idx) => {
+                        const isEditingThis = editingRowId === row._row_id;
+                        return (
+                          <tr
+                            key={row._row_id}
+                            className={isEditingThis ? 'bg-amber-50/80' : 'hover:bg-slate-50'}
+                          >
+                            <td className="px-3 py-2 text-slate-400 font-mono">{idx + 1}</td>
+                            {tableColumns.map((col) => (
+                              <td key={col.name} className="px-3 py-2 whitespace-nowrap max-w-xs truncate">
+                                {isEditingThis ? (
+                                  <input
+                                    type="text"
+                                    value={editingRowValues[col.name] ?? ''}
+                                    onChange={(e) =>
+                                      setEditingRowValues({
+                                        ...editingRowValues,
+                                        [col.name]: e.target.value,
+                                      })
+                                    }
+                                    className="w-full min-w-[110px] px-2 py-1 bg-white border border-amber-300 rounded text-xs"
+                                  />
+                                ) : row[col.name] === null || row[col.name] === undefined ? (
+                                  <span className="text-slate-300 italic">boş</span>
+                                ) : (
+                                  String(row[col.name])
+                                )}
+                              </td>
+                            ))}
+                            <td className="px-3 py-2 text-right whitespace-nowrap space-x-1.5">
+                              {isEditingThis ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={rowSaving}
+                                    onClick={handleSaveEditRow}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold"
+                                  >
+                                    <Check size={12} /> Kaydet
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingRowId(null)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-200 text-slate-700 font-semibold"
+                                  >
+                                    İptal
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleStartEditRow(row)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-semibold"
+                                  >
+                                    <Edit3 size={11} /> Düzenle
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteRow(row._row_id)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-red-50 hover:bg-red-100 text-[#C8102E] border border-red-200 font-semibold"
+                                  >
+                                    <Trash2 size={11} /> Sil
+                                  </button>
+                                </>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ŞEMA ÖNİZLEME MODALI */}
       {schemaPreview && (

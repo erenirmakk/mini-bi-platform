@@ -29,7 +29,8 @@ def _coerce_param_value(raw_val: Any, normalized_type: str) -> Any:
     if raw_val is None:
         return None
     if normalized_type == "number":
-        return float(raw_val) if "." in str(raw_val) else int(raw_val)
+        num = float(raw_val)
+        return int(num) if num.is_integer() and "." not in str(raw_val) else num
     if normalized_type == "date":
         if isinstance(raw_val, (dt.date, dt.datetime)):
             return raw_val
@@ -122,7 +123,6 @@ def _resolve_previous_period_filters(
         if not d_start:
             return None, None, "Önceki dönem hesabı için başlangıç tarihi gereklidir."
     else:
-        # Panel tarih filtresi yoksa rapora eklenmiş 'between' tarih filtresi var mı kontrol et
         between_idx = next(
             (
                 idx
@@ -195,7 +195,6 @@ async def execute_dynamic_query(
     effective_dept_id = user.department_id if user is not None else department_id
     effective_role = user.role if user is not None else user_role
 
-    # Sorgu motoru katmanında ikinci birim erişim kontrolü (Defense-in-Depth)
     if (
         user is not None
         and user.role != "admin"
@@ -213,7 +212,6 @@ async def execute_dynamic_query(
         user_role=effective_role,
     )
 
-    # 1. Önbellek kontrolü (Cache-Aside)
     if not force_refresh:
         cached_raw = await redis_client.get(cache_key)
         if cached_raw:
@@ -225,7 +223,6 @@ async def execute_dynamic_query(
     connector = get_connector(datasource)
     target_info = connector.get_query_target()
 
-    # 2. Beyaz liste doğrulaması için gerçek şemayı keşfet
     discovered_tables = await connector.discover_schema()
     target_table_meta = next(
         (
@@ -238,14 +235,12 @@ async def execute_dynamic_query(
     if not target_table_meta:
         raise ValueError(f"Tablo bulunamadı veya erişim izni yok: {config.schema_name}.{config.table_name}")
 
-    # Dosya/API kaynaklarında yalnızca kendi tablosuna erişime izin ver
     restricted_tbl = target_info.get("restricted_table")
     if restricted_tbl and config.table_name != restricted_tbl:
         raise ValueError("Bu veri kaynağı yalnızca kendi tablosunu sorgulayabilir.")
 
     col_types: dict[str, str] = {c["name"]: c["normalized_type"] for c in target_table_meta["columns"]}
 
-    # Ölçü ve boyut sütunlarını doğrula
     if config.aggregation not in ALLOWED_AGGS:
         raise ValueError(f"Geçersiz toplama fonksiyonu: {config.aggregation}")
     if config.metric_column not in col_types:
@@ -258,7 +253,6 @@ async def execute_dynamic_query(
     if config.date_column and config.date_column not in col_types:
         raise ValueError(f"Geçersiz tarih sütunu: {config.date_column}")
 
-    # 3. Güvenli SQL parçalarını oluştur
     safe_schema = f'"{config.schema_name}"'
     safe_table = f'"{config.table_name}"'
     agg_expr = f'{config.aggregation}("{config.metric_column}") AS metric_value'
@@ -271,7 +265,6 @@ async def execute_dynamic_query(
         select_clause = f"SELECT {agg_expr}"
         group_by_clause = ""
 
-    # 4. Parametreli WHERE koşulları ($1, $2, ...)
     effective_filters: list[FilterCondition] = list(config.filters)
 
     if config.date_column and (global_date_from or global_date_to):
@@ -295,7 +288,6 @@ async def execute_dynamic_query(
 
     where_sql, params = _build_where_clause(effective_filters, col_types)
 
-    # 5. Sıralama (ORDER BY) doğrulaması
     order_sql = ""
     if config.dimension_column:
         direction = "ASC" if config.sort_dir == "ASC" else "DESC"
@@ -311,7 +303,6 @@ async def execute_dynamic_query(
     limit_sql = f"LIMIT {int(config.limit)}" if config.dimension_column else ""
     final_sql = f"{select_clause} FROM {safe_schema}.{safe_table} {where_sql} {group_by_clause} {order_sql} {limit_sql}".strip()
 
-    # Önceki dönem KPI sorgusunu hazırla (yalnızca boyutsuz KPI sorgularında)
     prev_sql: Optional[str] = None
     prev_params: list[Any] = []
     prev_period_label: Optional[str] = None
@@ -325,7 +316,6 @@ async def execute_dynamic_query(
             prev_where_sql, prev_params = _build_where_clause(prev_filters, col_types)
             prev_sql = f"SELECT {agg_expr} FROM {safe_schema}.{safe_table} {prev_where_sql}".strip()
 
-    # 6. Salt-okunur veritabanı bağlantısı üzerinden sorguları tek bağlantıda çalıştır
     prev_value: Optional[float] = None
     conn = await asyncpg.connect(dsn=target_info["dsn"], timeout=10)
     try:
@@ -353,7 +343,6 @@ async def execute_dynamic_query(
         "execution_ms": round((time.perf_counter() - start_time) * 1000, 2),
     }
 
-    # 7. KPI hedef ve önceki dönem meta verilerini hesapla
     if not config.dimension_column and (
         config.kpi_target is not None or config.kpi_unit or config.kpi_compare_period
     ):
@@ -392,6 +381,124 @@ async def execute_dynamic_query(
             "comparison_note": comparison_note,
         }
 
-    # Sonucu Redis önbelleğine yaz
     await redis_client.setex(cache_key, CACHE_TTL_SECONDS, json.dumps(result_payload, default=str))
     return result_payload
+
+
+async def execute_drilldown_query(
+    datasource: DataSource,
+    config: QueryConfig,
+    dimension_value: Any,
+    global_date_from: Optional[str] = None,
+    global_date_to: Optional[str] = None,
+    limit: int = 250,
+    user: Optional[User] = None,
+) -> dict[str, Any]:
+    """Grafik dilimine tıklandığında ilgili kategoriye ait alt satırları tüm sütunlarıyla getirir."""
+    if (
+        user is not None
+        and user.role != "admin"
+        and datasource.department_id is not None
+        and user.department_id != datasource.department_id
+    ):
+        raise ValueError("Bu veri kaynağına erişim yetkiniz bulunmamaktadır (farklı birim kapsamı).")
+
+    if not config.dimension_column:
+        raise ValueError("Bu raporda boyut sütunu tanımlı olmadığı için detaya inilemiyor.")
+
+    connector = get_connector(datasource)
+    target_info = connector.get_query_target()
+
+    discovered_tables = await connector.discover_schema()
+    target_table_meta = next(
+        (
+            t
+            for t in discovered_tables
+            if t["table_name"] == config.table_name and t["schema_name"] == config.schema_name
+        ),
+        None,
+    )
+    if not target_table_meta:
+        raise ValueError(f"Tablo bulunamadı veya erişim izni yok: {config.schema_name}.{config.table_name}")
+
+    restricted_tbl = target_info.get("restricted_table")
+    if restricted_tbl and config.table_name != restricted_tbl:
+        raise ValueError("Bu veri kaynağı yalnızca kendi tablosunu sorgulayabilir.")
+
+    col_types: dict[str, str] = {c["name"]: c["normalized_type"] for c in target_table_meta["columns"]}
+    if config.dimension_column not in col_types:
+        raise ValueError(f"Geçersiz boyut sütunu: {config.dimension_column}")
+
+    effective_filters: list[FilterCondition] = list(config.filters)
+
+    if config.date_column and config.date_column in col_types and (global_date_from or global_date_to):
+        if global_date_from and global_date_to:
+            effective_filters.append(
+                FilterCondition(
+                    column=config.date_column,
+                    operator="between",
+                    value=global_date_from,
+                    value_end=global_date_to,
+                )
+            )
+        elif global_date_from:
+            effective_filters.append(
+                FilterCondition(column=config.date_column, operator="gte", value=global_date_from)
+            )
+        elif global_date_to:
+            effective_filters.append(
+                FilterCondition(column=config.date_column, operator="lte", value=global_date_to)
+            )
+
+    is_null_dim = dimension_value is None or (isinstance(dimension_value, str) and dimension_value.strip() == "")
+    if not is_null_dim:
+        effective_filters.append(
+            FilterCondition(
+                column=config.dimension_column,
+                operator="eq",
+                value=dimension_value,
+            )
+        )
+
+    where_sql, params = _build_where_clause(effective_filters, col_types)
+    if is_null_dim:
+        null_cond = f'"{config.dimension_column}" IS NULL'
+        where_sql = f"{where_sql} AND {null_cond}" if where_sql else f"WHERE {null_cond}"
+
+    safe_schema = f'"{config.schema_name}"'
+    safe_table = f'"{config.table_name}"'
+
+    if config.date_column and config.date_column in col_types:
+        order_sql = f'ORDER BY "{config.date_column}" DESC NULLS LAST'
+    elif config.metric_column in col_types:
+        order_sql = f'ORDER BY "{config.metric_column}" DESC NULLS LAST'
+    else:
+        order_sql = ""
+
+    count_sql = f"SELECT COUNT(*) AS total_count FROM {safe_schema}.{safe_table} {where_sql}".strip()
+    rows_sql = f"SELECT * FROM {safe_schema}.{safe_table} {where_sql} {order_sql} LIMIT {int(limit)}".strip()
+
+    conn = await asyncpg.connect(dsn=target_info["dsn"], timeout=10)
+    try:
+        total_rec = await conn.fetchrow(count_sql, *params)
+        total_count = int(total_rec["total_count"]) if total_rec else 0
+        records = await conn.fetch(rows_sql, *params)
+    finally:
+        await conn.close()
+
+    rows = [
+        {k: _serialize_row_value(v) for k, v in dict(rec).items()}
+        for rec in records
+    ]
+
+    return {
+        "columns": [
+            {"name": c["name"], "normalized_type": c["normalized_type"]}
+            for c in target_table_meta["columns"]
+        ],
+        "rows": rows,
+        "row_count": len(rows),
+        "total_count": total_count,
+        "dimension_column": config.dimension_column,
+        "dimension_value": dimension_value,
+    }
