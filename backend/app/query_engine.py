@@ -235,8 +235,12 @@ async def execute_dynamic_query(
     if not target_table_meta:
         raise ValueError(f"Tablo bulunamadı veya erişim izni yok: {config.schema_name}.{config.table_name}")
 
+    restricted_tables = target_info.get("restricted_tables")
     restricted_tbl = target_info.get("restricted_table")
-    if restricted_tbl and config.table_name != restricted_tbl:
+    if restricted_tables is not None:
+        if config.table_name not in restricted_tables:
+            raise ValueError("Bu veri kaynağı yalnızca kendi tablolarını sorgulayabilir.")
+    elif restricted_tbl and config.table_name != restricted_tbl:
         raise ValueError("Bu veri kaynağı yalnızca kendi tablosunu sorgulayabilir.")
 
     col_types: dict[str, str] = {c["name"]: c["normalized_type"] for c in target_table_meta["columns"]}
@@ -421,8 +425,12 @@ async def execute_drilldown_query(
     if not target_table_meta:
         raise ValueError(f"Tablo bulunamadı veya erişim izni yok: {config.schema_name}.{config.table_name}")
 
+    restricted_tables = target_info.get("restricted_tables")
     restricted_tbl = target_info.get("restricted_table")
-    if restricted_tbl and config.table_name != restricted_tbl:
+    if restricted_tables is not None:
+        if config.table_name not in restricted_tables:
+            raise ValueError("Bu veri kaynağı yalnızca kendi tablolarını sorgulayabilir.")
+    elif restricted_tbl and config.table_name != restricted_tbl:
         raise ValueError("Bu veri kaynağı yalnızca kendi tablosunu sorgulayabilir.")
 
     col_types: dict[str, str] = {c["name"]: c["normalized_type"] for c in target_table_meta["columns"]}
@@ -502,3 +510,129 @@ async def execute_drilldown_query(
         "dimension_column": config.dimension_column,
         "dimension_value": dimension_value,
     }
+
+
+async def execute_table_preview(
+    datasource: DataSource,
+    schema_name: str,
+    table_name: str,
+    limit: int = 20,
+    user: Optional[User] = None,
+) -> dict[str, Any]:
+    """Rapor Tasarımcısı'ndaki canlı veri önizleme tablosu için seçili sayfanın/tablonun ilk satırlarını döner."""
+    if (
+        user is not None
+        and user.role != "admin"
+        and datasource.department_id is not None
+        and user.department_id != datasource.department_id
+    ):
+        raise ValueError("Bu veri kaynağına erişim yetkiniz bulunmamaktadır.")
+
+    connector = get_connector(datasource)
+    target_info = connector.get_query_target()
+    discovered_tables = await connector.discover_schema()
+    target_table_meta = next(
+        (
+            t
+            for t in discovered_tables
+            if t["table_name"] == table_name and t["schema_name"] == schema_name
+        ),
+        None,
+    )
+    if not target_table_meta:
+        raise ValueError(f"Tablo bulunamadı veya erişim izni yok: {schema_name}.{table_name}")
+
+    restricted_tables = target_info.get("restricted_tables")
+    if restricted_tables is not None and table_name not in restricted_tables:
+        raise ValueError("Bu veri kaynağı yalnızca kendi tablolarını sorgulayabilir.")
+
+    safe_limit = max(1, min(int(limit), 100))
+    safe_schema = f'"{schema_name}"'
+    safe_table = f'"{table_name}"'
+
+    conn = await asyncpg.connect(dsn=target_info["dsn"], timeout=10)
+    try:
+        total_rec = await conn.fetchrow(f"SELECT COUNT(*) AS total_count FROM {safe_schema}.{safe_table}")
+        total_count = int(total_rec["total_count"]) if total_rec else 0
+        records = await conn.fetch(f"SELECT * FROM {safe_schema}.{safe_table} LIMIT {safe_limit}")
+    finally:
+        await conn.close()
+
+    rows = [
+        {k: _serialize_row_value(v) for k, v in dict(rec).items()}
+        for rec in records
+    ]
+    return {
+        "schema_name": schema_name,
+        "table_name": table_name,
+        "display_name": target_table_meta.get("display_name") or table_name,
+        "columns": target_table_meta["columns"],
+        "rows": rows,
+        "total_count": total_count,
+    }
+
+
+async def execute_distinct_values(
+    datasource: DataSource,
+    schema_name: str,
+    table_name: str,
+    column_name: str,
+    search: Optional[str] = None,
+    limit: int = 40,
+    user: Optional[User] = None,
+) -> list[Any]:
+    """Filtre kutusunda kullanıcıya önerilecek benzersiz sütun değerlerini döner."""
+    if (
+        user is not None
+        and user.role != "admin"
+        and datasource.department_id is not None
+        and user.department_id != datasource.department_id
+    ):
+        raise ValueError("Bu veri kaynağına erişim yetkiniz bulunmamaktadır.")
+
+    connector = get_connector(datasource)
+    target_info = connector.get_query_target()
+    discovered_tables = await connector.discover_schema()
+    target_table_meta = next(
+        (
+            t
+            for t in discovered_tables
+            if t["table_name"] == table_name and t["schema_name"] == schema_name
+        ),
+        None,
+    )
+    if not target_table_meta:
+        raise ValueError(f"Tablo bulunamadı: {schema_name}.{table_name}")
+
+    restricted_tables = target_info.get("restricted_tables")
+    if restricted_tables is not None and table_name not in restricted_tables:
+        raise ValueError("Bu veri kaynağı yalnızca kendi tablolarını sorgulayabilir.")
+
+    col_names = {c["name"] for c in target_table_meta["columns"]}
+    if column_name not in col_names:
+        raise ValueError(f"Geçersiz sütun: {column_name}")
+
+    safe_limit = max(1, min(int(limit), 100))
+    safe_schema = f'"{schema_name}"'
+    safe_table = f'"{table_name}"'
+    safe_col = f'"{column_name}"'
+
+    params: list[Any] = []
+    where_sql = f"WHERE {safe_col} IS NOT NULL"
+    if search and search.strip():
+        params.append(f"%{search.strip()}%")
+        where_sql += f" AND CAST({safe_col} AS TEXT) ILIKE $1"
+
+    sql = (
+        f"SELECT DISTINCT {safe_col} AS val "
+        f"FROM {safe_schema}.{safe_table} {where_sql} "
+        f"ORDER BY val ASC LIMIT {safe_limit}"
+    )
+
+    conn = await asyncpg.connect(dsn=target_info["dsn"], timeout=8)
+    try:
+        records = await conn.fetch(sql, *params)
+    finally:
+        await conn.close()
+
+    return [_serialize_row_value(r["val"]) for r in records if r["val"] is not None]

@@ -9,8 +9,11 @@ import {
   Edit3,
   Eye,
   FilePlus2,
+  FileSpreadsheet,
   FileUp,
   Globe,
+  Layers,
+  Loader2,
   Newspaper,
   Plus,
   RefreshCw,
@@ -64,6 +67,9 @@ const SYNC_INTERVAL_BADGES = {
   1440: 'Oto: Günlük',
 };
 
+const isSupportedSpreadsheet = (f) =>
+  Boolean(f && /\.(csv|xlsx|xls)$/i.test(f.name || ''));
+
 export default function DataSources() {
   const { user, getDepartmentName, getDepartmentPath } = useAuth();
   const canManage = user?.role === 'admin' || user?.role === 'analyst';
@@ -81,6 +87,10 @@ export default function DataSources() {
   const [reuploadFile, setReuploadFile] = useState(null);
   const [reuploadMode, setReuploadMode] = useState('append');
   const [reuploading, setReuploading] = useState(false);
+  const [isDraggingReupload, setIsDraggingReupload] = useState(false);
+  const [inspectingReupload, setInspectingReupload] = useState(false);
+  const [reuploadSheets, setReuploadSheets] = useState([]);
+  const [reuploadSheet, setReuploadSheet] = useState('');
 
   // Excel/CSV Satır Editörü Modalı
   const [rowEditorDs, setRowEditorDs] = useState(null);
@@ -96,6 +106,7 @@ export default function DataSources() {
   // Ortak form durumları
   const [sourceType, setSourceType] = useState('postgresql');
   const [name, setName] = useState('');
+  const [autoNamed, setAutoNamed] = useState(false);
   const [departmentId, setDepartmentId] = useState(user?.department_id ?? null);
   const [secret, setSecret] = useState('');
   const [syncIntervalMinutes, setSyncIntervalMinutes] = useState(0);
@@ -110,8 +121,12 @@ export default function DataSources() {
   const [apiUrl, setApiUrl] = useState('http://backend:8000/api/external-feed');
   const [dataPath, setDataPath] = useState('');
 
-  // Dosya yükleme
+  // Dosya yükleme ve çoklu sayfa (sheet) seçimi
   const [file, setFile] = useState(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [inspectingFile, setInspectingFile] = useState(false);
+  const [fileSheets, setFileSheets] = useState([]);
+  const [selectedSheet, setSelectedSheet] = useState([]);
 
   // Haber / Web İzleme form durumları
   const [newsUrls, setNewsUrls] = useState('');
@@ -142,10 +157,13 @@ export default function DataSources() {
   const resetForm = () => {
     setEditingId(null);
     setName('');
+    setAutoNamed(false);
     setDepartmentId(user?.department_id ?? null);
     setSecret('');
     setSyncIntervalMinutes(0);
     setFile(null);
+    setFileSheets([]);
+    setSelectedSheet('');
     setHost('db');
     setPort('5432');
     setDatabase('minibi_db');
@@ -157,6 +175,104 @@ export default function DataSources() {
     setExcludeKeywords('');
     setMatchMode('any');
     setSearchScope('title_and_summary');
+  };
+
+  // --- Dosya Seçme / Sürükle-Bırak ve Sayfa (Sheet) İnceleme ---
+  const handleSelectUploadFile = async (pickedFile) => {
+    if (!pickedFile) return;
+    if (!isSupportedSpreadsheet(pickedFile)) {
+      setStatusMsg({
+        type: 'error',
+        text: 'Yalnızca .xlsx, .xls veya .csv uzantılı dosyalar yüklenebilir.',
+      });
+      return;
+    }
+
+    setStatusMsg({ type: '', text: '' });
+    setFile(pickedFile);
+    setFileSheets([]);
+    setSelectedSheets([]);
+    setInspectingFile(true);
+
+    try {
+      const fd = new FormData();
+      fd.append('file', pickedFile);
+      const { data } = await api.post('/api/datasources/inspect-file', fd);
+      const sheets = Array.isArray(data.sheets) ? data.sheets : [];
+      setFileSheets(sheets);
+
+      if (data.is_excel) {
+        const nonEmpty = sheets.filter((s) => s.row_count > 0).map((s) => s.name);
+        setSelectedSheets(nonEmpty);
+      }
+
+      if (!name.trim() || autoNamed) {
+        setName(pickedFile.name.replace(/\.[^.]+$/, ''));
+        setAutoNamed(true);
+      }
+    } catch (err) {
+      setStatusMsg({
+        type: 'error',
+        text: err.response?.data?.detail || 'Dosya sayfaları okunamadı.',
+      });
+    } finally {
+      setInspectingFile(false);
+    }
+  };
+
+const toggleSheetSelection = (sheetName) => {
+  setSelectedSheets((prev) =>
+    prev.includes(sheetName)
+      ? prev.filter((s) => s !== sheetName)
+      : [...prev, sheetName]
+  );
+};
+
+  const handleSheetPick = (sheetName) => {
+    setSelectedSheet(sheetName);
+    if (file && (!name.trim() || autoNamed)) {
+      const baseFileName = file.name.replace(/\.[^.]+$/, '');
+      setName(`${baseFileName} - ${sheetName}`);
+      setAutoNamed(true);
+    }
+  };
+
+  const handleSelectReuploadFile = async (pickedFile) => {
+    if (!pickedFile) return;
+    if (!isSupportedSpreadsheet(pickedFile)) {
+      setStatusMsg({
+        type: 'error',
+        text: 'Yalnızca .xlsx, .xls veya .csv uzantılı dosyalar yüklenebilir.',
+      });
+      return;
+    }
+
+    setReuploadFile(pickedFile);
+    setReuploadSheets([]);
+    setReuploadSheet('');
+    setInspectingReupload(true);
+
+    try {
+      const fd = new FormData();
+      fd.append('file', pickedFile);
+      const { data } = await api.post('/api/datasources/inspect-file', fd);
+      const sheets = Array.isArray(data.sheets) ? data.sheets : [];
+      setReuploadSheets(sheets);
+
+      if (data.is_excel && sheets.length > 0) {
+        const prevSheet = reuploadDs?.connection_meta?.sheet_name;
+        const matchedPrev = sheets.find((s) => s.name === prevSheet)?.name;
+        const fallback = sheets.find((s) => s.row_count > 0)?.name || sheets[0].name;
+        setReuploadSheet(matchedPrev || fallback);
+      }
+    } catch (err) {
+      setStatusMsg({
+        type: 'error',
+        text: err.response?.data?.detail || 'Dosya sayfaları okunamadı.',
+      });
+    } finally {
+      setInspectingReupload(false);
+    }
   };
 
   const buildMeta = () => {
@@ -230,47 +346,47 @@ export default function DataSources() {
           setSubmitting(false);
           return;
         }
+        if (fileSheets.length > 1 && selectedSheets.length === 0) {
+          setStatusMsg({ type: 'error', text: 'Lütfen içeri aktarılacak en az bir Excel sayfası seçin.' });
+          setSubmitting(false);
+          return;
+        }
         const fd = new FormData();
         fd.append('name', name.trim());
         if (departmentId !== null && departmentId !== undefined && departmentId !== '') {
           fd.append('department_id', String(departmentId));
         }
+        if (selectedSheets.length > 0) {
+          fd.append('sheet_names', JSON.stringify(selectedSheets));
+        }
         fd.append('file', file);
         await api.post('/api/datasources/upload', fd);
         setStatusMsg({
           type: 'success',
-          text: 'Dosya başarıyla yüklendi ve analiz tablosuna dönüştürüldü.',
+          text:
+            selectedSheets.length > 1
+              ? `${selectedSheets.length} Excel sayfası tek veri kaynağı altında başarıyla aktarıldı.`
+              : 'Dosya başarıyla yüklendi ve analiz tablosuna dönüştürüldü.',
         });
-      } else {
-        await api.post('/api/datasources', {
-          name: name.trim(),
-          source_type: sourceType,
-          department_id: departmentId,
-          connection_meta: buildMeta(),
-          secret: sourceType === 'news_web' ? null : secret || null,
-        });
-        setStatusMsg({
-          type: 'success',
-          text: 'Yeni veri kaynağı sisteme eklendi ve analiz tablosu oluşturuldu.',
-        });
-      }
-      resetForm();
-      await fetchSources();
-    } catch (err) {
-      setStatusMsg({
-        type: 'error',
-        text: err.response?.data?.detail || 'Veri kaynağı kaydedilemedi.',
-      });
-    } finally {
-      setSubmitting(false);
-    }
-  };
+          }
+          resetForm();
+          await fetchSources();
+        } catch (err) {
+          setStatusMsg({
+            type: 'error',
+            text: err.response?.data?.detail || 'Veri kaynağı kaydedilemedi.',
+          });
+        } finally {
+          setSubmitting(false);
+        }
+      };
 
   const handleEditClick = (ds) => {
     setStatusMsg({ type: '', text: '' });
     setEditingId(ds.id);
     setSourceType(ds.source_type);
     setName(ds.name);
+    setAutoNamed(false);
     setDepartmentId(ds.department_id ?? null);
     setSecret('');
     setSyncIntervalMinutes(Number(ds.connection_meta?.sync_interval_minutes) || 0);
@@ -366,6 +482,8 @@ export default function DataSources() {
   const openReuploadModal = (ds) => {
     setReuploadDs(ds);
     setReuploadFile(null);
+    setReuploadSheets([]);
+    setReuploadSheet('');
     setReuploadMode('append');
   };
 
@@ -377,6 +495,9 @@ export default function DataSources() {
     try {
       const fd = new FormData();
       fd.append('mode', reuploadMode);
+      if (reuploadSheet) {
+        fd.append('sheet_name', reuploadSheet);
+      }
       fd.append('file', reuploadFile);
       const { data } = await api.post(`/api/datasources/${reuploadDs.id}/reupload`, fd);
       const total = data.connection_meta?.row_count ?? 0;
@@ -389,6 +510,7 @@ export default function DataSources() {
       });
       setReuploadDs(null);
       setReuploadFile(null);
+      setReuploadSheets([]);
       await fetchSources();
     } catch (err) {
       setStatusMsg({
@@ -610,7 +732,10 @@ export default function DataSources() {
                 required
                 placeholder="Örn: Ulaşım Dairesi 2026 Yolcu Verileri"
                 value={name}
-                onChange={(e) => setName(e.target.value)}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  setAutoNamed(false);
+                }}
                 className="w-full px-3 py-2 text-sm bg-[#F8FAFC] border border-slate-300 rounded-lg focus:outline-none focus:border-[#0066B2]"
               />
             </div>
@@ -694,28 +819,141 @@ export default function DataSources() {
               </div>
             )}
 
-            {/* EXCEL / CSV DOSYA YÜKLEME */}
+            {/* EXCEL / CSV SÜRÜKLE-BIRAK & ÇOKLU SAYFA SEÇİCİ */}
             {sourceType === 'file' && !editingId && (
-              <div className="space-y-2 pt-1">
-                <label className="block text-xs font-semibold text-slate-700">
-                  Excel (.xlsx, .xls) veya CSV Dosyası *
-                </label>
-                <label className="flex flex-col items-center justify-center p-5 border-2 border-dashed border-slate-300 rounded-xl bg-[#F8FAFC] hover:border-[#0066B2] cursor-pointer transition">
-                  <UploadCloud size={26} className="text-[#0066B2] mb-1.5" />
-                  <span className="text-xs font-semibold text-slate-700 text-center">
-                    {file ? file.name : 'Dosya seçmek için tıklayın (.xlsx, .xls, .csv)'}
-                  </span>
-                  <span className="text-[11px] text-slate-400 mt-0.5">
-                    İlk satır otomatik sütun başlığı olarak işlenir
-                  </span>
-                  <input
-                    type="file"
-                    accept=".csv,.xlsx,.xls"
-                    onChange={(e) => setFile(e.target.files?.[0] || null)}
-                    className="hidden"
+            <div className="space-y-3 pt-1">
+              <label className="block text-xs font-semibold text-slate-700">
+                Excel (.xlsx, .xls) veya CSV Dosyası *
+              </label>
+
+              <label
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setIsDraggingFile(true);
+                }}
+                onDragLeave={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setIsDraggingFile(false);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setIsDraggingFile(false);
+                  const dropped = e.dataTransfer?.files?.[0];
+                  if (dropped) handleSelectUploadFile(dropped);
+                }}
+                className={`flex flex-col items-center justify-center p-5 border-2 border-dashed rounded-xl cursor-pointer transition ${
+                  isDraggingFile
+                    ? 'border-[#F37021] bg-orange-50/70 scale-[1.01]'
+                    : file
+                    ? 'border-emerald-400 bg-emerald-50/40'
+                    : 'border-slate-300 bg-[#F8FAFC] hover:border-[#0066B2]'
+                }`}
+              >
+                {inspectingFile ? (
+                  <Loader2 size={26} className="text-[#0066B2] animate-spin mb-1.5" />
+                ) : file ? (
+                  <FileSpreadsheet size={26} className="text-emerald-600 mb-1.5" />
+                ) : (
+                  <UploadCloud
+                    size={26}
+                    className={`mb-1.5 ${isDraggingFile ? 'text-[#F37021]' : 'text-[#0066B2]'}`}
                   />
-                </label>
-              </div>
+                )}
+                <span className="text-xs font-semibold text-slate-700 text-center">
+                  {inspectingFile
+                    ? 'Dosya sayfaları analiz ediliyor...'
+                    : file
+                    ? file.name
+                    : isDraggingFile
+                    ? 'Dosyayı buraya bırakın'
+                    : 'Dosyayı buraya sürükleyip bırakın veya tıklayın'}
+                </span>
+                <span className="text-[11px] text-slate-400 mt-0.5">
+                  {file
+                    ? `${(file.size / 1024).toFixed(1)} KB • Değiştirmek için tıklayın`
+                    : 'Çok sayfalı Excel (.xlsx, .xls) ve .csv dosyaları desteklenir'}
+                </span>
+                <input
+                  type="file"
+                  accept=".csv,.xlsx,.xls"
+                  onChange={(e) => {
+                    const picked = e.target.files?.[0];
+                    if (picked) handleSelectUploadFile(picked);
+                    e.target.value = '';
+                  }}
+                  className="hidden"
+                />
+              </label>
+
+              {/* Excel Çoklu Sayfa (Sheet) Seçici */}
+              {fileSheets.length > 0 && file?.name?.match(/\.xlsx?$/i) && (
+                <div className="p-3.5 rounded-xl bg-sky-50/60 border border-sky-200/80 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-[#0B2E59] flex items-center gap-1.5">
+                      <Layers size={14} className="text-[#F37021]" />
+                      <span>
+                        Tek Kaynak Altında Aktarılacak Sayfalar ({selectedSheets.length}/{fileSheets.length})
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nonEmpty = fileSheets.filter((s) => s.row_count > 0).map((s) => s.name);
+                        setSelectedSheets(selectedSheets.length === nonEmpty.length ? [] : nonEmpty);
+                      }}
+                      className="text-[11px] font-semibold text-[#0066B2] hover:text-[#F37021]"
+                    >
+                      {selectedSheets.length === fileSheets.filter((s) => s.row_count > 0).length
+                        ? 'Seçimi Kaldır'
+                        : 'Tümünü Seç'}
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5 max-h-52 overflow-y-auto pr-0.5">
+                    {fileSheets.map((sh) => {
+                      const checked = selectedSheets.includes(sh.name);
+                      const isEmpty = sh.row_count === 0;
+                      return (
+                        <label
+                          key={sh.name}
+                          className={`flex items-start gap-2.5 p-2.5 rounded-lg border transition ${
+                            isEmpty
+                              ? 'bg-slate-100 text-slate-400 border-slate-200 opacity-60 cursor-not-allowed'
+                              : checked
+                              ? 'bg-white border-[#0B2E59] border-l-4 border-l-[#F37021] shadow-sm cursor-pointer'
+                              : 'bg-white/70 border-slate-200 hover:border-[#0066B2] cursor-pointer'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            disabled={isEmpty}
+                            checked={checked}
+                            onChange={() => toggleSheetSelection(sh.name)}
+                            className="mt-0.5 rounded border-slate-300 text-[#0B2E59] focus:ring-[#0066B2]"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2 text-xs font-bold text-[#0B2E59]">
+                              <span className="truncate">{sh.name}</span>
+                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-semibold shrink-0">
+                                {sh.row_count} Satır
+                              </span>
+                            </div>
+                            {sh.columns?.length > 0 && (
+                              <div className="text-[10px] text-slate-400 mt-0.5 truncate">
+                                Sütunlar: {sh.columns.join(', ')}
+                              </div>
+                            )}
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
             )}
 
             {/* REST API ALANLARI */}
@@ -885,7 +1123,7 @@ export default function DataSources() {
               )}
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={submitting || inspectingFile}
                 className="px-5 py-2 rounded-lg bg-[#0B2E59] hover:bg-[#0066B2] text-white text-xs font-semibold shadow-sm transition disabled:opacity-50"
               >
                 {submitting
@@ -936,6 +1174,7 @@ export default function DataSources() {
                   const rowCount = ds.connection_meta?.row_count;
                   const lastSynced = ds.connection_meta?.last_synced_at;
                   const targetTable = ds.connection_meta?.target_table;
+                  const sheetName = ds.connection_meta?.sheet_name;
                   const intervalMin = Number(ds.connection_meta?.sync_interval_minutes) || 0;
                   const syncError =
                     ds.connection_meta?.last_sync_status === 'error'
@@ -958,6 +1197,11 @@ export default function DataSources() {
                             >
                               {badge.label}
                             </span>
+                            {sheetName && (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-teal-50 text-teal-800 border border-teal-200">
+                                <Layers size={10} /> Sayfa: {sheetName}
+                              </span>
+                            )}
                             <span
                               title={getDepartmentPath(ds.department_id)}
                               className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded-full border ${
@@ -1094,7 +1338,7 @@ export default function DataSources() {
         </div>
       </div>
 
-      {/* EXCEL / CSV YENİ VERİ EKLEME / GÜNCELLEME MODALI */}
+      {/* EXCEL / CSV YENİ VERİ EKLEME / GÜNCELLEME MODALI (SÜRÜKLE-BIRAK + SHEET SEÇİCİ) */}
       {reuploadDs && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
           <form
@@ -1163,20 +1407,73 @@ export default function DataSources() {
                 <label className="block text-xs font-bold text-slate-700 mb-1.5">
                   Excel (.xlsx, .xls) veya CSV Dosyası *
                 </label>
-                <label className="flex flex-col items-center justify-center p-5 border-2 border-dashed border-slate-300 rounded-xl bg-[#F8FAFC] hover:border-[#0066B2] cursor-pointer transition">
-                  <UploadCloud size={26} className="text-[#0066B2] mb-1.5" />
+                <label
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setIsDraggingReupload(true);
+                  }}
+                  onDragLeave={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setIsDraggingReupload(false);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setIsDraggingReupload(false);
+                    const dropped = e.dataTransfer?.files?.[0];
+                    if (dropped) handleSelectReuploadFile(dropped);
+                  }}
+                  className={`flex flex-col items-center justify-center p-5 border-2 border-dashed rounded-xl cursor-pointer transition ${
+                    isDraggingReupload
+                      ? 'border-[#F37021] bg-orange-50/70'
+                      : 'border-slate-300 bg-[#F8FAFC] hover:border-[#0066B2]'
+                  }`}
+                >
+                  {inspectingReupload ? (
+                    <Loader2 size={26} className="text-[#0066B2] animate-spin mb-1.5" />
+                  ) : (
+                    <UploadCloud size={26} className="text-[#0066B2] mb-1.5" />
+                  )}
                   <span className="text-xs font-semibold text-slate-700 text-center">
-                    {reuploadFile ? reuploadFile.name : 'Dosya seçmek için tıklayın'}
+                    {inspectingReupload
+                      ? 'Sayfalar okunuyor...'
+                      : reuploadFile
+                      ? reuploadFile.name
+                      : 'Dosyayı buraya sürükleyip bırakın veya tıklayın'}
                   </span>
                   <input
                     type="file"
-                    required
                     accept=".csv,.xlsx,.xls"
-                    onChange={(e) => setReuploadFile(e.target.files?.[0] || null)}
+                    onChange={(e) => {
+                      const picked = e.target.files?.[0];
+                      if (picked) handleSelectReuploadFile(picked);
+                      e.target.value = '';
+                    }}
                     className="hidden"
                   />
                 </label>
               </div>
+
+              {reuploadSheets.length > 0 && reuploadSheet && (
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Kaynak Excel Sayfası (Sheet)
+                  </label>
+                  <select
+                    value={reuploadSheet}
+                    onChange={(e) => setReuploadSheet(e.target.value)}
+                    className="w-full px-3 py-2 text-xs bg-[#F8FAFC] border border-slate-300 rounded-lg font-semibold text-[#0B2E59]"
+                  >
+                    {reuploadSheets.map((sh) => (
+                      <option key={sh.name} value={sh.name}>
+                        {sh.name} ({sh.row_count} satır)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
                 <button
@@ -1188,7 +1485,7 @@ export default function DataSources() {
                 </button>
                 <button
                   type="submit"
-                  disabled={reuploading || !reuploadFile}
+                  disabled={reuploading || inspectingReupload || !reuploadFile}
                   className="px-5 py-2 rounded-lg bg-[#0B2E59] hover:bg-[#0066B2] text-white text-xs font-semibold disabled:opacity-50"
                 >
                   {reuploading ? 'Aktarılıyor...' : 'Verileri Aktar'}
@@ -1250,7 +1547,6 @@ export default function DataSources() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {/* Yeni Satır Ekleme Form Satırı */}
                     {newRowValues && (
                       <tr className="bg-emerald-50/70">
                         <td className="px-3 py-2 font-bold text-emerald-700">Yeni</td>

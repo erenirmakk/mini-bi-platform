@@ -182,45 +182,85 @@ class PostgresConnector(BaseConnector):
 class StagingTableConnector(BaseConnector):
     """CSV/Excel, REST API ve Haber/Web kaynaklarının imported_data şemasındaki ortak temel sınıfı."""
 
-    async def _discover_single_staging_table(self, table_name: str) -> list[dict[str, Any]]:
+    async def _discover_staging_tables(self, table_entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        valid_entries = [e for e in table_entries if e.get("table_name")]
+        if not valid_entries:
+            return []
+
+        table_names = [e["table_name"] for e in valid_entries]
+        entry_map = {e["table_name"]: e for e in valid_entries}
+
         conn = await asyncpg.connect(dsn=settings.READONLY_DATABASE_URL, timeout=5)
         try:
             rows = await conn.fetch(
                 """
                 SELECT table_schema, table_name, column_name, data_type
                 FROM information_schema.columns
-                WHERE table_schema = 'imported_data' AND table_name = $1
-                ORDER BY ordinal_position
+                WHERE table_schema = 'imported_data' AND table_name = ANY($1::text[])
+                ORDER BY table_name, ordinal_position
                 """,
-                table_name,
+                table_names,
             )
         finally:
             await conn.close()
 
-        if not rows:
-            return []
+        cols_by_table: dict[str, list[dict[str, str]]] = {}
+        for r in rows:
+            cols_by_table.setdefault(r["table_name"], []).append(
+                {
+                    "name": r["column_name"],
+                    "raw_type": r["data_type"],
+                    "normalized_type": normalize_pg_type(r["data_type"]),
+                }
+            )
 
-        return [
-            {
-                "schema_name": "imported_data",
-                "table_name": table_name,
-                "full_name": f"imported_data.{table_name}",
-                "columns": [
-                    {
-                        "name": r["column_name"],
-                        "raw_type": r["data_type"],
-                        "normalized_type": normalize_pg_type(r["data_type"]),
-                    }
-                    for r in rows
-                ],
-            }
-        ]
+        discovered: list[dict[str, Any]] = []
+        for tname in table_names:
+            cols = cols_by_table.get(tname)
+            if not cols:
+                continue
+            meta_entry = entry_map[tname]
+            discovered.append(
+                {
+                    "schema_name": "imported_data",
+                    "table_name": tname,
+                    "full_name": f"imported_data.{tname}",
+                    "display_name": meta_entry.get("sheet_name") or tname,
+                    "row_count": meta_entry.get("row_count"),
+                    "columns": cols,
+                }
+            )
+        return discovered
+
+    async def _discover_single_staging_table(self, table_name: str) -> list[dict[str, Any]]:
+        if not table_name:
+            return []
+        return await self._discover_staging_tables(
+            [
+                {
+                    "table_name": table_name,
+                    "sheet_name": self.meta.get("sheet_name"),
+                    "row_count": self.meta.get("row_count"),
+                }
+            ]
+        )
+
+    def _get_allowed_table_names(self) -> list[str]:
+        target_tables = self.meta.get("target_tables")
+        if isinstance(target_tables, list) and target_tables:
+            names = [t.get("table_name") for t in target_tables if isinstance(t, dict) and t.get("table_name")]
+            if names:
+                return names
+        single = self.meta.get("target_table")
+        return [single] if single else []
 
     def get_query_target(self) -> dict[str, Any]:
+        allowed = self._get_allowed_table_names()
         return {
             "dsn": settings.READONLY_DATABASE_URL,
             "allowed_schema": "imported_data",
-            "restricted_table": self.meta.get("target_table"),
+            "restricted_table": allowed[0] if len(allowed) == 1 else None,
+            "restricted_tables": allowed,
         }
 
 
@@ -314,20 +354,132 @@ def _write_dataframe_to_staging(
 
 
 class FileConnector(StagingTableConnector):
-    """CSV ve Excel (.xlsx, .xls) dosyalarını imported_data tablosuna dönüştüren bağlayıcı."""
+    """CSV ve çok sayfalı Excel (.xlsx, .xls) dosyalarını imported_data tablolarına dönüştüren bağlayıcı."""
+
+    def _get_table_entries(self) -> list[dict[str, Any]]:
+        target_tables = self.meta.get("target_tables")
+        if isinstance(target_tables, list) and target_tables:
+            return [t for t in target_tables if isinstance(t, dict) and t.get("table_name")]
+        single = self.meta.get("target_table")
+        if single:
+            return [
+                {
+                    "table_name": single,
+                    "sheet_name": self.meta.get("sheet_name") or self.meta.get("filename") or single,
+                    "row_count": self.meta.get("row_count"),
+                }
+            ]
+        return []
 
     async def test_connection(self) -> tuple[bool, str]:
-        table_name = self.meta.get("target_table")
-        if not table_name:
+        entries = self._get_table_entries()
+        if not entries:
             return False, "Hedef tablo tanımı eksik."
-        schema = await self._discover_single_staging_table(table_name)
+        schema = await self._discover_staging_tables(entries)
         if not schema:
-            return False, "Yüklenen dosya tablosu veritabanında bulunamadı."
-        return True, f"Dosya tablosu hazır ({len(schema[0]['columns'])} sütun)."
+            return False, "Yüklenen dosya tabloları veritabanında bulunamadı."
+        total_cols = sum(len(t["columns"]) for t in schema)
+        return True, f"{len(schema)} sayfa/tablo hazır (Toplam {total_cols} sütun)."
 
     async def discover_schema(self) -> list[dict[str, Any]]:
-        table_name = self.meta.get("target_table", "")
-        return await self._discover_single_staging_table(table_name)
+        return await self._discover_staging_tables(self._get_table_entries())
+
+    @staticmethod
+    async def inspect_file(file_bytes: bytes, filename: str) -> dict[str, Any]:
+        """Dosya yüklenmeden önce sayfa (sheet) listesini, satır sayılarını ve sütun adlarını inceler."""
+        lower_name = filename.lower()
+
+        def _inspect() -> dict[str, Any]:
+            if lower_name.endswith(".csv"):
+                df = pd.read_csv(io.BytesIO(file_bytes))
+                return {
+                    "filename": filename,
+                    "is_excel": False,
+                    "sheets": [
+                        {
+                            "name": "CSV",
+                            "row_count": int(len(df)),
+                            "columns": [str(c) for c in df.columns[:12]],
+                        }
+                    ],
+                }
+
+            if lower_name.endswith((".xlsx", ".xls")):
+                xls = pd.ExcelFile(io.BytesIO(file_bytes))
+                sheets_info: list[dict[str, Any]] = []
+                for sname in xls.sheet_names:
+                    df_sheet = pd.read_excel(xls, sheet_name=sname)
+                    sheets_info.append(
+                        {
+                            "name": str(sname),
+                            "row_count": int(len(df_sheet)),
+                            "columns": [str(c) for c in df_sheet.columns[:12]],
+                        }
+                    )
+                return {
+                    "filename": filename,
+                    "is_excel": True,
+                    "sheets": sheets_info,
+                }
+
+            raise ValueError("Yalnızca .csv, .xlsx veya .xls dosyaları desteklenir.")
+
+        return await asyncio.to_thread(_inspect)
+
+    @staticmethod
+    async def ingest_file_multi(
+        file_bytes: bytes,
+        filename: str,
+        sheet_names: Optional[list[str]] = None,
+    ) -> list[dict[str, Any]]:
+        """Excel dosyasındaki tüm (veya seçili) sayfaları tek kaynak altında ayrı tablolar olarak yükler."""
+        lower_name = filename.lower()
+
+        def _parse_and_load_all() -> list[dict[str, Any]]:
+            base_part = sanitize_identifier(filename.rsplit(".", 1)[0], "tbl")[:20]
+
+            if lower_name.endswith(".csv"):
+                df = pd.read_csv(io.BytesIO(file_bytes))
+                table_name = f"file_{base_part}_{uuid.uuid4().hex[:6]}"
+                row_count = _write_dataframe_to_staging(df, table_name, mode="replace")
+                return [
+                    {
+                        "sheet_name": filename.rsplit(".", 1)[0],
+                        "table_name": table_name,
+                        "row_count": row_count,
+                    }
+                ]
+
+            if lower_name.endswith((".xlsx", ".xls")):
+                xls = pd.ExcelFile(io.BytesIO(file_bytes))
+                requested = [s.strip() for s in (sheet_names or []) if s and s.strip()]
+                target_sheets = requested if requested else list(xls.sheet_names)
+
+                imported: list[dict[str, Any]] = []
+                for sname in target_sheets:
+                    if sname not in xls.sheet_names:
+                        raise ValueError(f"'{sname}' sayfası Excel dosyasında bulunamadı.")
+                    df_sheet = pd.read_excel(xls, sheet_name=sname)
+                    if df_sheet.empty:
+                        continue
+                    sheet_part = sanitize_identifier(sname, "sheet")[:18]
+                    table_name = f"file_{base_part}_{sheet_part}_{uuid.uuid4().hex[:6]}"
+                    row_count = _write_dataframe_to_staging(df_sheet, table_name, mode="replace")
+                    imported.append(
+                        {
+                            "sheet_name": str(sname),
+                            "table_name": table_name,
+                            "row_count": row_count,
+                        }
+                    )
+
+                if not imported:
+                    raise ValueError("Seçilen Excel sayfalarında aktarılacak veri bulunamadı.")
+                return imported
+
+            raise ValueError("Yalnızca .csv, .xlsx veya .xls dosyaları desteklenir.")
+
+        return await asyncio.to_thread(_parse_and_load_all)
 
     @staticmethod
     async def ingest_file(
@@ -335,6 +487,7 @@ class FileConnector(StagingTableConnector):
         filename: str,
         existing_table: Optional[str] = None,
         mode: str = "replace",
+        sheet_name: Optional[str] = None,
     ) -> tuple[str, int]:
         lower_name = filename.lower()
 
@@ -342,14 +495,26 @@ class FileConnector(StagingTableConnector):
             if lower_name.endswith(".csv"):
                 df = pd.read_csv(io.BytesIO(file_bytes))
             elif lower_name.endswith((".xlsx", ".xls")):
-                df = pd.read_excel(io.BytesIO(file_bytes))
+                xls = pd.ExcelFile(io.BytesIO(file_bytes))
+                if sheet_name:
+                    if sheet_name not in xls.sheet_names:
+                        raise ValueError(f"'{sheet_name}' sayfası Excel dosyasında bulunamadı.")
+                    df = pd.read_excel(xls, sheet_name=sheet_name)
+                else:
+                    df = pd.read_excel(xls, sheet_name=0)
             else:
                 raise ValueError("Yalnızca .csv, .xlsx veya .xls dosyaları desteklenir.")
 
-            table_name = (
-                existing_table
-                or f"file_{sanitize_identifier(filename.rsplit('.', 1)[0], 'tbl')}_{uuid.uuid4().hex[:6]}"
-            )
+            if existing_table:
+                table_name = existing_table
+            else:
+                base_part = sanitize_identifier(filename.rsplit(".", 1)[0], "tbl")[:20]
+                if sheet_name:
+                    sheet_part = sanitize_identifier(sheet_name, "sheet")[:18]
+                    table_name = f"file_{base_part}_{sheet_part}_{uuid.uuid4().hex[:6]}"
+                else:
+                    table_name = f"file_{base_part}_{uuid.uuid4().hex[:6]}"
+
             row_count = _write_dataframe_to_staging(
                 df,
                 table_name,
@@ -1071,7 +1236,6 @@ class NewsWebConnector(StagingTableConnector):
         table_name = self.meta.get("target_table", "")
         return await self._discover_single_staging_table(table_name)
 
-
 def drop_staging_table(table_name: Optional[str]) -> None:
     """Kaynak silindiğinde imported_data altındaki geçici tabloyu kaldırır."""
     if not table_name:
@@ -1079,6 +1243,20 @@ def drop_staging_table(table_name: Optional[str]) -> None:
     safe_tbl = sanitize_identifier(table_name, "tbl")
     with sync_engine.begin() as conn:
         conn.execute(text(f'DROP TABLE IF EXISTS imported_data."{safe_tbl}" CASCADE'))
+
+
+def drop_staging_tables(connection_meta: Optional[dict[str, Any]]) -> None:
+    """Kaynak silindiğinde imported_data altındaki tüm ilişkili tabloları kaldırır."""
+    if not connection_meta:
+        return
+    tables_to_drop: set[str] = set()
+    if connection_meta.get("target_table"):
+        tables_to_drop.add(connection_meta["target_table"])
+    for item in connection_meta.get("target_tables") or []:
+        if isinstance(item, dict) and item.get("table_name"):
+            tables_to_drop.add(item["table_name"])
+    for tbl in tables_to_drop:
+        drop_staging_table(tbl)
 
 
 def get_connector(datasource: DataSource) -> BaseConnector:

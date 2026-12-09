@@ -32,6 +32,8 @@ import {
   Table2,
   Trash2,
   X,
+  MapPin,
+  GripVertical,
 } from 'lucide-react';
 import api from '../api/client';
 import { useAuth } from '../context/AuthContext';
@@ -48,6 +50,7 @@ const CHART_META = {
   bar: { label: 'Çubuk Grafik', icon: BarChart3, defaultW: 6 },
   line: { label: 'Çizgi Grafik', icon: LineChart, defaultW: 6 },
   pie: { label: 'Pasta Grafik', icon: PieChart, defaultW: 6 },
+  samsun_map: { label: 'Samsun İlçe Haritası', icon: MapPin, defaultW: 6 },
   kpi: { label: 'KPI Kartı', icon: Hash, defaultW: 4 },
   table: { label: 'Veri Tablosu', icon: Table2, defaultW: 12 },
 };
@@ -99,6 +102,9 @@ export default function Dashboard() {
   // Düzenleme modu ve kart içi tablo görünümü
   const [editMode, setEditMode] = useState(false);
   const [tableViewWidgets, setTableViewWidgets] = useState({});
+  const [draggedWidgetIdx, setDraggedWidgetIdx] = useState(null);
+  const [dragOverWidgetIdx, setDragOverWidgetIdx] = useState(null);
+  
 
   // Tarih filtresi
   const [dateFrom, setDateFrom] = useState('');
@@ -367,6 +373,26 @@ export default function Dashboard() {
     await loadDashboard(activeId);
     triggerToast('Yerleşim sırası güncellendi.');
   };
+
+  const handleDropWidget = async (fromIdx, toIdx) => {
+  setDraggedWidgetIdx(null);
+  setDragOverWidgetIdx(null);
+  if (fromIdx === null || toIdx === null || fromIdx === toIdx) return;
+
+  const widgets = [...dashboardData.widgets];
+  const [moved] = widgets.splice(fromIdx, 1);
+  widgets.splice(toIdx, 0, moved);
+
+  const layoutPayload = widgets.map((w, idx) => ({
+    widget_id: w.widget_id,
+    position: { ...w.position, x: (idx % 2) * 6, y: idx * 4 },
+  }));
+
+  setDashboardData((prev) => ({ ...prev, widgets }));
+  await api.put(`/api/dashboards/${activeId}/layout`, layoutPayload);
+  await loadDashboard(activeId);
+  triggerToast('Widget sırası sürükle-bırak ile güncellendi.');
+};
 
   const handleCycleWidth = async (widget) => {
     const currentW = widget.position?.w || 6;
@@ -815,14 +841,42 @@ export default function Dashboard() {
             return (
               <div
                 key={w.widget_id}
+                draggable={Boolean(canManage && editMode)}
+                onDragStart={() => setDraggedWidgetIdx(idx)}
+                onDragOver={(e) => {
+                  if (!canManage || !editMode) return;
+                  e.preventDefault();
+                  if (dragOverWidgetIdx !== idx) setDragOverWidgetIdx(idx);
+                }}
+                onDragLeave={() => {
+                  if (dragOverWidgetIdx === idx) setDragOverWidgetIdx(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  handleDropWidget(draggedWidgetIdx, idx);
+                }}
+                onDragEnd={() => {
+                  setDraggedWidgetIdx(null);
+                  setDragOverWidgetIdx(null);
+                }}
                 className={`${getColSpanClass(wVal)} bg-white p-5 rounded-xl border ${
                   editMode
-                    ? 'border-dashed border-[#0066B2] ring-2 ring-[#0066B2]/10'
+                    ? dragOverWidgetIdx === idx
+                      ? 'border-dashed border-[#F37021] ring-2 ring-[#F37021]/30 bg-orange-50/20'
+                      : 'border-dashed border-[#0066B2] ring-2 ring-[#0066B2]/10 cursor-grab active:cursor-grabbing'
                     : 'border-slate-200/90 hover:border-slate-300 shadow-[0_1px_3px_rgba(15,23,42,0.04)] hover:shadow-[0_4px_12px_rgba(15,23,42,0.06)]'
-                } transition-all flex flex-col justify-between`}
+                } ${draggedWidgetIdx === idx ? 'opacity-50' : ''} transition-all flex flex-col justify-between`}
               >
                 <div className="flex items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-100">
                   <div className="flex items-center gap-2 min-w-0">
+                    {canManage && editMode && (
+                      <span
+                        title="Sıralamak için sürükleyip başka bir kartın üzerine bırakın"
+                        className="p-1 rounded bg-sky-50 text-[#0066B2] border border-sky-200 shrink-0"
+                      >
+                        <GripVertical size={14} />
+                      </span>
+                    )}
                     <h3 className="font-bold text-[#0B2E59] text-[15px] truncate">
                       {w.report.name}
                     </h3>

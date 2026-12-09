@@ -1,3 +1,4 @@
+import json
 import asyncio
 from datetime import datetime
 from typing import Any, Optional
@@ -10,16 +11,17 @@ from app.audit import can_access_scoped_resource, get_allowed_department_ids, lo
 from app.connectors import (
     FileConnector,
     NewsWebConnector,
-    PostgresConnector,
     RestApiConnector,
     delete_staging_row,
     drop_staging_table,
+    drop_staging_tables,
     fetch_staging_rows,
     get_connector,
     insert_staging_row,
     invalidate_datasource_cache,
     update_staging_row,
 )
+from app.query_engine import execute_distinct_values, execute_table_preview
 from app.database import get_db
 from app.models import DataSource, User
 from app.schemas import (
@@ -202,11 +204,28 @@ async def create_datasource(
     return _to_out(ds)
 
 
+@router.post("/inspect-file")
+async def inspect_uploaded_file(
+    file: UploadFile = File(...),
+    _: User = Depends(require_roles(["admin", "analyst"])),
+):
+    """Yüklenen Excel veya CSV dosyasının sayfalarını (sheet) ve sütun özetini döndürür."""
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Dosya adı geçersiz.")
+
+    content = await file.read()
+    try:
+        return await FileConnector.inspect_file(content, file.filename)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Dosya incelenemedi: {exc}")
+
+
 @router.post("/upload", response_model=DataSourceOut, status_code=status.HTTP_201_CREATED)
 async def upload_file_datasource(
     request: Request,
     name: str = Form(...),
     department_id: Optional[int] = Form(None),
+    sheet_name: Optional[str] = Form(None),
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_roles(["admin", "analyst"])),
@@ -217,9 +236,15 @@ async def upload_file_datasource(
     allowed_ids = await get_allowed_department_ids(db, current_user)
     _validate_target_scope(current_user, department_id, allowed_ids)
 
+    selected_sheet = sheet_name.strip() if sheet_name and sheet_name.strip() else None
     content = await file.read()
     try:
-        table_name, row_count = await FileConnector.ingest_file(content, file.filename, mode="replace")
+        table_name, row_count = await FileConnector.ingest_file(
+            content,
+            file.filename,
+            mode="replace",
+            sheet_name=selected_sheet,
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Dosya işleme hatası: {exc}")
 
@@ -228,6 +253,7 @@ async def upload_file_datasource(
         source_type="file",
         connection_meta={
             "filename": file.filename,
+            "sheet_name": selected_sheet,
             "target_table": table_name,
             "row_count": row_count,
             "last_synced_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M"),
@@ -244,7 +270,13 @@ async def upload_file_datasource(
         user=current_user,
         resource_type="datasource",
         resource_id=ds.id,
-        details={"name": ds.name, "filename": file.filename, "row_count": row_count, "department_id": department_id},
+        details={
+            "name": ds.name,
+            "filename": file.filename,
+            "sheet_name": selected_sheet,
+            "row_count": row_count,
+            "department_id": department_id,
+        },
         request=request,
     )
     await db.commit()
@@ -256,6 +288,150 @@ async def upload_file_datasource(
 async def reupload_file_datasource(
     ds_id: int,
     request: Request,
+    mode: str = Form("append"),
+    sheet_name: Optional[str] = Form(None),
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
+):
+    """Mevcut Excel/CSV veri kaynağına yeni dönem satırları ekler (append) veya üzerine yazar (replace)."""
+    if mode not in ("append", "replace"):
+        raise HTTPException(status_code=400, detail="Geçersiz yükleme modu ('append' veya 'replace').")
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Dosya adı geçersiz.")
+
+    ds = await _get_editable_staging_ds(ds_id, db, current_user, only_file=True)
+    content = await file.read()
+    existing_tbl = ds.connection_meta.get("target_table")
+    selected_sheet = (
+        sheet_name.strip()
+        if sheet_name and sheet_name.strip()
+        else ds.connection_meta.get("sheet_name")
+    )
+
+    try:
+        table_name, total_rows = await FileConnector.ingest_file(
+            content,
+            file.filename,
+            existing_table=existing_tbl,
+            mode=mode,
+            sheet_name=selected_sheet,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Dosya güncelleme hatası: {exc}")
+
+    updated_meta = dict(ds.connection_meta)
+    updated_meta["filename"] = file.filename
+    if selected_sheet:
+        updated_meta["sheet_name"] = selected_sheet
+    updated_meta["target_table"] = table_name
+    updated_meta["row_count"] = total_rows
+    updated_meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+    ds.connection_meta = updated_meta
+
+    await log_audit(
+        db,
+        action="datasource.reupload",
+        user=current_user,
+        resource_type="datasource",
+        resource_id=ds.id,
+        details={
+            "name": ds.name,
+            "mode": mode,
+            "filename": file.filename,
+            "sheet_name": selected_sheet,
+            "row_count": total_rows,
+        },
+        request=request,
+    )
+    await db.commit()
+    await db.refresh(ds)
+    await invalidate_datasource_cache(ds.id)
+    return _to_out(ds)
+
+@router.post("/upload", response_model=DataSourceOut, status_code=status.HTTP_201_CREATED)
+async def upload_file_datasource(
+    request: Request,
+    name: str = Form(...),
+    department_id: Optional[int] = Form(None),
+    sheet_names: Optional[str] = Form(None),
+    sheet_name: Optional[str] = Form(None),
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
+):
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Dosya adı geçersiz.")
+
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    _validate_target_scope(current_user, department_id, allowed_ids)
+
+    parsed_sheets: Optional[list[str]] = None
+    if sheet_names and sheet_names.strip():
+        try:
+            loaded = json.loads(sheet_names)
+            if isinstance(loaded, list):
+                parsed_sheets = [str(s).strip() for s in loaded if str(s).strip()]
+        except Exception:
+            parsed_sheets = [s.strip() for s in sheet_names.split(",") if s.strip()]
+    elif sheet_name and sheet_name.strip():
+        parsed_sheets = [sheet_name.strip()]
+
+    content = await file.read()
+    try:
+        imported_tables = await FileConnector.ingest_file_multi(
+            content,
+            file.filename,
+            sheet_names=parsed_sheets,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Dosya işleme hatası: {exc}")
+
+    total_rows = sum(int(t["row_count"]) for t in imported_tables)
+    ds = DataSource(
+        name=name,
+        source_type="file",
+        connection_meta={
+            "filename": file.filename,
+            "target_table": imported_tables[0]["table_name"],
+            "target_tables": imported_tables,
+            "sheet_names": [t["sheet_name"] for t in imported_tables],
+            "sheet_count": len(imported_tables),
+            "row_count": total_rows,
+            "last_synced_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M"),
+        },
+        encrypted_secret=None,
+        department_id=department_id,
+        created_by=current_user.id,
+    )
+    db.add(ds)
+    await db.flush()
+    await log_audit(
+        db,
+        action="datasource.upload",
+        user=current_user,
+        resource_type="datasource",
+        resource_id=ds.id,
+        details={
+            "name": ds.name,
+            "filename": file.filename,
+            "sheet_count": len(imported_tables),
+            "sheets": [t["sheet_name"] for t in imported_tables],
+            "row_count": total_rows,
+            "department_id": department_id,
+        },
+        request=request,
+    )
+    await db.commit()
+    await db.refresh(ds)
+    return _to_out(ds)
+
+
+@router.post("/{ds_id}/reupload", response_model=DataSourceOut)
+async def reupload_file_datasource(
+    ds_id: int,
+    request: Request,
+    sheet_name: Optional[str] = Form(None),
     mode: str = Form("append"),
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
@@ -569,7 +745,7 @@ async def delete_datasource(
     await db.commit()
 
     if target_table:
-        await asyncio.to_thread(drop_staging_table, target_table)
+        await asyncio.to_thread(drop_staging_tables(ds.connection_meta))
     await invalidate_datasource_cache(ds_id)
 
 
@@ -592,3 +768,65 @@ async def get_datasource_schema(
         return await connector.discover_schema()
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Şema keşfi başarısız: {exc}")
+
+@router.get("/{ds_id}/table-preview")
+async def preview_datasource_table(
+    ds_id: int,
+    schema_name: str = Query(...),
+    table_name: str = Query(...),
+    limit: int = Query(20, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Rapor Tasarımcısı canlı veri önizleme tablosu için seçili sayfanın/tablonun ilk kayıtlarını döndürür."""
+    ds = await db.get(DataSource, ds_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu veri kaynağına erişim yetkiniz yok.")
+
+    try:
+        return await execute_table_preview(
+            ds,
+            schema_name=schema_name,
+            table_name=table_name,
+            limit=limit,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/{ds_id}/distinct-values")
+async def get_column_distinct_values(
+    ds_id: int,
+    schema_name: str = Query(...),
+    table_name: str = Query(...),
+    column_name: str = Query(...),
+    search: Optional[str] = Query(None),
+    limit: int = Query(40, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Filtre kutusunda kullanıcıya hazır seçenekler sunmak için sütundaki benzersiz değerleri döner."""
+    ds = await db.get(DataSource, ds_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu veri kaynağına erişim yetkiniz yok.")
+
+    try:
+        values = await execute_distinct_values(
+            ds,
+            schema_name=schema_name,
+            table_name=table_name,
+            column_name=column_name,
+            search=search,
+            limit=limit,
+        )
+        return {"column_name": column_name, "values": values}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))

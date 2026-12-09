@@ -1,27 +1,41 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
+  ArrowDownWideNarrow,
   ArrowLeft,
+  ArrowUpNarrowWide,
   BarChart3,
   Building2,
+  Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Columns,
   Database,
   Edit3,
   Eye,
+  FileSpreadsheet,
   Filter,
   FolderOpen,
+  GripVertical,
   Hash,
+  Layers,
   LineChart,
+  Loader2,
   MapPin,
   PieChart,
   Plus,
+  RotateCcw,
   Save,
   Search,
-  SlidersHorizontal,
+  Sparkles,
   Table2,
   Target,
+  ToggleLeft,
   Trash2,
+  Type,
+  Wand2,
   X,
 } from 'lucide-react';
 import api from '../api/client';
@@ -35,7 +49,7 @@ const CHART_TYPES = [
   { id: 'pie', label: 'Pasta', icon: PieChart },
   { id: 'samsun_map', label: 'Harita', icon: MapPin },
   { id: 'table', label: 'Tablo', icon: Table2 },
-  { id: 'kpi', label: 'KPI Kartı', icon: Hash },
+  { id: 'kpi', label: 'KPI', icon: Hash },
 ];
 
 const CHART_LABELS = {
@@ -46,6 +60,21 @@ const CHART_LABELS = {
   table: 'Veri Tablosu',
   kpi: 'KPI Kartı',
 };
+
+const AGG_OPTIONS = [
+  { value: 'SUM', label: 'Toplam', short: 'TOPLAM' },
+  { value: 'COUNT', label: 'Kayıt Sayısı', short: 'SAYIM' },
+  { value: 'AVG', label: 'Ortalama', short: 'ORT' },
+  { value: 'MIN', label: 'En Düşük', short: 'MİN' },
+  { value: 'MAX', label: 'En Yüksek', short: 'MAKS' },
+];
+
+const LIMIT_OPTIONS = [
+  { value: 10, label: 'İlk 10' },
+  { value: 20, label: 'İlk 20' },
+  { value: 50, label: 'İlk 50' },
+  { value: 100, label: 'Tümü (100)' },
+];
 
 const TURKISH_WORD_MAP = {
   id: 'Kayıt No',
@@ -61,6 +90,7 @@ const TURKISH_WORD_MAP = {
   baskanlik: 'Başkanlık',
   baskanligi: 'Başkanlığı',
   tutar: 'Tutar',
+  tutari: 'Tutarı',
   miktar: 'Miktar',
   adet: 'Adet',
   sayi: 'Sayı',
@@ -82,21 +112,47 @@ const TURKISH_WORD_MAP = {
   gelir: 'Gelir',
   gider: 'Gider',
   butce: 'Bütçe',
+  yatirim: 'Yatırım',
+  proje: 'Proje',
   yil: 'Yıl',
   ay: 'Ay',
   gun: 'Gün',
   alo153: 'ALO 153',
+  harcanan: 'Harcanan',
+  ayrilan: 'Ayrılan',
+  tamamlanma: 'Tamamlanma',
+  orani: 'Oranı',
+  memnuniyet: 'Memnuniyet',
+  puani: 'Puanı',
+  sefer: 'Sefer',
+  arac: 'Araç',
 };
 
-const TYPE_LABELS_TR = {
-  number: 'Sayı',
-  date: 'Tarih',
-  text: 'Metin',
-  boolean: 'Evet/Hayır',
+const TYPE_META = {
+  number: {
+    label: 'Sayı',
+    icon: Hash,
+    badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  },
+  date: {
+    label: 'Tarih',
+    icon: Calendar,
+    badgeClass: 'bg-purple-50 text-purple-700 border-purple-200',
+  },
+  boolean: {
+    label: 'Evet/Hayır',
+    icon: ToggleLeft,
+    badgeClass: 'bg-amber-50 text-amber-700 border-amber-200',
+  },
+  text: {
+    label: 'Metin',
+    icon: Type,
+    badgeClass: 'bg-sky-50 text-[#0066B2] border-sky-200',
+  },
 };
 
 const isIdColumn = (name) => /(^id$|_id$|^no$|_no$)/i.test(name || '');
-
+const isDistrictColumn = (name) => /(ilce|district)/i.test(name || '');
 const isTimeLikeColumn = (col) =>
   col?.normalized_type === 'date' ||
   /(tarih|donem|ay|yil|date|month|year|period)/i.test(col?.name || '');
@@ -115,6 +171,14 @@ const formatIdentifier = (raw) => {
     .join(' ');
 };
 
+const getTableDisplayName = (tbl) => {
+  if (!tbl) return '';
+  if (tbl.display_name && tbl.display_name !== tbl.table_name) {
+    return tbl.display_name;
+  }
+  return formatIdentifier(tbl.table_name);
+};
+
 export default function ReportBuilder() {
   const { user, getDepartmentName, getDepartmentPath } = useAuth();
   const isAdmin = user?.role === 'admin';
@@ -128,11 +192,28 @@ export default function ReportBuilder() {
   const [savedReports, setSavedReports] = useState([]);
   const [reportSearch, setReportSearch] = useState('');
 
+  // Veri kaynağı ve tablo/sayfa ağacı
   const [selectedDsId, setSelectedDsId] = useState('');
   const [tables, setTables] = useState([]);
   const [selectedTableKey, setSelectedTableKey] = useState('');
+  const [expandedTables, setExpandedTables] = useState({});
+  const [fieldSearch, setFieldSearch] = useState('');
 
-  // Düzenleme modu durumu
+  // Canlı Excel/Tablo önizleme (ham veriler)
+  const [workspaceView, setWorkspaceView] = useState('split'); // 'chart' | 'split' | 'data'
+  const [rawPreview, setRawPreview] = useState(null);
+  const [rawPreviewLoading, setRawPreviewLoading] = useState(false);
+  const [rawPreviewError, setRawPreviewError] = useState('');
+
+  // Sürükle-bırak durumları
+  const [draggingField, setDraggingField] = useState(null); // { tableKey, column }
+  const [activeDropZone, setActiveDropZone] = useState(null); // 'metric' | 'dimension' | 'filter' | 'date' | 'canvas'
+  const [uxToast, setUxToast] = useState('');
+
+  // Filtre benzersiz değer önerileri cache { "tableKey::colName": [val1, val2...] }
+  const [distinctCache, setDistinctCache] = useState({});
+
+  // Düzenleme modu
   const [editingReportId, setEditingReportId] = useState(null);
   const pendingEditConfigRef = useRef(null);
 
@@ -148,20 +229,27 @@ export default function ReportBuilder() {
   const [dateCol, setDateCol] = useState('');
   const [sortBy, setSortBy] = useState('metric');
   const [sortDir, setSortDir] = useState('DESC');
+  const [rowLimit, setRowLimit] = useState(20);
   const [filters, setFilters] = useState([]);
 
-  // KPI hedef ve kıyaslama ayarları
+  // KPI hedef ve kıyaslama
   const [kpiTarget, setKpiTarget] = useState('');
   const [kpiUnit, setKpiUnit] = useState('');
   const [kpiDirection, setKpiDirection] = useState('higher_is_better');
   const [kpiComparePeriod, setKpiComparePeriod] = useState(false);
 
-  // Canlı önizleme durumu
+  // Canlı grafik önizleme
   const [previewData, setPreviewData] = useState(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState('');
   const [schemaWarning, setSchemaWarning] = useState('');
   const [saveStatus, setSaveStatus] = useState({ type: '', text: '' });
   const [saving, setSaving] = useState(false);
+
+  const notifyUx = (msg) => {
+    setUxToast(msg);
+    setTimeout(() => setUxToast(''), 3200);
+  };
 
   const fetchSavedReports = async () => {
     try {
@@ -172,7 +260,36 @@ export default function ReportBuilder() {
     }
   };
 
-  // Seçilen tabloya göre istatistiksel olarak anlamlı varsayılanları uygula
+  const currentTable = useMemo(
+    () => tables.find((t) => t.full_name === selectedTableKey) || null,
+    [tables, selectedTableKey]
+  );
+  const columns = currentTable?.columns || [];
+
+  // Sütunun benzersiz değerlerini filtre autocomplete için yükle
+  const ensureDistinctValues = async (tbl, colName) => {
+    if (!selectedDsId || !tbl || !colName) return;
+    const cacheKey = `${selectedDsId}::${tbl.full_name}::${colName}`;
+    if (distinctCache[cacheKey]) return;
+    try {
+      const { data } = await api.get(`/api/datasources/${selectedDsId}/distinct-values`, {
+        params: {
+          schema_name: tbl.schema_name,
+          table_name: tbl.table_name,
+          column_name: colName,
+          limit: 50,
+        },
+      });
+      setDistinctCache((prev) => ({
+        ...prev,
+        [cacheKey]: Array.isArray(data.values) ? data.values : [],
+      }));
+    } catch {
+      // sessiz geç
+    }
+  };
+
+  // Seçilen tabloya göre akıllı varsayılanları uygula
   const applySmartDefaults = (tbl) => {
     if (!tbl || !tbl.columns?.length) return;
     const cols = tbl.columns;
@@ -209,7 +326,6 @@ export default function ReportBuilder() {
     setFilters([]);
   };
 
-  // Kayıtlı raporun query_config ayarlarını forma yükle
   const hydrateFromQueryConfig = (cfg, loadedTables) => {
     if (!cfg || !loadedTables?.length) return;
 
@@ -222,11 +338,12 @@ export default function ReportBuilder() {
 
     if (!exactTbl && cfg.table_name) {
       warnings.push(
-        `Kayıtlı "${cfg.table_name}" tablosu bu kaynakta bulunamadı; "${formatIdentifier(matchedTbl.table_name)}" tablosuna geçildi.`
+        `Kayıtlı "${cfg.table_name}" tablosu bu kaynakta bulunamadı; "${getTableDisplayName(matchedTbl)}" tablosuna geçildi.`
       );
     }
 
     setSelectedTableKey(matchedTbl.full_name);
+    setExpandedTables({ [matchedTbl.full_name]: true });
 
     if (cfg.metric_column && colNames.has(cfg.metric_column)) {
       setMetricCol(cfg.metric_column);
@@ -234,7 +351,7 @@ export default function ReportBuilder() {
     } else {
       if (cfg.metric_column) {
         warnings.push(
-          `Kayıtlı "${cfg.metric_column}" ölçü sütunu tabloda bulunmadığı için varsayılan alana geçildi.`
+          `Kayıtlı "${cfg.metric_column}" ölçü sütunu bulunamadığı için varsayılan alana geçildi.`
         );
       }
       applySmartDefaults(matchedTbl);
@@ -246,18 +363,21 @@ export default function ReportBuilder() {
     setDateCol(cfg.date_column && colNames.has(cfg.date_column) ? cfg.date_column : '');
     setSortBy(cfg.sort_by || 'metric');
     setSortDir(cfg.sort_dir || 'DESC');
-    setFilters(
-      Array.isArray(cfg.filters)
-        ? cfg.filters
-            .filter((f) => colNames.has(f.column))
-            .map((f) => ({
-              column: f.column,
-              operator: f.operator,
-              value: f.value ?? '',
-              value_end: f.value_end ?? '',
-            }))
-        : []
-    );
+    setRowLimit(Number(cfg.limit) || 20);
+
+    const loadedFilters = Array.isArray(cfg.filters)
+      ? cfg.filters
+          .filter((f) => colNames.has(f.column))
+          .map((f) => ({
+            column: f.column,
+            operator: f.operator,
+            value: f.value ?? '',
+            value_end: f.value_end ?? '',
+          }))
+      : [];
+    setFilters(loadedFilters);
+    loadedFilters.forEach((f) => ensureDistinctValues(matchedTbl, f.column));
+
     setKpiTarget(
       cfg.kpi_target !== null && cfg.kpi_target !== undefined ? String(cfg.kpi_target) : ''
     );
@@ -267,6 +387,7 @@ export default function ReportBuilder() {
     setSchemaWarning(warnings.join(' '));
   };
 
+  // İlk yükleme
   useEffect(() => {
     const editIdParam = searchParams.get('editReportId');
 
@@ -302,20 +423,24 @@ export default function ReportBuilder() {
     });
   }, []);
 
+  // Veri kaynağı değişince tüm sayfaları/tabloları keşfet
   useEffect(() => {
     if (!selectedDsId) return;
+    setRawPreview(null);
     api.get(`/api/datasources/${selectedDsId}/schema`).then(({ data }) => {
-      setTables(data);
+      const list = Array.isArray(data) ? data : [];
+      setTables(list);
       if (pendingEditConfigRef.current) {
         const cfg = pendingEditConfigRef.current;
         pendingEditConfigRef.current = null;
-        hydrateFromQueryConfig(cfg, data);
+        hydrateFromQueryConfig(cfg, list);
         return;
       }
       setSchemaWarning('');
-      if (data.length > 0) {
-        const firstTbl = data[0];
+      if (list.length > 0) {
+        const firstTbl = list[0];
         setSelectedTableKey(firstTbl.full_name);
+        setExpandedTables({ [firstTbl.full_name]: true });
         applySmartDefaults(firstTbl);
       } else {
         setSelectedTableKey('');
@@ -323,25 +448,203 @@ export default function ReportBuilder() {
     });
   }, [selectedDsId]);
 
-  const currentTable = tables.find((t) => t.full_name === selectedTableKey);
-  const columns = currentTable?.columns || [];
+  // Seçili sayfa/tablo değiştiğinde canlı ham veri önizlemesini (Excel tablosu) çek
+  useEffect(() => {
+  if (!selectedDsId || !currentTable) {
+    setRawPreview(null);
+    setRawPreviewError('');
+    return;
+  }
+  let cancelled = false;
+  setRawPreviewLoading(true);
+  setRawPreviewError('');
+  api
+    .get(`/api/datasources/${selectedDsId}/table-preview`, {
+      params: {
+        schema_name: currentTable.schema_name,
+        table_name: currentTable.table_name,
+        limit: 20,
+      },
+    })
+    .then(({ data }) => {
+      if (!cancelled) setRawPreview(data);
+    })
+    .catch((err) => {
+      if (!cancelled) {
+        setRawPreview(null);
+        setRawPreviewError(err.response?.data?.detail || 'Veri önizlemesi yüklenemedi.');
+      }
+    })
+    .finally(() => {
+      if (!cancelled) setRawPreviewLoading(false);
+    });
+  return () => {
+    cancelled = true;
+  };
+}, [selectedDsId, currentTable?.full_name]);
 
-  const handleTableChange = (nextKey) => {
+  // Tablo değiştirme (elle tıklama veya başka sayfadan sürükleme)
+  const switchToTable = (tbl, preserveRole, droppedCol) => {
+    if (!tbl) return;
     setSchemaWarning('');
-    setSelectedTableKey(nextKey);
-    const nextTbl = tables.find((t) => t.full_name === nextKey);
-    applySmartDefaults(nextTbl);
+    setSelectedTableKey(tbl.full_name);
+    setExpandedTables((prev) => ({ ...prev, [tbl.full_name]: true }));
+
+    const cols = tbl.columns || [];
+    const dtCol = cols.find((c) => c.normalized_type === 'date');
+    setDateCol(preserveRole === 'date' ? droppedCol.name : dtCol?.name || '');
+    setFilters([]);
+
+    if (preserveRole === 'metric' && droppedCol) {
+      setMetricCol(droppedCol.name);
+      const isNum = droppedCol.normalized_type === 'number' && !isIdColumn(droppedCol.name);
+      setAggregation(isNum ? 'SUM' : 'COUNT');
+      const dimCol =
+        cols.find((c) => c.name !== droppedCol.name && c.normalized_type === 'text' && !isIdColumn(c.name)) ||
+        cols.find((c) => c.name !== droppedCol.name) ||
+        droppedCol;
+      setDimensionCol(dimCol?.name || '');
+      setSortBy(isTimeLikeColumn(dimCol) ? 'dimension' : 'metric');
+      setSortDir(isTimeLikeColumn(dimCol) ? 'ASC' : 'DESC');
+    } else if (preserveRole === 'dimension' && droppedCol) {
+      setDimensionCol(droppedCol.name);
+      setSortBy(isTimeLikeColumn(droppedCol) ? 'dimension' : 'metric');
+      setSortDir(isTimeLikeColumn(droppedCol) ? 'ASC' : 'DESC');
+      const numCol = cols.find(
+        (c) => c.name !== droppedCol.name && c.normalized_type === 'number' && !isIdColumn(c.name)
+      );
+      if (numCol) {
+        setMetricCol(numCol.name);
+        setAggregation('SUM');
+      } else {
+        setMetricCol(droppedCol.name);
+        setAggregation('COUNT');
+      }
+    } else if (preserveRole === 'filter' && droppedCol) {
+      applySmartDefaults(tbl);
+      setFilters([{ column: droppedCol.name, operator: 'eq', value: '', value_end: '' }]);
+      ensureDistinctValues(tbl, droppedCol.name);
+    } else {
+      applySmartDefaults(tbl);
+    }
+
+    notifyUx(`"${getTableDisplayName(tbl)}" sayfasına geçildi.`);
   };
 
-  const handleDimensionChange = (nextDim) => {
-    setDimensionCol(nextDim);
-    const colObj = columns.find((c) => c.name === nextDim);
-    if (isTimeLikeColumn(colObj)) {
-      setSortBy('dimension');
-      setSortDir('ASC');
-    } else {
-      setSortBy('metric');
-      setSortDir('DESC');
+  // --- Sürükle & Bırak Mantığı ---
+  const handleFieldDragStart = (e, tbl, col) => {
+    const payload = { tableKey: tbl.full_name, column: col };
+    setDraggingField(payload);
+    try {
+      e.dataTransfer.setData('application/json', JSON.stringify(payload));
+      e.dataTransfer.effectAllowed = 'copy';
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleFieldDragEnd = () => {
+    setDraggingField(null);
+    setActiveDropZone(null);
+  };
+
+  const assignFieldToRole = (tbl, col, role) => {
+    if (!tbl || !col) return;
+
+    // Farklı bir Excel sayfasından sürüklenip bırakıldıysa o sayfaya akıllı geçiş yap
+    if (tbl.full_name !== selectedTableKey) {
+      if (role === 'canvas') {
+        const smartRole =
+          col.normalized_type === 'number' && !isIdColumn(col.name) ? 'metric' : 'dimension';
+        switchToTable(tbl, smartRole, col);
+      } else {
+        switchToTable(tbl, role, col);
+      }
+      return;
+    }
+
+    let resolvedRole = role;
+    if (role === 'canvas') {
+      resolvedRole =
+        col.normalized_type === 'number' && !isIdColumn(col.name) ? 'metric' : 'dimension';
+    }
+
+    if (resolvedRole === 'metric') {
+      setMetricCol(col.name);
+      if (col.normalized_type === 'number' && !isIdColumn(col.name)) {
+        setAggregation((prev) => (prev === 'COUNT' ? 'SUM' : prev));
+      } else {
+        setAggregation('COUNT');
+      }
+      notifyUx(`"${formatIdentifier(col.name)}" Ölçü (Y) alanına eklendi.`);
+    } else if (resolvedRole === 'dimension') {
+      if (chartType === 'kpi') {
+        setChartType('bar');
+      }
+      setDimensionCol(col.name);
+      if (isTimeLikeColumn(col)) {
+        setSortBy('dimension');
+        setSortDir('ASC');
+      } else {
+        setSortBy('metric');
+        setSortDir('DESC');
+      }
+      notifyUx(`"${formatIdentifier(col.name)}" Kategori / Kırılım (X) alanına eklendi.`);
+    } else if (resolvedRole === 'filter') {
+      setFilters((prev) => [
+        ...prev,
+        { column: col.name, operator: 'eq', value: '', value_end: '' },
+      ]);
+      ensureDistinctValues(tbl, col.name);
+      notifyUx(`"${formatIdentifier(col.name)}" Filtre alanına eklendi.`);
+    } else if (resolvedRole === 'date') {
+      if (col.normalized_type !== 'date') {
+        notifyUx('Panel tarih filtresi için yalnızca Tarih tipindeki sütunlar bağlanabilir.');
+        return;
+      }
+      setDateCol(col.name);
+      notifyUx(`"${formatIdentifier(col.name)}" Tarih eksenine bağlandı.`);
+    }
+  };
+
+  const handleDropOnZone = (e, zone) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setActiveDropZone(null);
+
+    let payload = draggingField;
+    if (!payload) {
+      try {
+        const raw = e.dataTransfer.getData('application/json');
+        if (raw) payload = JSON.parse(raw);
+      } catch {
+        // ignore
+      }
+    }
+    setDraggingField(null);
+    if (!payload) return;
+
+    const targetTbl = tables.find((t) => t.full_name === payload.tableKey);
+    assignFieldToRole(targetTbl, payload.column, zone);
+  };
+
+  const handleQuickAddField = (tbl, col) => {
+    const smartRole =
+      col.normalized_type === 'number' && !isIdColumn(col.name) ? 'metric' : 'dimension';
+    assignFieldToRole(tbl, col, smartRole);
+  };
+
+  const handleSelectChartType = (nextType) => {
+    setChartType(nextType);
+    if (nextType === 'samsun_map' && columns.length > 0) {
+      if (!isDistrictColumn(dimensionCol)) {
+        const districtCol = columns.find((c) => isDistrictColumn(c.name));
+        if (districtCol) {
+          setDimensionCol(districtCol.name);
+          setSortBy('metric');
+          setSortDir('DESC');
+        }
+      }
     }
   };
 
@@ -358,20 +661,35 @@ export default function ReportBuilder() {
     }
   };
 
-  const handleSelectChartType = (nextType) => {
-    setChartType(nextType);
-    if (nextType === 'samsun_map' && columns.length > 0) {
-      const currentIsDistrict = /(ilce|district)/i.test(dimensionCol || '');
-      if (!currentIsDistrict) {
-        const districtCol = columns.find((c) => /(ilce|district)/i.test(c.name));
-        if (districtCol) {
-          setDimensionCol(districtCol.name);
-          setSortBy('metric');
-          setSortDir('DESC');
-        }
-      }
+  // Akıllı kurumsal başlık önerisi
+  const suggestedTitle = useMemo(() => {
+    if (!metricCol) return '';
+    const aggLabel = AGG_OPTIONS.find((a) => a.value === aggregation)?.label || aggregation;
+    const metricLabel = formatIdentifier(metricCol);
+    if (chartType === 'kpi' || !dimensionCol) {
+      return `${aggLabel} ${metricLabel}`;
     }
-  };
+    return `${formatIdentifier(dimensionCol)} Bazlı ${aggLabel} ${metricLabel}`;
+  }, [metricCol, aggregation, dimensionCol, chartType]);
+
+  // Akıllı görselleştirme önerisi (Power BI / Tableau tarzı)
+  const smartChartHint = useMemo(() => {
+    if (!dimensionCol || chartType === 'kpi') return null;
+    const dimObj = columns.find((c) => c.name === dimensionCol);
+    if (isDistrictColumn(dimensionCol) && chartType !== 'samsun_map') {
+      return {
+        targetType: 'samsun_map',
+        text: 'İlçe verisi algılandı — Samsun İlçe Haritası olarak görüntüle',
+      };
+    }
+    if (isTimeLikeColumn(dimObj) && chartType !== 'line') {
+      return {
+        targetType: 'line',
+        text: 'Zaman/dönem verisi algılandı — Trend için Çizgi Grafiğe geç',
+      };
+    }
+    return null;
+  }, [dimensionCol, columns, chartType]);
 
   const buildQueryConfig = () => {
     const validFilters = filters.filter((f) => f.column && f.value !== '');
@@ -390,7 +708,7 @@ export default function ReportBuilder() {
       filters: validFilters,
       sort_by: sortBy,
       sort_dir: sortDir,
-      limit: 100,
+      limit: Number(rowLimit) || 20,
       kpi_target: parsedTarget,
       kpi_unit: chartType === 'kpi' && kpiUnit.trim() ? kpiUnit.trim() : null,
       kpi_direction: kpiDirection,
@@ -398,11 +716,13 @@ export default function ReportBuilder() {
     };
   };
 
+  // Canlı grafik sorgusu
   useEffect(() => {
     if (!selectedDsId || !currentTable || !metricCol) return;
 
     const timer = setTimeout(async () => {
       setPreviewError('');
+      setPreviewLoading(true);
       try {
         const { data } = await api.post('/api/reports/preview', {
           datasource_id: Number(selectedDsId),
@@ -412,8 +732,10 @@ export default function ReportBuilder() {
         setPreviewData(data);
       } catch (err) {
         setPreviewError(err.response?.data?.detail || 'Önizleme oluşturulamadı.');
+      } finally {
+        setPreviewLoading(false);
       }
-    }, 300);
+    }, 250);
 
     return () => clearTimeout(timer);
   }, [
@@ -426,6 +748,7 @@ export default function ReportBuilder() {
     dateCol,
     sortBy,
     sortDir,
+    rowLimit,
     filters,
     kpiTarget,
     kpiUnit,
@@ -433,15 +756,22 @@ export default function ReportBuilder() {
     kpiComparePeriod,
   ]);
 
-  const addFilter = () => {
+  const addEmptyFilter = () => {
     if (columns.length === 0) return;
-    setFilters([...filters, { column: columns[0].name, operator: 'eq', value: '', value_end: '' }]);
+    const firstCol = columns[0].name;
+    setFilters((prev) => [...prev, { column: firstCol, operator: 'eq', value: '', value_end: '' }]);
+    ensureDistinctValues(currentTable, firstCol);
   };
 
   const updateFilter = (idx, field, val) => {
-    const next = [...filters];
-    next[idx] = { ...next[idx], [field]: val };
-    setFilters(next);
+    setFilters((prev) => {
+      const next = [...prev];
+      next[idx] = { ...next[idx], [field]: val };
+      return next;
+    });
+    if (field === 'column' && currentTable) {
+      ensureDistinctValues(currentTable, val);
+    }
   };
 
   const resetBuilderToNew = () => {
@@ -451,6 +781,7 @@ export default function ReportBuilder() {
     setDepartmentId(user?.department_id ?? null);
     setTargetDashboardId('');
     setChartType('bar');
+    setRowLimit(20);
     setKpiTarget('');
     setKpiUnit('');
     setKpiDirection('higher_is_better');
@@ -492,9 +823,7 @@ export default function ReportBuilder() {
     }
     try {
       await api.delete(`/api/reports/${rep.id}`);
-      if (editingReportId === rep.id) {
-        resetBuilderToNew();
-      }
+      if (editingReportId === rep.id) resetBuilderToNew();
       await fetchSavedReports();
       setSaveStatus({ type: 'success', text: `"${rep.name}" raporu silindi.` });
     } catch (err) {
@@ -506,15 +835,20 @@ export default function ReportBuilder() {
   };
 
   const handleSaveReport = async (returnAfterSave = false) => {
-    if (!reportName.trim()) {
+    const finalName = reportName.trim() || suggestedTitle;
+    if (!finalName) {
       setSaveStatus({ type: 'error', text: 'Lütfen rapora kurumsal bir ad verin.' });
       return;
     }
+    if (!reportName.trim()) {
+      setReportName(finalName);
+    }
+
     setSaving(true);
     setSaveStatus({ type: '', text: '' });
     try {
       const payload = {
-        name: reportName.trim(),
+        name: finalName,
         description: description.trim() || null,
         department_id: departmentId,
         datasource_id: Number(selectedDsId),
@@ -552,7 +886,7 @@ export default function ReportBuilder() {
           type: 'success',
           text: editingReportId
             ? 'Rapor değişiklikleri başarıyla kaydedildi.'
-            : 'Rapor kaydedildi. Yönetim Paneli ekranından dilediğiniz panele ekleyebilirsiniz.',
+            : 'Rapor kurumsal kütüphaneye kaydedildi.',
         });
       }
 
@@ -579,27 +913,83 @@ export default function ReportBuilder() {
       )
     : savedReports;
 
+  const isDragging = Boolean(draggingField);
+  const draggingType = draggingField?.column?.normalized_type;
+
+  const getFieldRoles = (tblFullName, colName) => {
+    if (tblFullName !== selectedTableKey) return [];
+    const roles = [];
+    if (metricCol === colName) roles.push({ label: 'Y', cls: 'bg-emerald-100 text-emerald-800' });
+    if (chartType !== 'kpi' && dimensionCol === colName) {
+      roles.push({ label: 'X', cls: 'bg-sky-100 text-[#0066B2]' });
+    }
+    if (filters.some((f) => f.column === colName)) {
+      roles.push({ label: 'F', cls: 'bg-orange-100 text-[#C2410C]' });
+    }
+    if (dateCol === colName) {
+      roles.push({ label: 'T', cls: 'bg-purple-100 text-purple-800' });
+    }
+    return roles;
+  };
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {/* Üst Kurumsal Başlık */}
-      <div className="bg-white p-5 rounded-xl border border-slate-200 border-l-4 border-l-[#0B2E59] shadow-sm flex flex-wrap items-center justify-between gap-4">
+      <div className="bg-white p-4 sm:p-5 rounded-xl border border-slate-200 border-l-4 border-l-[#0B2E59] shadow-sm flex flex-wrap items-center justify-between gap-4">
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
-            <h2 className="text-xl font-extrabold text-[#0B2E59] tracking-tight">
-              Kurumsal Rapor ve Analiz Tasarımcısı
+            <h2 className="text-lg sm:text-xl font-extrabold text-[#0B2E59] tracking-tight">
+              Kurumsal Rapor Stüdyosu
             </h2>
             {editingReportId && (
               <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-orange-50 text-[#C2410C] border border-orange-200">
-                Düzenleme Modu (Rapor #{editingReportId})
+                Düzenleme Modu (#{editingReportId})
               </span>
             )}
           </div>
           <p className="text-xs text-slate-500 mt-0.5">
-            Veri kaynağını ve görsel tipini seçin, ölçü ve kırılımları belirleyerek birim kapsamlı rapor oluşturun veya mevcut raporları güncelleyin.
+            Sol paneldeki Excel sayfalarından veya alttaki canlı tablodan istediğiniz sütunu sürükleyip grafik alanlarına bırakın.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Çalışma Alanı Görünüm Anahtarı (Grafik / Bölünmüş / Ham Veri) */}
+          <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-[11px] font-semibold">
+            <button
+              type="button"
+              onClick={() => setWorkspaceView('chart')}
+              className={`px-2.5 py-1 rounded-md flex items-center gap-1 transition ${
+                workspaceView === 'chart'
+                  ? 'bg-[#0B2E59] text-white shadow-sm'
+                  : 'text-slate-600 hover:text-[#0B2E59]'
+              }`}
+            >
+              <BarChart3 size={12} /> Grafik
+            </button>
+            <button
+              type="button"
+              onClick={() => setWorkspaceView('split')}
+              className={`px-2.5 py-1 rounded-md flex items-center gap-1 transition ${
+                workspaceView === 'split'
+                  ? 'bg-[#0B2E59] text-white shadow-sm'
+                  : 'text-slate-600 hover:text-[#0B2E59]'
+              }`}
+            >
+              <Columns size={12} /> Grafik + Veri
+            </button>
+            <button
+              type="button"
+              onClick={() => setWorkspaceView('data')}
+              className={`px-2.5 py-1 rounded-md flex items-center gap-1 transition ${
+                workspaceView === 'data'
+                  ? 'bg-[#0B2E59] text-white shadow-sm'
+                  : 'text-slate-600 hover:text-[#0B2E59]'
+              }`}
+            >
+              <FileSpreadsheet size={12} /> Ham Tablo
+            </button>
+          </div>
+
           {returnDashboardId && (
             <button
               type="button"
@@ -615,142 +1005,631 @@ export default function ReportBuilder() {
               onClick={resetBuilderToNew}
               className="text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 transition"
             >
-              <X size={14} /> Yeni Rapor Moduna Dön
+              <X size={14} /> Yeni Rapor
             </button>
           )}
-          <div className="text-xs bg-sky-50 text-[#0B2E59] border border-sky-200 px-3 py-1.5 rounded-lg font-semibold flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-[#F37021] animate-pulse" />
-            <span>Canlı Önizleme Aktif</span>
-          </div>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Sol Panel: 4 Adımlı Tasarımcı */}
-        <div className="lg:col-span-5 space-y-4">
-          {/* Adım 1: Veri Kaynağı ve Tablo */}
-          <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-3.5">
-            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#0B2E59] border-b border-slate-100 pb-2.5">
-              <Database size={15} className="text-[#0066B2]" />
-              <span>
-                <span className="text-[#F37021]">1.</span> Veri Kaynağı ve Tablo Seçimi
+      {/* Anlık Sürükle-Bırak Bildirim Çubuğu */}
+      {uxToast && (
+        <div className="fixed bottom-5 right-5 z-50 bg-[#0B2E59] text-white px-4 py-2.5 rounded-xl shadow-xl border-l-4 border-l-[#F37021] text-xs font-semibold flex items-center gap-2">
+          <Sparkles size={14} className="text-[#FFB380]" />
+          <span>{uxToast}</span>
+        </div>
+      )}
+
+      {/* ANA BI ÇALIŞMA ALANI: Sol Veri/Alanlar Paneli + Sağ Stüdyo */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        {/* SOL PANEL: Power BI Tarzı Veri Kaynağı & Sayfalar / Alanlar Ağacı */}
+        <aside className="lg:col-span-3 bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden flex flex-col lg:sticky lg:top-4 lg:max-h-[calc(100vh-2rem)]">
+          <div className="p-3.5 bg-slate-50 border-b border-slate-200 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-extrabold uppercase tracking-wider text-[#0B2E59] flex items-center gap-1.5">
+                <Database size={14} className="text-[#F37021]" />
+                <span>Veri Alanları</span>
+              </span>
+              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-sky-100 text-[#0B2E59]">
+                {tables.length} Sayfa / Tablo
               </span>
             </div>
 
-            <div className="space-y-3">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Veri Kaynağı</label>
-                <select
-                  value={selectedDsId}
-                  onChange={(e) => setSelectedDsId(e.target.value)}
-                  className="w-full px-3 py-2 bg-[#F8FAFC] border border-slate-300 rounded-lg text-xs font-medium text-slate-800 focus:ring-2 focus:ring-[#0066B2]/25 focus:border-[#0066B2] outline-none"
-                >
-                  {datasources.map((ds) => (
-                    <option key={ds.id} value={ds.id}>
-                      {ds.name} ({getDepartmentName(ds.department_id)})
-                    </option>
-                  ))}
-                </select>
-              </div>
+            <select
+              value={selectedDsId}
+              onChange={(e) => setSelectedDsId(e.target.value)}
+              className="w-full px-2.5 py-2 bg-white border border-slate-300 rounded-lg text-xs font-semibold text-[#0B2E59] focus:ring-2 focus:ring-[#0066B2]/25 focus:border-[#0066B2] outline-none"
+            >
+              {datasources.map((ds) => (
+                <option key={ds.id} value={ds.id}>
+                  {ds.name} ({getDepartmentName(ds.department_id)})
+                </option>
+              ))}
+            </select>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Veri Tablosu</label>
-                <select
-                  value={selectedTableKey}
-                  onChange={(e) => handleTableChange(e.target.value)}
-                  className="w-full px-3 py-2 bg-[#F8FAFC] border border-slate-300 rounded-lg text-xs font-medium text-slate-800 focus:ring-2 focus:ring-[#0066B2]/25 focus:border-[#0066B2] outline-none"
+            <div className="relative">
+              <Search size={13} className="absolute left-2.5 top-2.5 text-slate-400" />
+              <input
+                type="text"
+                value={fieldSearch}
+                onChange={(e) => setFieldSearch(e.target.value)}
+                placeholder="Sayfa veya sütun ara..."
+                className="w-full pl-8 pr-7 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#0066B2]"
+              />
+              {fieldSearch && (
+                <button
+                  type="button"
+                  onClick={() => setFieldSearch('')}
+                  className="absolute right-2 top-2 text-slate-400 hover:text-slate-600"
                 >
-                  {tables.map((t) => (
-                    <option key={t.full_name} value={t.full_name}>
-                      {formatIdentifier(t.table_name)}
-                    </option>
-                  ))}
-                </select>
-              </div>
+                  <X size={13} />
+                </button>
+              )}
             </div>
           </div>
 
-          {/* Adım 2: Görselleştirme Tipi */}
-          <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-3.5">
-            <label className="block text-xs font-bold uppercase tracking-wider text-[#0B2E59] border-b border-slate-100 pb-2.5">
-              <span className="text-[#F37021]">2.</span> Görselleştirme Tipi
-            </label>
-            <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-xs">
-              {CHART_TYPES.map((v) => {
-                const IconComp = v.icon;
-                const active = chartType === v.id;
+          {/* Açılır-Kapanır Sayfalar ve Sürüklenebilir Sütunlar */}
+          <div className="overflow-y-auto divide-y divide-slate-100 flex-1">
+            {tables.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-400">
+                Bu veri kaynağında tablo bulunamadı.
+              </div>
+            ) : (
+              tables.map((tbl) => {
+                const isSelectedTable = tbl.full_name === selectedTableKey;
+                const q = fieldSearch.trim().toLocaleLowerCase('tr-TR');
+                const matchedCols = q
+                  ? tbl.columns.filter((c) =>
+                      `${c.name} ${formatIdentifier(c.name)}`
+                        .toLocaleLowerCase('tr-TR')
+                        .includes(q)
+                    )
+                  : tbl.columns;
+
+                if (
+                  q &&
+                  matchedCols.length === 0 &&
+                  !getTableDisplayName(tbl).toLocaleLowerCase('tr-TR').includes(q)
+                ) {
+                  return null;
+                }
+
+                const isExpanded = q ? true : Boolean(expandedTables[tbl.full_name]);
+
                 return (
-                  <button
-                    key={v.id}
-                    type="button"
-                    onClick={() => handleSelectChartType(v.id)}
-                    className={`py-2.5 px-1 rounded-xl font-semibold border flex flex-col items-center gap-1.5 transition ${
-                      active
-                        ? 'bg-[#0B2E59] text-white border-[#0B2E59] border-b-2 border-b-[#F37021] shadow-sm'
-                        : 'bg-[#F8FAFC] text-slate-600 border-slate-200 hover:border-[#0066B2] hover:text-[#0B2E59]'
-                    }`}
-                  >
-                    <IconComp size={16} className={active ? 'text-[#FFB380]' : ''} />
-                    <span className="text-[11px]">{v.label}</span>
-                  </button>
+                  <div key={tbl.full_name} className={isSelectedTable ? 'bg-sky-50/30' : ''}>
+                    {/* Sayfa / Tablo Başlığı */}
+                    <div
+                      className={`px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer transition ${
+                        isSelectedTable
+                          ? 'bg-[#0B2E59]/5 border-l-3 border-l-[#F37021]'
+                          : 'hover:bg-slate-50'
+                      }`}
+                      onClick={() => {
+                        setExpandedTables((prev) => ({
+                          ...prev,
+                          [tbl.full_name]: !prev[tbl.full_name],
+                        }));
+                        if (!isSelectedTable) {
+                          switchToTable(tbl);
+                        }
+                      }}
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {isExpanded ? (
+                          <ChevronDown size={14} className="text-slate-400 shrink-0" />
+                        ) : (
+                          <ChevronRight size={14} className="text-slate-400 shrink-0" />
+                        )}
+                        <Layers
+                          size={13}
+                          className={isSelectedTable ? 'text-[#F37021] shrink-0' : 'text-[#0066B2] shrink-0'}
+                        />
+                        <span
+                          title={getTableDisplayName(tbl)}
+                          className={`text-xs font-bold truncate ${
+                            isSelectedTable ? 'text-[#0B2E59]' : 'text-slate-700'
+                          }`}
+                        >
+                          {getTableDisplayName(tbl)}
+                        </span>
+                      </div>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 font-semibold shrink-0">
+                        {tbl.columns.length}
+                      </span>
+                    </div>
+
+                    {/* Sürüklenebilir Sütun Listesi */}
+                    {isExpanded && (
+                      <div className="px-2 pb-2.5 pt-1 space-y-1">
+                        {(matchedCols.length > 0 ? matchedCols : tbl.columns).map((col) => {
+                          const tMeta = TYPE_META[col.normalized_type] || TYPE_META.text;
+                          const TypeIcon = tMeta.icon;
+                          const activeRoles = getFieldRoles(tbl.full_name, col.name);
+
+                          return (
+                            <div
+                              key={col.name}
+                              draggable
+                              onDragStart={(e) => handleFieldDragStart(e, tbl, col)}
+                              onDragEnd={handleFieldDragEnd}
+                              onDoubleClick={() => handleQuickAddField(tbl, col)}
+                              title="Sürükleyip sağdaki raflara veya grafiğe bırakın (ya da çift tıklayarak hızlı ekleyin)"
+                              className="group flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg bg-white border border-slate-200/80 hover:border-[#0066B2] hover:shadow-xs cursor-grab active:cursor-grabbing transition select-none"
+                            >
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <GripVertical
+                                  size={12}
+                                  className="text-slate-300 group-hover:text-[#0066B2] shrink-0"
+                                />
+                                <span
+                                  className={`p-1 rounded border shrink-0 ${tMeta.badgeClass}`}
+                                  title={tMeta.label}
+                                >
+                                  <TypeIcon size={10} />
+                                </span>
+                                <span className="text-[11px] font-semibold text-slate-700 truncate">
+                                  {formatIdentifier(col.name)}
+                                </span>
+                              </div>
+
+                              <div className="flex items-center gap-1 shrink-0">
+                                {activeRoles.map((r) => (
+                                  <span
+                                    key={r.label}
+                                    className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded ${r.cls}`}
+                                  >
+                                    {r.label}
+                                  </span>
+                                ))}
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleQuickAddField(tbl, col);
+                                  }}
+                                  title="Rapora hızlı ekle"
+                                  className="opacity-0 group-hover:opacity-100 p-0.5 rounded bg-sky-50 hover:bg-[#0B2E59] text-[#0066B2] hover:text-white transition"
+                                >
+                                  <Plus size={11} />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 );
-              })}
+              })
+            )}
+          </div>
+
+          <div className="px-3 py-2 bg-slate-50 border-t border-slate-200 text-[10px] text-slate-500">
+            İpucu: Sütunları sürükleyip raflara bırakın ya da çift tıklayarak otomatik ekleyin.
+          </div>
+        </aside>
+
+        {/* SAĞ ÇALIŞMA ALANI: Görsel Seçici + Sürükle-Bırak Rafları + Canlı Grafik & Excel Önizleme */}
+        <div className="lg:col-span-9 space-y-4">
+          {/* 1. Görselleştirme Tipi & Hızlı Kontroller Şeridi */}
+          <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {CHART_TYPES.map((v) => {
+                  const IconComp = v.icon;
+                  const active = chartType === v.id;
+                  return (
+                    <button
+                      key={v.id}
+                      type="button"
+                      onClick={() => handleSelectChartType(v.id)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold border flex items-center gap-1.5 transition ${
+                        active
+                          ? 'bg-[#0B2E59] text-white border-[#0B2E59] border-b-2 border-b-[#F37021] shadow-sm'
+                          : 'bg-[#F8FAFC] text-slate-600 border-slate-200 hover:border-[#0066B2] hover:text-[#0B2E59]'
+                      }`}
+                    >
+                      <IconComp size={14} className={active ? 'text-[#FFB380]' : ''} />
+                      <span>{v.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Sıralama ve Top-N Limit Kontrolleri */}
+              {chartType !== 'kpi' && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <div className="inline-flex rounded-lg border border-slate-200 bg-[#F8FAFC] p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSortBy('metric');
+                        setSortDir('DESC');
+                      }}
+                      title="Değere göre yüksekten düşüğe sırala"
+                      className={`px-2 py-1 rounded font-semibold flex items-center gap-1 ${
+                        sortBy === 'metric' && sortDir === 'DESC'
+                          ? 'bg-white text-[#0B2E59] shadow-xs'
+                          : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      <ArrowDownWideNarrow size={12} /> Azalan
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSortBy('metric');
+                        setSortDir('ASC');
+                      }}
+                      title="Değere göre düşükten yükseğe sırala"
+                      className={`px-2 py-1 rounded font-semibold flex items-center gap-1 ${
+                        sortBy === 'metric' && sortDir === 'ASC'
+                          ? 'bg-white text-[#0B2E59] shadow-xs'
+                          : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      <ArrowUpNarrowWide size={12} /> Artan
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSortBy('dimension');
+                        setSortDir('ASC');
+                      }}
+                      title="Kategori veya tarihe göre sırala"
+                      className={`px-2 py-1 rounded font-semibold ${
+                        sortBy === 'dimension'
+                          ? 'bg-white text-[#0B2E59] shadow-xs'
+                          : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      A-Z / Tarih
+                    </button>
+                  </div>
+
+                  <select
+                    value={rowLimit}
+                    onChange={(e) => setRowLimit(Number(e.target.value))}
+                    title="Gösterilecek en fazla kayıt sayısı (Top-N)"
+                    className="px-2 py-1.5 rounded-lg border border-slate-200 bg-[#F8FAFC] font-semibold text-slate-700"
+                  >
+                    {LIMIT_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
             </div>
 
-            {chartType === 'samsun_map' && (
-              <div className="mt-2 pt-2.5 px-3 py-2 rounded-lg bg-sky-50/70 border border-sky-100 text-[11px] text-[#0B2E59] flex items-center gap-2">
-                <MapPin size={14} className="text-[#F37021] shrink-0" />
-                <span>
-                  {/(ilce|district)/i.test(dimensionCol || '') ? (
-                    <>
-                      <strong>Samsun 17 İlçe Haritası:</strong> Veriler{' '}
-                      <strong>{formatIdentifier(dimensionCol)}</strong> sütunu üzerinden 17 ilçe poligonuna eşleniyor.
-                    </>
-                  ) : (
-                    <>
-                      <strong>Samsun İlçeler Haritası:</strong> Harita dağılımı için aşağıdaki{' '}
-                      <strong>Gruplama</strong> alanından ilçe bilgisini içeren sütunu seçin.
-                    </>
-                  )}
-                </span>
+            {/* Akıllı Grafik Önerisi Çubuğu */}
+            {smartChartHint && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-gradient-to-r from-sky-50 to-orange-50/70 border border-sky-200/80 text-xs">
+                <div className="flex items-center gap-2 text-[#0B2E59] font-medium">
+                  <Sparkles size={14} className="text-[#F37021] shrink-0" />
+                  <span>{smartChartHint.text}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleSelectChartType(smartChartHint.targetType)}
+                  className="px-2.5 py-1 rounded-md bg-[#0B2E59] hover:bg-[#0066B2] text-white text-[11px] font-semibold transition"
+                >
+                  Uygula
+                </button>
               </div>
             )}
 
+            {/* SÜRÜKLE-BIRAK RAFLARI (DROP SHELVES) */}
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 pt-1">
+              {/* RAF 1: Ölçü / Değer (Y Ekseni) */}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setActiveDropZone('metric');
+                }}
+                onDragLeave={() => activeDropZone === 'metric' && setActiveDropZone(null)}
+                onDrop={(e) => handleDropOnZone(e, 'metric')}
+                className={`p-3 rounded-xl border-2 transition ${
+                  activeDropZone === 'metric'
+                    ? 'border-[#F37021] bg-orange-50/70 scale-[1.01]'
+                    : isDragging && draggingType === 'number'
+                    ? 'border-dashed border-emerald-400 bg-emerald-50/40'
+                    : 'border-dashed border-slate-200 bg-[#F8FAFC]'
+                }`}
+              >
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-[11px] font-extrabold uppercase tracking-wide text-emerald-800 flex items-center gap-1">
+                    <Hash size={12} /> Değer / Ölçü (Y)
+                  </span>
+                  <span className="text-[10px] text-slate-400">Sürükle bırak</span>
+                </div>
+
+                {metricCol ? (
+                  <div className="flex items-center gap-1.5 bg-emerald-600 text-white px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-xs">
+                    <select
+                      value={aggregation}
+                      onChange={(e) => handleAggregationChange(e.target.value)}
+                      className="bg-emerald-700/90 text-white text-[10px] font-bold rounded px-1.5 py-0.5 border border-emerald-500 outline-none cursor-pointer"
+                    >
+                      {AGG_OPTIONS.map((a) => (
+                        <option key={a.value} value={a.value} className="text-slate-900 bg-white">
+                          {a.short}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="truncate flex-1" title={formatIdentifier(metricCol)}>
+                      {formatIdentifier(metricCol)}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-400 py-1.5 text-center">
+                    Sayısal sütunu buraya bırakın
+                  </div>
+                )}
+
+                {showIdWarning && (
+                  <div className="mt-1.5 text-[10px] text-amber-700 font-medium">
+                    Kimlik alanı için SAYIM önerilir.
+                  </div>
+                )}
+              </div>
+
+              {/* RAF 2: Kategori / Kırılım (X Ekseni) */}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setActiveDropZone('dimension');
+                }}
+                onDragLeave={() => activeDropZone === 'dimension' && setActiveDropZone(null)}
+                onDrop={(e) => handleDropOnZone(e, 'dimension')}
+                className={`p-3 rounded-xl border-2 transition ${
+                  chartType === 'kpi'
+                    ? 'border-slate-200 bg-slate-50/70 opacity-60'
+                    : activeDropZone === 'dimension'
+                    ? 'border-[#F37021] bg-orange-50/70 scale-[1.01]'
+                    : isDragging && draggingType !== 'number'
+                    ? 'border-dashed border-[#0066B2] bg-sky-50/50'
+                    : 'border-dashed border-slate-200 bg-[#F8FAFC]'
+                }`}
+              >
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-[11px] font-extrabold uppercase tracking-wide text-[#0066B2] flex items-center gap-1">
+                    <Type size={12} /> Kategori / Kırılım (X)
+                  </span>
+                  <span className="text-[10px] text-slate-400">
+                    {chartType === 'kpi' ? 'KPI tek değer' : 'Sürükle bırak'}
+                  </span>
+                </div>
+
+                {chartType === 'kpi' ? (
+                  <div className="text-[11px] text-slate-400 py-1.5 text-center">
+                    KPI kartında tek özet değer gösterilir
+                  </div>
+                ) : dimensionCol ? (
+                  <div className="flex items-center justify-between gap-1.5 bg-[#0B2E59] text-white px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-xs">
+                    <span className="truncate" title={formatIdentifier(dimensionCol)}>
+                      {formatIdentifier(dimensionCol)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setDimensionCol('')}
+                      title="Kırılımı temizle"
+                      className="text-sky-200 hover:text-white"
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-400 py-1.5 text-center">
+                    İlçe, müdürlük veya tarih bırakın
+                  </div>
+                )}
+              </div>
+
+              {/* RAF 3: Filtreler */}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setActiveDropZone('filter');
+                }}
+                onDragLeave={() => activeDropZone === 'filter' && setActiveDropZone(null)}
+                onDrop={(e) => handleDropOnZone(e, 'filter')}
+                className={`p-3 rounded-xl border-2 transition ${
+                  activeDropZone === 'filter'
+                    ? 'border-[#F37021] bg-orange-50/70 scale-[1.01]'
+                    : isDragging
+                    ? 'border-dashed border-orange-300 bg-orange-50/30'
+                    : 'border-dashed border-slate-200 bg-[#F8FAFC]'
+                }`}
+              >
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-[11px] font-extrabold uppercase tracking-wide text-[#C2410C] flex items-center gap-1">
+                    <Filter size={12} /> Filtreler ({filters.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={addEmptyFilter}
+                    className="text-[10px] font-bold text-[#0066B2] hover:text-[#F37021] flex items-center gap-0.5"
+                  >
+                    <Plus size={11} /> Ekle
+                  </button>
+                </div>
+
+                {filters.length > 0 ? (
+                  <div className="flex flex-wrap gap-1">
+                    {filters.map((f, idx) => (
+                      <span
+                        key={idx}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-orange-100 text-[#C2410C] text-[10px] font-bold"
+                      >
+                        {formatIdentifier(f.column)}
+                        {f.value !== '' ? `: ${f.value}` : ''}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-400 py-1.5 text-center">
+                    Filtrelemek için sütun bırakın
+                  </div>
+                )}
+              </div>
+
+              {/* RAF 4: Panel Tarih Ekseni */}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setActiveDropZone('date');
+                }}
+                onDragLeave={() => activeDropZone === 'date' && setActiveDropZone(null)}
+                onDrop={(e) => handleDropOnZone(e, 'date')}
+                className={`p-3 rounded-xl border-2 transition ${
+                  activeDropZone === 'date'
+                    ? 'border-[#F37021] bg-orange-50/70 scale-[1.01]'
+                    : isDragging && draggingType === 'date'
+                    ? 'border-dashed border-purple-400 bg-purple-50/40'
+                    : 'border-dashed border-slate-200 bg-[#F8FAFC]'
+                }`}
+              >
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-[11px] font-extrabold uppercase tracking-wide text-purple-800 flex items-center gap-1">
+                    <Calendar size={12} /> Tarih Ekseni
+                  </span>
+                  <span className="text-[10px] text-slate-400">Opsiyonel</span>
+                </div>
+
+                {dateCol ? (
+                  <div className="flex items-center justify-between gap-1.5 bg-purple-700 text-white px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-xs">
+                    <span className="truncate">{formatIdentifier(dateCol)}</span>
+                    <button
+                      type="button"
+                      onClick={() => setDateCol('')}
+                      title="Tarih bağlantısını kaldır"
+                      className="text-purple-200 hover:text-white"
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-400 py-1.5 text-center">
+                    Tarih sütunu sürükleyin
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Aktif Filtre Satırları (Akıllı Benzersiz Değer Önerileri ile) */}
+            {filters.length > 0 && (
+              <div className="pt-2 border-t border-slate-100 space-y-2">
+                {filters.map((f, idx) => {
+                  const listId = `filter-vals-${idx}-${f.column}`;
+                  const cacheKey = `${selectedDsId}::${currentTable?.full_name}::${f.column}`;
+                  const suggestions = distinctCache[cacheKey] || [];
+
+                  return (
+                    <div
+                      key={idx}
+                      className="flex flex-wrap items-center gap-2 bg-orange-50/50 p-2 rounded-lg border border-orange-200/70 text-xs"
+                    >
+                      <span className="text-[10px] font-bold uppercase text-[#C2410C] px-1">
+                        Filtre {idx + 1}
+                      </span>
+                      <select
+                        value={f.column}
+                        onChange={(e) => updateFilter(idx, 'column', e.target.value)}
+                        className="px-2 py-1 bg-white border border-slate-300 rounded text-xs font-semibold text-[#0B2E59]"
+                      >
+                        {columns.map((c) => (
+                          <option key={c.name} value={c.name}>
+                            {formatIdentifier(c.name)}
+                          </option>
+                        ))}
+                      </select>
+
+                      <select
+                        value={f.operator}
+                        onChange={(e) => updateFilter(idx, 'operator', e.target.value)}
+                        className="px-2 py-1 bg-white border border-slate-300 rounded text-xs font-mono"
+                      >
+                        <option value="eq">=</option>
+                        <option value="neq">!=</option>
+                        <option value="gt">&gt;</option>
+                        <option value="gte">&gt;=</option>
+                        <option value="lt">&lt;</option>
+                        <option value="lte">&lt;=</option>
+                        <option value="between">Aralık</option>
+                      </select>
+
+                      <input
+                        type="text"
+                        list={listId}
+                        placeholder={
+                          suggestions.length > 0
+                            ? `Değer seçin veya yazın (${suggestions.length} öneri)...`
+                            : 'Değer girin...'
+                        }
+                        value={f.value}
+                        onFocus={() => currentTable && ensureDistinctValues(currentTable, f.column)}
+                        onChange={(e) => updateFilter(idx, 'value', e.target.value)}
+                        className="min-w-[170px] flex-1 max-w-xs px-2.5 py-1 bg-white border border-slate-300 rounded text-xs"
+                      />
+                      <datalist id={listId}>
+                        {suggestions.map((val, vIdx) => (
+                          <option key={vIdx} value={String(val)} />
+                        ))}
+                      </datalist>
+
+                      {f.operator === 'between' && (
+                        <input
+                          type="text"
+                          list={listId}
+                          placeholder="Bitiş değeri"
+                          value={f.value_end || ''}
+                          onChange={(e) => updateFilter(idx, 'value_end', e.target.value)}
+                          className="w-36 px-2.5 py-1 bg-white border border-slate-300 rounded text-xs"
+                        />
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => setFilters(filters.filter((_, i) => i !== idx))}
+                        className="ml-auto p-1 text-slate-400 hover:text-[#C8102E]"
+                        title="Filtreyi kaldır"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* KPI Hedef & Kıyaslama Ayarları (Yalnızca KPI seçiliyken) */}
             {chartType === 'kpi' && (
-              <div className="mt-2 pt-3 space-y-3 bg-sky-50/60 p-3.5 rounded-xl border border-sky-100">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-[#0B2E59]">
-                  <Target size={14} className="text-[#F37021]" />
-                  <span>KPI Hedef &amp; Dönem Kıyaslama</span>
+              <div className="pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-4 gap-2.5 bg-sky-50/50 p-3 rounded-xl">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1 flex items-center gap-1">
+                    <Target size={12} className="text-[#F37021]" /> Hedef Değer
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    placeholder="Örn: 10000"
+                    value={kpiTarget}
+                    onChange={(e) => setKpiTarget(e.target.value)}
+                    className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs"
+                  />
                 </div>
-
-                <div className="grid grid-cols-2 gap-2.5">
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Hedef Değer
-                    </label>
-                    <input
-                      type="number"
-                      step="any"
-                      placeholder="Örn: 10000"
-                      value={kpiTarget}
-                      onChange={(e) => setKpiTarget(e.target.value)}
-                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs focus:ring-2 focus:ring-[#0066B2]/25 focus:border-[#0066B2] outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Birim
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="Örn: ₺, %, Adet"
-                      value={kpiUnit}
-                      onChange={(e) => setKpiUnit(e.target.value)}
-                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs focus:ring-2 focus:ring-[#0066B2]/25 focus:border-[#0066B2] outline-none"
-                    />
-                  </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">Birim</label>
+                  <input
+                    type="text"
+                    placeholder="₺, %, Adet"
+                    value={kpiUnit}
+                    onChange={(e) => setKpiUnit(e.target.value)}
+                    className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs"
+                  />
                 </div>
-
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-700 mb-1">
                     Performans Yönü
@@ -758,266 +1637,193 @@ export default function ReportBuilder() {
                   <select
                     value={kpiDirection}
                     onChange={(e) => setKpiDirection(e.target.value)}
-                    className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-700"
+                    className="w-full px-2 py-1.5 bg-white border border-slate-300 rounded-lg text-xs"
                   >
-                    <option value="higher_is_better">Artış Olumlu (Gelir, Yolcu, Çözülen Talep)</option>
-                    <option value="lower_is_better">Azalış Olumlu (Şikayet, Maliyet, Bekleme Süresi)</option>
+                    <option value="higher_is_better">Artış Olumlu</option>
+                    <option value="lower_is_better">Azalış Olumlu</option>
                   </select>
                 </div>
-
-                <label className="flex items-start gap-2 cursor-pointer pt-0.5">
+                <label className="flex items-center gap-2 pt-4 cursor-pointer text-xs font-semibold text-[#0B2E59]">
                   <input
                     type="checkbox"
                     checked={kpiComparePeriod}
                     onChange={(e) => setKpiComparePeriod(e.target.checked)}
-                    className="mt-0.5 rounded border-slate-300 text-[#0B2E59] focus:ring-[#0066B2]"
+                    className="rounded border-slate-300 text-[#0B2E59]"
                   />
-                  <span className="text-xs text-slate-700 leading-snug">
-                    <strong className="text-[#0B2E59]">Önceki dönemle kıyasla</strong>
-                    <span className="block text-[11px] text-slate-500">
-                      {dateCol
-                        ? `"${formatIdentifier(dateCol)}" alanına göre eşit uzunluktaki önceki dönemle karşılaştırır.`
-                        : 'Aktif çalışması için Adım 3’ten Tarih Alanı seçin.'}
-                    </span>
-                  </span>
+                  <span>Önceki dönemle kıyasla</span>
                 </label>
               </div>
             )}
           </div>
 
-          {/* Adım 3: Ölçü, Kırılım ve Sıralama */}
-          <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-3.5">
-            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#0B2E59] border-b border-slate-100 pb-2.5">
-              <SlidersHorizontal size={15} className="text-[#0066B2]" />
-              <span>
-                <span className="text-[#F37021]">3.</span> Ölçü ve Kırılım Kurgusu
-              </span>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Hesaplama Türü</label>
-                <select
-                  value={aggregation}
-                  onChange={(e) => handleAggregationChange(e.target.value)}
-                  className="w-full px-3 py-2 bg-[#F8FAFC] border border-slate-300 rounded-lg text-xs font-semibold text-[#0B2E59]"
-                >
-                  <option value="COUNT">Kayıt Sayısı</option>
-                  <option value="SUM">Toplam</option>
-                  <option value="AVG">Ortalama</option>
-                  <option value="MIN">En Düşük</option>
-                  <option value="MAX">En Yüksek</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Ölçü Alanı</label>
-                <select
-                  value={metricCol}
-                  onChange={(e) => setMetricCol(e.target.value)}
-                  className="w-full px-3 py-2 bg-[#F8FAFC] border border-slate-300 rounded-lg text-xs font-medium text-slate-800"
-                >
-                  {columns.map((c) => (
-                    <option key={c.name} value={c.name}>
-                      {formatIdentifier(c.name)}
-                      {c.normalized_type === 'number' && !isIdColumn(c.name) ? ' (Sayı)' : ''}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            {showIdWarning && (
-              <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-800 flex items-start gap-2">
-                <AlertCircle size={14} className="shrink-0 mt-0.5 text-amber-600" />
-                <span>
-                  Kimlik/numara alanı üzerinde <strong>{aggregation === 'SUM' ? 'Toplam' : 'Ortalama'}</strong> seçildi. Kayıt adedi için <strong>Kayıt Sayısı</strong> kullanmanız önerilir.
-                </span>
-              </div>
-            )}
-
-            {chartType !== 'kpi' && (
-              <>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Gruplama (Kategori / Dönem)
-                  </label>
-                  <select
-                    value={dimensionCol}
-                    onChange={(e) => handleDimensionChange(e.target.value)}
-                    className="w-full px-3 py-2 bg-[#F8FAFC] border border-slate-300 rounded-lg text-xs font-medium text-slate-800"
-                  >
-                    {columns.map((c) => (
-                      <option key={c.name} value={c.name}>
-                        {formatIdentifier(c.name)}
-                      </option>
-                    ))}
-                  </select>
+          {/* 2. CANLI GRAFİK TUVALİ (DOĞRUDAN SÜRÜKLE-BIRAK DESTEKLİ) */}
+          {workspaceView !== 'data' && (
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setActiveDropZone('canvas');
+              }}
+              onDragLeave={() => activeDropZone === 'canvas' && setActiveDropZone(null)}
+              onDrop={(e) => handleDropOnZone(e, 'canvas')}
+              className={`bg-white p-5 rounded-xl border-2 transition shadow-sm relative ${
+                activeDropZone === 'canvas'
+                  ? 'border-[#F37021] bg-orange-50/20 ring-4 ring-[#F37021]/15'
+                  : 'border-slate-200 border-t-2 border-t-[#0066B2]'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 mb-4">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Eye size={16} className="text-[#0066B2] shrink-0" />
+                  <h3 className="font-bold text-[#0B2E59] truncate">
+                    {reportName.trim() || suggestedTitle || 'Canlı Rapor Önizlemesi'}
+                  </h3>
+                  {currentTable && (
+                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-600 shrink-0">
+                      Sayfa: {getTableDisplayName(currentTable)}
+                    </span>
+                  )}
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">Sıralama Ölçütü</label>
-                    <select
-                      value={sortBy}
-                      onChange={(e) => setSortBy(e.target.value)}
-                      className="w-full px-3 py-2 bg-[#F8FAFC] border border-slate-300 rounded-lg text-xs text-slate-800"
-                    >
-                      <option value="metric">Değere Göre</option>
-                      <option value="dimension">Kategori / Tarihe Göre</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">Sıralama Yönü</label>
-                    <select
-                      value={sortDir}
-                      onChange={(e) => setSortDir(e.target.value)}
-                      className="w-full px-3 py-2 bg-[#F8FAFC] border border-slate-300 rounded-lg text-xs text-slate-800"
-                    >
-                      <option value="ASC">Artan (Eskiden Yeniye / A-Z)</option>
-                      <option value="DESC">Azalan (Yüksekten Düşüğe)</option>
-                    </select>
-                  </div>
-                </div>
-              </>
-            )}
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Panel Tarih Filtresi Alanı (Opsiyonel)
-              </label>
-              <select
-                value={dateCol}
-                onChange={(e) => setDateCol(e.target.value)}
-                className="w-full px-3 py-2 bg-[#F8FAFC] border border-slate-300 rounded-lg text-xs text-slate-700"
-              >
-                <option value="">Tarih alanı bağlanmadı</option>
-                {columns.filter((c) => c.normalized_type === 'date').map((c) => (
-                  <option key={c.name} value={c.name}>
-                    {formatIdentifier(c.name)} ({TYPE_LABELS_TR[c.normalized_type]})
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          {/* Adım 4: Dinamik Filtreler */}
-          <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-3">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
-              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#0B2E59]">
-                <Filter size={15} className="text-[#0066B2]" />
-                <span>
-                  <span className="text-[#F37021]">4.</span> Veri Filtre Koşulları
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={addFilter}
-                className="text-xs font-semibold text-[#0066B2] hover:text-[#F37021] flex items-center gap-1 transition"
-              >
-                <Plus size={14} /> Koşul Ekle
-              </button>
-            </div>
-
-            {filters.length === 0 ? (
-              <p className="text-xs text-slate-400">Filtre eklenmedi; tablodaki tüm kayıtlar analiz ediliyor.</p>
-            ) : (
-              <div className="space-y-2">
-                {filters.map((f, idx) => (
-                  <div key={idx} className="flex flex-wrap items-center gap-1.5 bg-[#F8FAFC] p-2.5 rounded-lg border border-slate-200">
-                    <select
-                      value={f.column}
-                      onChange={(e) => updateFilter(idx, 'column', e.target.value)}
-                      className="px-2 py-1.5 bg-white border border-slate-300 rounded text-xs"
-                    >
-                      {columns.map((c) => (
-                        <option key={c.name} value={c.name}>{formatIdentifier(c.name)}</option>
-                      ))}
-                    </select>
-                    <select
-                      value={f.operator}
-                      onChange={(e) => updateFilter(idx, 'operator', e.target.value)}
-                      className="px-2 py-1.5 bg-white border border-slate-300 rounded text-xs font-mono"
-                    >
-                      <option value="eq">=</option>
-                      <option value="neq">!=</option>
-                      <option value="gt">&gt;</option>
-                      <option value="lt">&lt;</option>
-                      <option value="between">Aralık</option>
-                    </select>
-                    <input
-                      type="text"
-                      placeholder="Değer"
-                      value={f.value}
-                      onChange={(e) => updateFilter(idx, 'value', e.target.value)}
-                      className="w-24 px-2 py-1.5 bg-white border border-slate-300 rounded text-xs"
-                    />
-                    {f.operator === 'between' && (
-                      <input
-                        type="text"
-                        placeholder="Bitiş"
-                        value={f.value_end || ''}
-                        onChange={(e) => updateFilter(idx, 'value_end', e.target.value)}
-                        className="w-24 px-2 py-1.5 bg-white border border-slate-300 rounded text-xs"
-                      />
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => setFilters(filters.filter((_, i) => i !== idx))}
-                      className="text-slate-400 hover:text-[#C8102E] ml-auto p-1"
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Sağ Panel: Canlı Önizleme ve Kurumsal Kayıt */}
-        <div className="lg:col-span-7 space-y-5 lg:sticky lg:top-6">
-          <div className="bg-white p-6 rounded-xl border border-slate-200 border-t-2 border-t-[#0066B2] shadow-sm">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 mb-5">
-              <div className="flex items-center gap-2">
-                <Eye size={17} className="text-[#0066B2]" />
-                <h3 className="font-bold text-[#0B2E59]">
-                  {reportName.trim() || 'Canlı Rapor Önizlemesi'}
-                </h3>
-              </div>
-
-              {previewData && (
                 <div className="flex items-center gap-2 text-[11px]">
-                  <span className="px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600 font-semibold">
-                    {previewData.rows?.length || 0} Kayıt
+                  {previewLoading && (
+                    <span className="flex items-center gap-1 text-[#0066B2] font-semibold">
+                      <Loader2 size={12} className="animate-spin" /> Hesaplanıyor...
+                    </span>
+                  )}
+                  {previewData && (
+                    <>
+                      <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-semibold">
+                        {previewData.rows?.length || 0} Kayıt
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
+                        {previewData.cached ? 'Önbellek' : 'Canlı'}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {activeDropZone === 'canvas' && (
+                <div className="mb-3 p-3 rounded-lg bg-orange-50 border border-dashed border-[#F37021] text-center text-xs font-bold text-[#C2410C]">
+                  Bırakın: Sayısal sütunlar Ölçü (Y), metin/tarih sütunları Kategori (X) olarak eklenir
+                </div>
+              )}
+
+              {schemaWarning && (
+                <div className="mb-4 p-3 bg-amber-50 text-amber-900 rounded-lg text-xs font-medium border border-amber-200 flex items-start gap-2">
+                  <AlertCircle size={15} className="shrink-0 mt-0.5 text-amber-600" />
+                  <span>{schemaWarning}</span>
+                </div>
+              )}
+
+              {previewError ? (
+                <div className="p-4 bg-red-50 text-[#C8102E] rounded-lg text-xs font-medium border border-red-200 flex items-center gap-2">
+                  <AlertCircle size={15} /> {previewError}
+                </div>
+              ) : (
+                <ChartRenderer chartType={chartType} data={previewData} />
+              )}
+            </div>
+          )}
+
+          {/* 3. CANLI EXCEL / HAM VERİ TABLOSU (BAŞLIKTAN SÜRÜKLE-BIRAK DESTEKLİ) */}
+          {workspaceView !== 'chart' && (
+            <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+              <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <FileSpreadsheet size={15} className="text-emerald-600" />
+                  <span className="text-xs font-bold text-[#0B2E59]">
+                    Kaynak Veri Önizleme: {getTableDisplayName(currentTable)}
                   </span>
-                  <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
-                    {previewData.cached ? 'Hızlı Önbellek' : 'Güncel Veri'}
-                  </span>
+                  {rawPreview && (
+                    <span className="text-[11px] text-slate-500">
+                      (İlk {rawPreview.rows?.length || 0} / Toplam {rawPreview.total_count} satır)
+                    </span>
+                  )}
+                </div>
+                <span className="text-[10px] font-semibold text-[#0066B2] bg-sky-50 border border-sky-200 px-2 py-0.5 rounded-full">
+                  Sütun başlıklarını tutup yukarıdaki grafik/raflara sürükleyebilirsiniz
+                </span>
+              </div>
+
+              {rawPreviewLoading ? (
+                <div className="p-8 text-center text-xs text-slate-400 flex items-center justify-center gap-2">
+                  <Loader2 size={14} className="animate-spin" /> Veri sayfası yükleniyor...
+                </div>
+              ) : rawPreviewError ? (
+                <div className="p-4 m-3 bg-red-50 text-[#C8102E] rounded-lg text-xs font-medium border border-red-200 flex items-center gap-2">
+                  <AlertCircle size={15} /> {rawPreviewError}
+                </div>
+              ) : !rawPreview || !rawPreview.rows?.length ? (
+                <div className="p-6 text-center text-xs text-slate-400">
+                  Önizlenecek veri bulunamadı.
+                </div>
+              ) : (
+                <div className="overflow-x-auto max-h-72">
+                  <table className="w-full text-left text-[11px] border-collapse">
+                    <thead className="bg-slate-100/90 text-slate-700 sticky top-0 z-10 border-b border-slate-200">
+                      <tr>
+                        <th className="px-2.5 py-2 font-mono text-slate-400 w-9">#</th>
+                        {rawPreview.columns.map((col) => {
+                          const tMeta = TYPE_META[col.normalized_type] || TYPE_META.text;
+                          const TypeIcon = tMeta.icon;
+                          const roles = getFieldRoles(currentTable?.full_name, col.name);
+                          return (
+                            <th
+                              key={col.name}
+                              draggable
+                              onDragStart={(e) => handleFieldDragStart(e, currentTable, col)}
+                              onDragEnd={handleFieldDragEnd}
+                              onDoubleClick={() => handleQuickAddField(currentTable, col)}
+                              title="Rapora eklemek için sürükleyin veya çift tıklayın"
+                              className="px-3 py-2 font-bold whitespace-nowrap cursor-grab active:cursor-grabbing hover:bg-sky-100/70 transition border-r border-slate-200/70 select-none"
+                            >
+                              <div className="flex items-center gap-1.5">
+                                <GripVertical size={11} className="text-slate-400 shrink-0" />
+                                <TypeIcon size={11} className="text-[#0066B2] shrink-0" />
+                                <span className="text-[#0B2E59]">{formatIdentifier(col.name)}</span>
+                                {roles.map((r) => (
+                                  <span
+                                    key={r.label}
+                                    className={`text-[9px] font-extrabold px-1 rounded ${r.cls}`}
+                                  >
+                                    {r.label}
+                                  </span>
+                                ))}
+                              </div>
+                            </th>
+                          );
+                        })}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {rawPreview.rows.map((row, rIdx) => (
+                        <tr key={rIdx} className="hover:bg-sky-50/40">
+                          <td className="px-2.5 py-1.5 font-mono text-slate-400">{rIdx + 1}</td>
+                          {rawPreview.columns.map((col) => (
+                            <td
+                              key={col.name}
+                              className="px-3 py-1.5 whitespace-nowrap max-w-[220px] truncate text-slate-700 border-r border-slate-100"
+                            >
+                              {row[col.name] === null || row[col.name] === undefined ? (
+                                <span className="text-slate-300 italic">—</span>
+                              ) : (
+                                String(row[col.name])
+                              )}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               )}
             </div>
+          )}
 
-            {schemaWarning && (
-              <div className="mb-4 p-3 bg-amber-50 text-amber-900 rounded-lg text-xs font-medium border border-amber-200 flex items-start gap-2">
-                <AlertCircle size={16} className="shrink-0 mt-0.5 text-amber-600" />
-                <span>{schemaWarning} Lütfen doğru veri kaynağını ve ölçü alanını seçip kaydedin.</span>
-              </div>
-            )}
-
-            {previewError ? (
-              <div className="p-4 bg-red-50 text-[#C8102E] rounded-lg text-xs font-medium border border-red-200 flex items-center gap-2">
-                <AlertCircle size={16} /> {previewError}
-              </div>
-            ) : (
-              <ChartRenderer chartType={chartType} data={previewData} />
-            )}
-          </div>
-
-          {/* Kaydet / Güncelle Kartı */}
-          <div className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm space-y-4">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
+          {/* 4. RAPORU KAYDET / GÜNCELLE KARTI */}
+          <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
               <h4 className="font-bold text-[#0B2E59] text-sm flex items-center gap-2">
                 <span className="w-2 h-2 rounded-full bg-[#F37021]" />
                 <span>
@@ -1026,25 +1832,36 @@ export default function ReportBuilder() {
                     : 'Raporu Kurumsal Kütüphaneye Kaydet'}
                 </span>
               </h4>
-              {editingReportId && (
-                <button
-                  type="button"
-                  onClick={resetBuilderToNew}
-                  className="text-xs font-semibold text-slate-500 hover:text-[#C8102E]"
-                >
-                  Düzenlemeyi İptal Et
-                </button>
-              )}
+              <div className="flex items-center gap-2">
+                {suggestedTitle && reportName !== suggestedTitle && (
+                  <button
+                    type="button"
+                    onClick={() => setReportName(suggestedTitle)}
+                    className="text-[11px] font-semibold text-[#0066B2] hover:text-[#F37021] flex items-center gap-1"
+                  >
+                    <Wand2 size={12} /> Başlık Öner: &ldquo;{suggestedTitle}&rdquo;
+                  </button>
+                )}
+                {editingReportId && (
+                  <button
+                    type="button"
+                    onClick={resetBuilderToNew}
+                    className="text-xs font-semibold text-slate-500 hover:text-[#C8102E] flex items-center gap-1"
+                  >
+                    <RotateCcw size={12} /> İptal
+                  </button>
+                )}
+              </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 items-end">
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Rapor Başlığı *
                 </label>
                 <input
                   type="text"
-                  placeholder="Örn: Aylık ALO 153 Başvuru Sayısı"
+                  placeholder={suggestedTitle || 'Örn: İlçe Bazlı Toplam Yatırım Tutarı'}
                   value={reportName}
                   onChange={(e) => setReportName(e.target.value)}
                   className="w-full px-3 py-2 text-sm bg-[#F8FAFC] border border-slate-300 rounded-lg focus:ring-2 focus:ring-[#0066B2]/25 focus:border-[#0066B2] outline-none"
@@ -1058,27 +1875,29 @@ export default function ReportBuilder() {
               />
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 items-end">
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Panele Ekle (Opsiyonel)
                 </label>
                 <select
                   value={targetDashboardId}
                   onChange={(e) => setTargetDashboardId(e.target.value)}
-                  className="w-full px-3 py-2 text-sm bg-[#F8FAFC] border border-slate-300 rounded-lg text-slate-700 focus:ring-2 focus:ring-[#0066B2]/25 focus:border-[#0066B2] outline-none"
+                  className="w-full px-3 py-2 text-sm bg-[#F8FAFC] border border-slate-300 rounded-lg text-slate-700"
                 >
                   <option value="">
                     {editingReportId ? 'Panel yerleşimini değiştirme' : 'Yalnızca kütüphaneye kaydet'}
                   </option>
                   {dashboards.map((d) => (
-                    <option key={d.id} value={d.id}>{d.title}</option>
+                    <option key={d.id} value={d.id}>
+                      {d.title}
+                    </option>
                   ))}
                 </select>
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Açıklama / Metodoloji Notu
                 </label>
                 <input
@@ -1086,7 +1905,7 @@ export default function ReportBuilder() {
                   placeholder="Raporun kapsamı ve veri güncelleme periyodu..."
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
-                  className="w-full px-3 py-2 text-sm bg-[#F8FAFC] border border-slate-300 rounded-lg focus:ring-2 focus:ring-[#0066B2]/25 focus:border-[#0066B2] outline-none"
+                  className="w-full px-3 py-2 text-sm bg-[#F8FAFC] border border-slate-300 rounded-lg"
                 />
               </div>
             </div>
@@ -1099,28 +1918,23 @@ export default function ReportBuilder() {
                     : 'bg-emerald-50 text-emerald-800 border-emerald-200'
                 }`}
               >
-                {saveStatus.type === 'error' ? <AlertCircle size={15} /> : <CheckCircle2 size={15} />}
+                {saveStatus.type === 'error' ? (
+                  <AlertCircle size={15} />
+                ) : (
+                  <CheckCircle2 size={15} />
+                )}
                 <span>{saveStatus.text}</span>
               </div>
             )}
 
-            <div className="flex flex-wrap justify-end gap-2 pt-1">
-              {editingReportId && (
-                <button
-                  type="button"
-                  onClick={resetBuilderToNew}
-                  className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-sm font-semibold transition"
-                >
-                  Vazgeç
-                </button>
-              )}
+            <div className="flex flex-wrap justify-end gap-2">
               <button
                 type="button"
                 disabled={saving}
                 onClick={() => handleSaveReport(false)}
                 className="px-5 py-2.5 bg-[#0B2E59] hover:bg-[#0066B2] text-white rounded-lg text-sm font-semibold flex items-center gap-2 shadow-sm transition disabled:opacity-50"
               >
-                <Save size={16} />
+                <Save size={15} />
                 <span>
                   {saving
                     ? 'Kaydediliyor...'
@@ -1136,7 +1950,7 @@ export default function ReportBuilder() {
                   onClick={() => handleSaveReport(true)}
                   className="px-5 py-2.5 bg-[#F37021] hover:bg-[#d95f16] text-white rounded-lg text-sm font-semibold flex items-center gap-2 shadow-sm transition disabled:opacity-50"
                 >
-                  <CheckCircle2 size={16} />
+                  <CheckCircle2 size={15} />
                   <span>Kaydet ve Panele Dön</span>
                 </button>
               )}
@@ -1145,7 +1959,7 @@ export default function ReportBuilder() {
         </div>
       </div>
 
-      {/* KAYITLI RAPOR KÜTÜPHANESİ (LİSTELEME, DÜZENLEME, SİLME) */}
+      {/* KAYITLI RAPOR KÜTÜPHANESİ */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
         <div className="p-5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
@@ -1187,7 +2001,7 @@ export default function ReportBuilder() {
               {filteredReports.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="px-5 py-8 text-center text-slate-400">
-                    Kayıtlı rapor bulunamadı. Yukarıdaki tasarımcıdan ilk raporunuzu oluşturun.
+                    Kayıtlı rapor bulunamadı. Yukarıdaki stüdyodan ilk raporunuzu oluşturun.
                   </td>
                 </tr>
               ) : (
