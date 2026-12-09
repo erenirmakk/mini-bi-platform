@@ -11,16 +11,12 @@ class Settings(BaseSettings):
     FERNET_KEY: str
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 480
 
-    # Ortam ve Güvenlik Bayrakları
-    APP_ENV: str = "production"  # "development" | "production"
-    ENABLE_DEMO_SEED: bool = False
-    ALLOW_PUBLIC_REGISTRATION: bool = False
-    CORS_ORIGINS: str = ""  # Virgülle ayrılmış izinli adresler (örn: https://bi.samsun.bel.tr)
-
-    # Üretim ortamı ilk yönetici kurulumu (Opsiyonel)
+    APP_ENV: str = "development"
+    ENABLE_DEMO_SEED: bool = True
+    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
     INITIAL_ADMIN_EMAIL: Optional[str] = None
     INITIAL_ADMIN_PASSWORD: Optional[str] = None
-    INITIAL_ADMIN_NAME: str = "Sistem Yöneticisi (Bilgi İşlem)"
+    INITIAL_ADMIN_NAME: str = "Sistem Yöneticisi"
 
     class Config:
         env_file = ".env"

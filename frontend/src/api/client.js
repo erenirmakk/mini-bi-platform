@@ -26,4 +26,25 @@ api.interceptors.response.use(
   }
 );
 
+export const enterpriseApi = {
+  // Oturum & Profil
+  getMe: () => api.get('/api/auth/me').then((r) => r.data),
+  logout: () => api.post('/api/auth/logout').then((r) => r.data),
+
+  // Daire Başkanlığı / Birim Yönetimi
+  listDepartments: () => api.get('/api/auth/departments').then((r) => r.data),
+  createDepartment: (payload) => api.post('/api/auth/departments', payload).then((r) => r.data),
+  updateDepartment: (id, payload) => api.put(`/api/auth/departments/${id}`, payload).then((r) => r.data),
+  deleteDepartment: (id) => api.delete(`/api/auth/departments/${id}`),
+
+  // Kullanıcı & Yetki Yönetimi (Admin)
+  listUsers: () => api.get('/api/auth/users').then((r) => r.data),
+  createUser: (payload) => api.post('/api/auth/users', payload).then((r) => r.data),
+  updateUser: (id, payload) => api.put(`/api/auth/users/${id}`, payload).then((r) => r.data),
+  deleteUser: (id) => api.delete(`/api/auth/users/${id}`),
+
+  // Denetim İzi (Audit Logs - Admin)
+  listAuditLogs: (params = {}) => api.get('/api/auth/audit-logs', { params }).then((r) => r.data),
+};
+
 export default api;

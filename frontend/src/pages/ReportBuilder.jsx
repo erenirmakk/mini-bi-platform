@@ -1,23 +1,32 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
+  ArrowLeft,
   BarChart3,
+  Building2,
   CheckCircle2,
   Database,
+  Edit3,
   Eye,
   Filter,
+  FolderOpen,
   Hash,
   LineChart,
   PieChart,
   Plus,
   Save,
+  Search,
   SlidersHorizontal,
   Table2,
   Target,
   Trash2,
+  X,
 } from 'lucide-react';
 import api from '../api/client';
+import { useAuth } from '../context/AuthContext';
 import ChartRenderer from '../components/ChartRenderer';
+import DepartmentScopeSelect from '../components/DepartmentScopeSelect';
 
 const CHART_TYPES = [
   { id: 'bar', label: 'Çubuk', icon: BarChart3 },
@@ -26,6 +35,14 @@ const CHART_TYPES = [
   { id: 'table', label: 'Tablo', icon: Table2 },
   { id: 'kpi', label: 'KPI Kartı', icon: Hash },
 ];
+
+const CHART_LABELS = {
+  bar: 'Çubuk Grafik',
+  line: 'Çizgi Grafik',
+  pie: 'Pasta Grafik',
+  table: 'Veri Tablosu',
+  kpi: 'KPI Kartı',
+};
 
 const TURKISH_WORD_MAP = {
   id: 'Kayıt No',
@@ -96,15 +113,30 @@ const formatIdentifier = (raw) => {
 };
 
 export default function ReportBuilder() {
+  const { user, getDepartmentName, getDepartmentPath } = useAuth();
+  const isAdmin = user?.role === 'admin';
+  const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
+  const returnDashboardId = searchParams.get('returnDashboardId');
+  const autoLoadedEditIdRef = useRef(null);
+
   const [datasources, setDatasources] = useState([]);
   const [dashboards, setDashboards] = useState([]);
+  const [savedReports, setSavedReports] = useState([]);
+  const [reportSearch, setReportSearch] = useState('');
+
   const [selectedDsId, setSelectedDsId] = useState('');
   const [tables, setTables] = useState([]);
   const [selectedTableKey, setSelectedTableKey] = useState('');
 
+  // Düzenleme modu durumu
+  const [editingReportId, setEditingReportId] = useState(null);
+  const pendingEditConfigRef = useRef(null);
+
   // Sorgu ve görsel ayarları
   const [reportName, setReportName] = useState('');
   const [description, setDescription] = useState('');
+  const [departmentId, setDepartmentId] = useState(user?.department_id ?? null);
   const [targetDashboardId, setTargetDashboardId] = useState('');
   const [chartType, setChartType] = useState('bar');
   const [metricCol, setMetricCol] = useState('');
@@ -127,12 +159,20 @@ export default function ReportBuilder() {
   const [saveStatus, setSaveStatus] = useState({ type: '', text: '' });
   const [saving, setSaving] = useState(false);
 
+  const fetchSavedReports = async () => {
+    try {
+      const { data } = await api.get('/api/reports');
+      setSavedReports(Array.isArray(data) ? data : []);
+    } catch {
+      setSavedReports([]);
+    }
+  };
+
   // Seçilen tabloya göre istatistiksel olarak anlamlı varsayılanları uygula
   const applySmartDefaults = (tbl) => {
     if (!tbl || !tbl.columns?.length) return;
     const cols = tbl.columns;
 
-    // ID olmayan gerçek sayısal ölçü sütununu önceliklendir
     const meaningfulNumCol = cols.find(
       (c) => c.normalized_type === 'number' && !isIdColumn(c.name)
     );
@@ -146,7 +186,6 @@ export default function ReportBuilder() {
       setMetricCol(fallbackCol.name);
     }
 
-    // Boyut sütunu (dönem / metin) ve uygun sıralama yönü
     const dimCol =
       cols.find((c) => c.normalized_type === 'text' && !isIdColumn(c.name)) ||
       cols.find((c) => c.normalized_type === 'date') ||
@@ -166,13 +205,85 @@ export default function ReportBuilder() {
     setFilters([]);
   };
 
+  // Kayıtlı raporun query_config ayarlarını forma yükle
+  const hydrateFromQueryConfig = (cfg, loadedTables) => {
+    if (!cfg) return;
+    const matchedTbl =
+      loadedTables.find(
+        (t) => t.schema_name === cfg.schema_name && t.table_name === cfg.table_name
+      ) || loadedTables[0];
+
+    const colNames = new Set((matchedTbl?.columns || []).map((c) => c.name));
+
+    if (matchedTbl) {
+      setSelectedTableKey(matchedTbl.full_name);
+    }
+
+    if (cfg.metric_column && colNames.has(cfg.metric_column)) {
+      setMetricCol(cfg.metric_column);
+      setAggregation(cfg.aggregation || 'COUNT');
+    } else if (matchedTbl) {
+      applySmartDefaults(matchedTbl);
+    }
+
+    setDimensionCol(
+      cfg.dimension_column && colNames.has(cfg.dimension_column) ? cfg.dimension_column : ''
+    );
+    setDateCol(cfg.date_column && colNames.has(cfg.date_column) ? cfg.date_column : '');
+    setSortBy(cfg.sort_by || 'metric');
+    setSortDir(cfg.sort_dir || 'DESC');
+    setFilters(
+      Array.isArray(cfg.filters)
+        ? cfg.filters
+            .filter((f) => colNames.has(f.column))
+            .map((f) => ({
+              column: f.column,
+              operator: f.operator,
+              value: f.value ?? '',
+              value_end: f.value_end ?? '',
+            }))
+        : []
+    );
+    setKpiTarget(
+      cfg.kpi_target !== null && cfg.kpi_target !== undefined ? String(cfg.kpi_target) : ''
+    );
+    setKpiUnit(cfg.kpi_unit || '');
+    setKpiDirection(cfg.kpi_direction || 'higher_is_better');
+    setKpiComparePeriod(Boolean(cfg.kpi_compare_period));
+  };
+
   useEffect(() => {
-    api.get('/api/datasources').then(({ data }) => {
-      setDatasources(data);
-      if (data.length > 0) setSelectedDsId(String(data[0].id));
-    });
-    api.get('/api/dashboards').then(({ data }) => {
-      setDashboards(data);
+    const editIdParam = searchParams.get('editReportId');
+
+    Promise.all([
+      api.get('/api/datasources'),
+      api.get('/api/dashboards'),
+      api.get('/api/reports'),
+    ]).then(([dsRes, dashRes, repRes]) => {
+      const dsList = dsRes.data || [];
+      const repList = Array.isArray(repRes.data) ? repRes.data : [];
+      setDatasources(dsList);
+      setDashboards(dashRes.data || []);
+      setSavedReports(repList);
+
+      if (editIdParam && autoLoadedEditIdRef.current !== editIdParam) {
+        const targetRep = repList.find((r) => String(r.id) === String(editIdParam));
+        if (targetRep) {
+          autoLoadedEditIdRef.current = editIdParam;
+          setEditingReportId(targetRep.id);
+          setReportName(targetRep.name || '');
+          setDescription(targetRep.description || '');
+          setDepartmentId(targetRep.department_id ?? null);
+          setChartType(targetRep.chart_type || 'bar');
+          pendingEditConfigRef.current = targetRep.query_config;
+          setSelectedDsId(String(targetRep.datasource_id));
+          return;
+        }
+      }
+
+      if (dsList.length > 0) {
+        setSelectedDsId(String(dsList[0].id));
+      }
     });
   }, []);
 
@@ -180,6 +291,12 @@ export default function ReportBuilder() {
     if (!selectedDsId) return;
     api.get(`/api/datasources/${selectedDsId}/schema`).then(({ data }) => {
       setTables(data);
+      if (pendingEditConfigRef.current) {
+        const cfg = pendingEditConfigRef.current;
+        pendingEditConfigRef.current = null;
+        hydrateFromQueryConfig(cfg, data);
+        return;
+      }
       if (data.length > 0) {
         const firstTbl = data[0];
         setSelectedTableKey(firstTbl.full_name);
@@ -213,7 +330,6 @@ export default function ReportBuilder() {
 
   const handleAggregationChange = (nextAgg) => {
     setAggregation(nextAgg);
-    // Sayısal işlem seçildiğinde seçili sütun sayısal değilse veya ID ise uygun sayısal sütuna geç
     if (nextAgg !== 'COUNT') {
       const currentCol = columns.find((c) => c.name === metricCol);
       if (!currentCol || currentCol.normalized_type !== 'number' || isIdColumn(currentCol.name)) {
@@ -296,7 +412,67 @@ export default function ReportBuilder() {
     setFilters(next);
   };
 
-  const handleSaveReport = async () => {
+  const resetBuilderToNew = () => {
+    setEditingReportId(null);
+    setReportName('');
+    setDescription('');
+    setDepartmentId(user?.department_id ?? null);
+    setTargetDashboardId('');
+    setChartType('bar');
+    setKpiTarget('');
+    setKpiUnit('');
+    setKpiDirection('higher_is_better');
+    setKpiComparePeriod(false);
+    setSaveStatus({ type: '', text: '' });
+    if (searchParams.get('editReportId')) {
+      const next = new URLSearchParams(searchParams);
+      next.delete('editReportId');
+      setSearchParams(next);
+    }
+    if (currentTable) {
+      applySmartDefaults(currentTable);
+    }
+  };
+
+  const handleEditReport = (rep) => {
+    setSaveStatus({ type: '', text: '' });
+    setEditingReportId(rep.id);
+    setReportName(rep.name || '');
+    setDescription(rep.description || '');
+    setDepartmentId(rep.department_id ?? null);
+    setTargetDashboardId('');
+    setChartType(rep.chart_type || 'bar');
+
+    const targetDsStr = String(rep.datasource_id);
+    if (targetDsStr === String(selectedDsId) && tables.length > 0) {
+      hydrateFromQueryConfig(rep.query_config, tables);
+    } else {
+      pendingEditConfigRef.current = rep.query_config;
+      setSelectedDsId(targetDsStr);
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleDeleteReport = async (rep) => {
+    if (!window.confirm(`"${rep.name}" raporunu kalıcı olarak silmek istediğinize emin misiniz?`)) {
+      return;
+    }
+    try {
+      await api.delete(`/api/reports/${rep.id}`);
+      if (editingReportId === rep.id) {
+        resetBuilderToNew();
+      }
+      await fetchSavedReports();
+      setSaveStatus({ type: 'success', text: `"${rep.name}" raporu silindi.` });
+    } catch (err) {
+      setSaveStatus({
+        type: 'error',
+        text: err.response?.data?.detail || 'Rapor silinemedi.',
+      });
+    }
+  };
+
+  const handleSaveReport = async (returnAfterSave = false) => {
     if (!reportName.trim()) {
       setSaveStatus({ type: 'error', text: 'Lütfen rapora kurumsal bir ad verin.' });
       return;
@@ -304,33 +480,53 @@ export default function ReportBuilder() {
     setSaving(true);
     setSaveStatus({ type: '', text: '' });
     try {
-      const { data: createdReport } = await api.post('/api/reports', {
-        name: reportName,
-        description,
+      const payload = {
+        name: reportName.trim(),
+        description: description.trim() || null,
+        department_id: departmentId,
         datasource_id: Number(selectedDsId),
         chart_type: chartType,
         query_config: buildQueryConfig(),
-      });
+      };
 
-      if (targetDashboardId && createdReport?.id) {
+      let savedReport;
+      if (editingReportId) {
+        const { data } = await api.put(`/api/reports/${editingReportId}`, payload);
+        savedReport = data;
+      } else {
+        const { data } = await api.post('/api/reports', payload);
+        savedReport = data;
+      }
+
+      if (targetDashboardId && savedReport?.id) {
         const defaultPosition =
           chartType === 'kpi'
             ? { x: 0, y: 99, w: 4, h: 2 }
             : { x: 0, y: 99, w: 6, h: 4 };
 
         await api.post(`/api/dashboards/${targetDashboardId}/widgets`, {
-          report_id: createdReport.id,
+          report_id: savedReport.id,
           position: defaultPosition,
         });
         setSaveStatus({
           type: 'success',
-          text: 'Rapor kaydedildi ve seçili Daire Başkanlığı paneline eklendi.',
+          text: editingReportId
+            ? 'Rapor güncellendi ve seçili panele eklendi.'
+            : 'Rapor kaydedildi ve seçili Daire Başkanlığı paneline eklendi.',
         });
       } else {
         setSaveStatus({
           type: 'success',
-          text: 'Rapor kaydedildi. Yönetim Paneli ekranından dilediğiniz panele ekleyebilirsiniz.',
+          text: editingReportId
+            ? 'Rapor değişiklikleri başarıyla kaydedildi.'
+            : 'Rapor kaydedildi. Yönetim Paneli ekranından dilediğiniz panele ekleyebilirsiniz.',
         });
+      }
+
+      await fetchSavedReports();
+
+      if (returnAfterSave && returnDashboardId) {
+        navigate(`/dashboards/${returnDashboardId}`);
       }
     } catch (err) {
       setSaveStatus({ type: 'error', text: err.response?.data?.detail || 'Kayıt başarısız.' });
@@ -341,31 +537,70 @@ export default function ReportBuilder() {
 
   const showIdWarning = aggregation !== 'COUNT' && isIdColumn(metricCol);
 
+  const filteredReports = reportSearch.trim()
+    ? savedReports.filter((r) =>
+        `${r.name} ${r.description || ''} ${getDepartmentName(r.department_id)}`
+          .toLocaleLowerCase('tr-TR')
+          .includes(reportSearch.toLocaleLowerCase('tr-TR'))
+      )
+    : savedReports;
+
   return (
-    <div className="space-y-5">
+    <div className="space-y-6">
       {/* Üst Kurumsal Başlık */}
       <div className="bg-white p-5 rounded-xl border border-slate-200 border-l-4 border-l-[#0B2E59] shadow-sm flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-xl font-extrabold text-[#0B2E59] tracking-tight">
-            Kurumsal Rapor ve Analiz Tasarımcısı
-          </h2>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 className="text-xl font-extrabold text-[#0B2E59] tracking-tight">
+              Kurumsal Rapor ve Analiz Tasarımcısı
+            </h2>
+            {editingReportId && (
+              <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-orange-50 text-[#C2410C] border border-orange-200">
+                Düzenleme Modu (Rapor #{editingReportId})
+              </span>
+            )}
+          </div>
           <p className="text-xs text-slate-500 mt-0.5">
-            Veri kaynağını ve görsel tipini seçin, ölçü ve kırılımları belirleyerek anlık rapor oluşturun.
+            Veri kaynağını ve görsel tipini seçin, ölçü ve kırılımları belirleyerek birim kapsamlı rapor oluşturun veya mevcut raporları güncelleyin.
           </p>
         </div>
-        <div className="text-xs bg-sky-50 text-[#0B2E59] border border-sky-200 px-3 py-1.5 rounded-lg font-semibold">
-          Canlı Önizleme Aktif
+
+        <div className="flex flex-wrap items-center gap-2">
+          {returnDashboardId && (
+            <button
+              type="button"
+              onClick={() => navigate(`/dashboards/${returnDashboardId}`)}
+              className="text-xs bg-[#0B2E59] hover:bg-[#0066B2] text-white px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 transition"
+            >
+              <ArrowLeft size={14} /> Panele Dön
+            </button>
+          )}
+          {editingReportId && (
+            <button
+              type="button"
+              onClick={resetBuilderToNew}
+              className="text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 transition"
+            >
+              <X size={14} /> Yeni Rapor Moduna Dön
+            </button>
+          )}
+          <div className="text-xs bg-sky-50 text-[#0B2E59] border border-sky-200 px-3 py-1.5 rounded-lg font-semibold flex items-center gap-2">
+            <span className="w-2 h-2 rounded-full bg-[#F37021] animate-pulse" />
+            <span>Canlı Önizleme Aktif</span>
+          </div>
         </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Sol Panel: 4 Adımlı Tasarımcı */}
         <div className="lg:col-span-5 space-y-4">
-          {/* Adım 1: Veri Kaynağı ve Tablo (Geniş, kesilmeyen yerleşim) */}
+          {/* Adım 1: Veri Kaynağı ve Tablo */}
           <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-3.5">
             <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#0B2E59] border-b border-slate-100 pb-2.5">
               <Database size={15} className="text-[#0066B2]" />
-              <span>1. Veri Kaynağı ve Tablo Seçimi</span>
+              <span>
+                <span className="text-[#F37021]">1.</span> Veri Kaynağı ve Tablo Seçimi
+              </span>
             </div>
 
             <div className="space-y-3">
@@ -377,7 +612,9 @@ export default function ReportBuilder() {
                   className="w-full px-3 py-2 bg-[#F8FAFC] border border-slate-300 rounded-lg text-xs font-medium text-slate-800 focus:ring-2 focus:ring-[#0066B2]/25 focus:border-[#0066B2] outline-none"
                 >
                   {datasources.map((ds) => (
-                    <option key={ds.id} value={ds.id}>{ds.name}</option>
+                    <option key={ds.id} value={ds.id}>
+                      {ds.name} ({getDepartmentName(ds.department_id)})
+                    </option>
                   ))}
                 </select>
               </div>
@@ -399,10 +636,10 @@ export default function ReportBuilder() {
             </div>
           </div>
 
-          {/* Adım 2: Görselleştirme Tipi (İlk bakışta görünür) */}
+          {/* Adım 2: Görselleştirme Tipi */}
           <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-3.5">
             <label className="block text-xs font-bold uppercase tracking-wider text-[#0B2E59] border-b border-slate-100 pb-2.5">
-              2. Görselleştirme Tipi
+              <span className="text-[#F37021]">2.</span> Görselleştirme Tipi
             </label>
             <div className="grid grid-cols-5 gap-2 text-xs">
               {CHART_TYPES.map((v) => {
@@ -415,23 +652,22 @@ export default function ReportBuilder() {
                     onClick={() => setChartType(v.id)}
                     className={`py-2.5 px-1 rounded-xl font-semibold border flex flex-col items-center gap-1.5 transition ${
                       active
-                        ? 'bg-[#0B2E59] text-white border-[#0B2E59] shadow-sm'
+                        ? 'bg-[#0B2E59] text-white border-[#0B2E59] border-b-2 border-b-[#F37021] shadow-sm'
                         : 'bg-[#F8FAFC] text-slate-600 border-slate-200 hover:border-[#0066B2] hover:text-[#0B2E59]'
                     }`}
                   >
-                    <IconComp size={16} />
+                    <IconComp size={16} className={active ? 'text-[#FFB380]' : ''} />
                     <span className="text-[11px]">{v.label}</span>
                   </button>
                 );
               })}
             </div>
 
-            {/* KPI Hedef ve Dönem Kıyaslama Ayarları */}
             {chartType === 'kpi' && (
               <div className="mt-2 pt-3 space-y-3 bg-sky-50/60 p-3.5 rounded-xl border border-sky-100">
                 <div className="flex items-center gap-1.5 text-xs font-bold text-[#0B2E59]">
-                  <Target size={14} className="text-[#0066B2]" />
-                  <span>KPI Hedef & Dönem Kıyaslama</span>
+                  <Target size={14} className="text-[#F37021]" />
+                  <span>KPI Hedef &amp; Dönem Kıyaslama</span>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2.5">
@@ -500,7 +736,9 @@ export default function ReportBuilder() {
           <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-3.5">
             <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#0B2E59] border-b border-slate-100 pb-2.5">
               <SlidersHorizontal size={15} className="text-[#0066B2]" />
-              <span>3. Ölçü ve Kırılım Kurgusu</span>
+              <span>
+                <span className="text-[#F37021]">3.</span> Ölçü ve Kırılım Kurgusu
+              </span>
             </div>
 
             <div className="grid grid-cols-2 gap-3">
@@ -564,7 +802,6 @@ export default function ReportBuilder() {
                   </select>
                 </div>
 
-                {/* Sıralama kutuları tam genişlikte, metin kesilmez */}
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">Sıralama Ölçütü</label>
@@ -617,12 +854,14 @@ export default function ReportBuilder() {
             <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
               <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#0B2E59]">
                 <Filter size={15} className="text-[#0066B2]" />
-                <span>4. Veri Filtre Koşulları</span>
+                <span>
+                  <span className="text-[#F37021]">4.</span> Veri Filtre Koşulları
+                </span>
               </div>
               <button
                 type="button"
                 onClick={addFilter}
-                className="text-xs font-semibold text-[#0066B2] hover:text-[#0B2E59] flex items-center gap-1"
+                className="text-xs font-semibold text-[#0066B2] hover:text-[#F37021] flex items-center gap-1 transition"
               >
                 <Plus size={14} /> Koşul Ekle
               </button>
@@ -716,11 +955,27 @@ export default function ReportBuilder() {
             )}
           </div>
 
-          {/* Kaydet ve Panele Bağla Kartı (Hizalı ve kesilmeyen etiketler) */}
+          {/* Kaydet / Güncelle Kartı */}
           <div className="bg-white p-6 rounded-xl border border-slate-200 shadow-sm space-y-4">
-            <h4 className="font-bold text-[#0B2E59] text-sm border-b border-slate-100 pb-2.5">
-              Raporu Kurumsal Kütüphaneye Kaydet
-            </h4>
+            <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
+              <h4 className="font-bold text-[#0B2E59] text-sm flex items-center gap-2">
+                <span className="w-2 h-2 rounded-full bg-[#F37021]" />
+                <span>
+                  {editingReportId
+                    ? 'Mevcut Raporu Güncelle'
+                    : 'Raporu Kurumsal Kütüphaneye Kaydet'}
+                </span>
+              </h4>
+              {editingReportId && (
+                <button
+                  type="button"
+                  onClick={resetBuilderToNew}
+                  className="text-xs font-semibold text-slate-500 hover:text-[#C8102E]"
+                >
+                  Düzenlemeyi İptal Et
+                </button>
+              )}
+            </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
               <div>
@@ -736,6 +991,14 @@ export default function ReportBuilder() {
                 />
               </div>
 
+              <DepartmentScopeSelect
+                value={departmentId}
+                onChange={setDepartmentId}
+                label="Birim Kapsamı (Erişim Yetkisi)"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                   Panele Ekle (Opsiyonel)
@@ -745,25 +1008,27 @@ export default function ReportBuilder() {
                   onChange={(e) => setTargetDashboardId(e.target.value)}
                   className="w-full px-3 py-2 text-sm bg-[#F8FAFC] border border-slate-300 rounded-lg text-slate-700 focus:ring-2 focus:ring-[#0066B2]/25 focus:border-[#0066B2] outline-none"
                 >
-                  <option value="">Yalnızca kütüphaneye kaydet</option>
+                  <option value="">
+                    {editingReportId ? 'Panel yerleşimini değiştirme' : 'Yalnızca kütüphaneye kaydet'}
+                  </option>
                   {dashboards.map((d) => (
                     <option key={d.id} value={d.id}>{d.title}</option>
                   ))}
                 </select>
               </div>
-            </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Açıklama / Metodoloji Notu
-              </label>
-              <input
-                type="text"
-                placeholder="Raporun kapsamı ve veri güncelleme periyodu..."
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                className="w-full px-3 py-2 text-sm bg-[#F8FAFC] border border-slate-300 rounded-lg focus:ring-2 focus:ring-[#0066B2]/25 focus:border-[#0066B2] outline-none"
-              />
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Açıklama / Metodoloji Notu
+                </label>
+                <input
+                  type="text"
+                  placeholder="Raporun kapsamı ve veri güncelleme periyodu..."
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-[#F8FAFC] border border-slate-300 rounded-lg focus:ring-2 focus:ring-[#0066B2]/25 focus:border-[#0066B2] outline-none"
+                />
+              </div>
             </div>
 
             {saveStatus.text && (
@@ -779,18 +1044,164 @@ export default function ReportBuilder() {
               </div>
             )}
 
-            <div className="flex justify-end pt-1">
+            <div className="flex flex-wrap justify-end gap-2 pt-1">
+              {editingReportId && (
+                <button
+                  type="button"
+                  onClick={resetBuilderToNew}
+                  className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-sm font-semibold transition"
+                >
+                  Vazgeç
+                </button>
+              )}
               <button
                 type="button"
                 disabled={saving}
-                onClick={handleSaveReport}
-                className="px-6 py-2.5 bg-[#0B2E59] hover:bg-[#0066B2] text-white rounded-lg text-sm font-semibold flex items-center gap-2 shadow-sm transition disabled:opacity-50"
+                onClick={() => handleSaveReport(false)}
+                className="px-5 py-2.5 bg-[#0B2E59] hover:bg-[#0066B2] text-white rounded-lg text-sm font-semibold flex items-center gap-2 shadow-sm transition disabled:opacity-50"
               >
                 <Save size={16} />
-                <span>{saving ? 'Kaydediliyor...' : 'Raporu Kaydet'}</span>
+                <span>
+                  {saving
+                    ? 'Kaydediliyor...'
+                    : editingReportId
+                    ? 'Değişiklikleri Kaydet'
+                    : 'Raporu Kaydet'}
+                </span>
               </button>
+              {editingReportId && returnDashboardId && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => handleSaveReport(true)}
+                  className="px-5 py-2.5 bg-[#F37021] hover:bg-[#d95f16] text-white rounded-lg text-sm font-semibold flex items-center gap-2 shadow-sm transition disabled:opacity-50"
+                >
+                  <CheckCircle2 size={16} />
+                  <span>Kaydet ve Panele Dön</span>
+                </button>
+              )}
             </div>
           </div>
+        </div>
+      </div>
+
+      {/* KAYITLI RAPOR KÜTÜPHANESİ (LİSTELEME, DÜZENLEME, SİLME) */}
+      <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div className="p-5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <FolderOpen size={18} className="text-[#F37021]" />
+            <div>
+              <h3 className="font-bold text-[#0B2E59] text-base">
+                Kayıtlı Rapor Kütüphanesi ({savedReports.length})
+              </h3>
+              <p className="text-xs text-slate-500">
+                Mevcut raporların sorgu kurgusunu, görsel tipini ve birim erişim kapsamını yönetin.
+              </p>
+            </div>
+          </div>
+
+          <div className="relative w-full sm:w-72">
+            <Search size={14} className="absolute left-3 top-2.5 text-slate-400" />
+            <input
+              type="text"
+              value={reportSearch}
+              onChange={(e) => setReportSearch(e.target.value)}
+              placeholder="Rapor adı veya birim ara..."
+              className="w-full pl-9 pr-3 py-1.5 text-xs bg-[#F8FAFC] border border-slate-300 rounded-lg focus:outline-none focus:border-[#0066B2]"
+            />
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-50 text-slate-600 uppercase border-b border-slate-200">
+              <tr>
+                <th className="px-5 py-3 font-semibold">Rapor Adı</th>
+                <th className="px-4 py-3 font-semibold">Görsel Tipi</th>
+                <th className="px-4 py-3 font-semibold">Birim Kapsamı</th>
+                <th className="px-4 py-3 font-semibold">Veri Kaynağı</th>
+                <th className="px-5 py-3 text-right font-semibold">İşlemler</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {filteredReports.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="px-5 py-8 text-center text-slate-400">
+                    Kayıtlı rapor bulunamadı. Yukarıdaki tasarımcıdan ilk raporunuzu oluşturun.
+                  </td>
+                </tr>
+              ) : (
+                filteredReports.map((rep) => {
+                  const isScoped = rep.department_id !== null && rep.department_id !== undefined;
+                  const canEditRow =
+                    isAdmin || user?.role === 'analyst' || rep.created_by === user?.id;
+                  const isBeingEdited = editingReportId === rep.id;
+
+                  return (
+                    <tr
+                      key={rep.id}
+                      className={`transition ${
+                        isBeingEdited ? 'bg-orange-50/60' : 'hover:bg-slate-50'
+                      }`}
+                    >
+                      <td className="px-5 py-3">
+                        <div className="font-bold text-[#0B2E59] text-sm">{rep.name}</div>
+                        {rep.description && (
+                          <div className="text-[11px] text-slate-500 truncate max-w-md">
+                            {rep.description}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3">
+                        <span className="px-2 py-0.5 rounded bg-sky-50 text-[#0066B2] border border-sky-200 font-semibold">
+                          {CHART_LABELS[rep.chart_type] || rep.chart_type}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3">
+                        <span
+                          title={getDepartmentPath(rep.department_id)}
+                          className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border font-semibold ${
+                            isScoped
+                              ? 'bg-orange-50 text-[#C2410C] border-orange-200'
+                              : 'bg-slate-100 text-slate-600 border-slate-200'
+                          }`}
+                        >
+                          <Building2
+                            size={11}
+                            className={isScoped ? 'text-[#F37021]' : 'text-slate-500'}
+                          />
+                          {getDepartmentName(rep.department_id)}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-slate-600 font-medium">
+                        {rep.datasource_name || `Kaynak #${rep.datasource_id}`}
+                      </td>
+                      <td className="px-5 py-3 text-right space-x-2 whitespace-nowrap">
+                        {canEditRow && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleEditReport(rep)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-semibold transition"
+                            >
+                              <Edit3 size={12} /> Düzenle
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteReport(rep)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-100 text-[#C8102E] border border-red-200 font-semibold transition"
+                            >
+                              <Trash2 size={12} /> Sil
+                            </button>
+                          </>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
         </div>
       </div>
     </div>

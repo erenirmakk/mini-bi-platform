@@ -221,6 +221,7 @@ async def load_dashboard_with_widgets(
                 global_date_from=global_date_from,
                 global_date_to=global_date_to,
                 force_refresh=force_refresh,
+                user=current_user
             )
             return {
                 "widget_id": widget.id,

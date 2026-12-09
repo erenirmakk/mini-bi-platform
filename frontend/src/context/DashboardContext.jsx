@@ -37,9 +37,9 @@ export function DashboardProvider({ children }) {
     return data;
   };
 
-  const updateDashboard = async (id, { title, description }) => {
-    const { data } = await api.put(`/api/dashboards/${id}`, { title, description });
-    await refreshDashboards();
+  const updateDashboard = async (id, payload) => {
+    const { data } = await api.put(`/api/dashboards/${id}`, payload);
+    await fetchDashboards();
     return data;
   };
 

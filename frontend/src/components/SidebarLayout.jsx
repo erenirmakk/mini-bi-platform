@@ -12,6 +12,7 @@ import {
   Plus,
   PlusCircle,
   Search,
+  Settings,
   ShieldCheck,
   X,
 } from 'lucide-react';
@@ -25,29 +26,14 @@ const ROLE_LABELS = {
   viewer: 'Kurumsal İzleyici',
 };
 
-const SBB_DIRECTORATES = [
-  'Özel / Kişisel Panel (Birim Seçmeden)',
-  'Genel Yönetim ve Üst Kurul',
-  'Bilgi İşlem Dairesi Başkanlığı',
-  'Mali Hizmetler Dairesi Başkanlığı',
-  'Ulaşım Dairesi Başkanlığı',
-  'Fen İşleri Dairesi Başkanlığı',
-  'Yol Yapım Bakım ve Onarım Dairesi Başkanlığı',
-  'Çevre Koruma ve Kontrol Dairesi Başkanlığı',
-  'Park ve Bahçeler Dairesi Başkanlığı',
-  'İmar ve Şehircilik Dairesi Başkanlığı',
-  'İşletme ve İştirakler Dairesi Başkanlığı',
-  'Strateji Geliştirme Dairesi Başkanlığı',
-  'İnsan Kaynakları ve Eğitim Dairesi Başkanlığı',
-  'Kültür ve Sosyal İşler Dairesi Başkanlığı',
-  'Sosyal Hizmetler Dairesi Başkanlığı',
-  'Tarımsal Hizmetler Dairesi Başkanlığı',
-  'Zabıta Dairesi Başkanlığı',
-  'İtfaiye Dairesi Başkanlığı',
-];
-
 export default function SidebarLayout({ children }) {
-  const { user, logout } = useAuth();
+  const {
+    user,
+    logout,
+    departments,
+    getDepartmentName,
+    getDepartmentPath,
+  } = useAuth();
   const {
     dashboards,
     createDashboard,
@@ -63,13 +49,18 @@ export default function SidebarLayout({ children }) {
   const [boardSearch, setBoardSearch] = useState('');
 
   // Yeni Panel Oluşturma Modal State
-  const [selectedDept, setSelectedDept] = useState(SBB_DIRECTORATES[0]);
+  const [selectedDeptId, setSelectedDeptId] = useState('');
   const [newTitle, setNewTitle] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState('');
 
   if (!user) return <Navigate to="/login" replace />;
+
+  const isAdmin = user.role === 'admin';
+  const selectableDepartments = isAdmin
+    ? departments
+    : departments.filter((d) => d.id === user.department_id);
 
   const filteredBoards = boardSearch.trim()
     ? dashboards.filter((d) =>
@@ -84,7 +75,7 @@ export default function SidebarLayout({ children }) {
   };
 
   const openCreateModal = () => {
-    setSelectedDept(SBB_DIRECTORATES[0]);
+    setSelectedDeptId(user.department_id ? String(user.department_id) : '');
     setNewTitle('');
     setNewDesc('');
     setCreateError('');
@@ -98,13 +89,11 @@ export default function SidebarLayout({ children }) {
     setCreating(true);
     setCreateError('');
     try {
-      const descParts = [];
-      if (selectedDept !== SBB_DIRECTORATES[0]) descParts.push(selectedDept);
-      if (newDesc.trim()) descParts.push(newDesc.trim());
-
+      const deptId = selectedDeptId === '' ? null : Number(selectedDeptId);
       const created = await createDashboard({
         title: newTitle.trim(),
-        description: descParts.join(' • '),
+        description: newDesc.trim() || null,
+        department_id: deptId,
       });
       setCreateModalOpen(false);
       navigate(`/dashboards/${created.id}`);
@@ -116,18 +105,18 @@ export default function SidebarLayout({ children }) {
   };
 
   const toolNavClass = ({ isActive }) =>
-    `flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-all ${
+    `relative flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-all ${
       collapsed ? 'justify-center px-2' : ''
     } ${
       isActive
-        ? 'bg-[#0066B2] text-white shadow-sm ring-1 ring-white/15'
+        ? 'bg-[#0066B2] text-white shadow-sm ring-1 ring-white/15 before:content-[""] before:absolute before:left-0 before:top-2 before:bottom-2 before:w-1 before:rounded-r before:bg-[#F37021]'
         : 'text-slate-300 hover:bg-white/10 hover:text-white'
     }`;
 
   const SidebarContent = (
     <div className="h-full flex flex-col bg-[#0B2E59] text-white select-none">
-      {/* Üst kurumsal şerit */}
-      <div className="h-1 w-full bg-gradient-to-r from-[#0066B2] via-[#38BDF8] to-[#C8102E] shrink-0" />
+      {/* Üst kurumsal şerit: SBB Mavi -> SBB Turuncu -> Kırmızı */}
+      <div className="h-1 w-full bg-gradient-to-r from-[#0066B2] via-[#F37021] to-[#C8102E] shrink-0" />
 
       {/* Marka + Daraltma Butonu */}
       <div
@@ -142,8 +131,9 @@ export default function SidebarLayout({ children }) {
               <div className="font-extrabold text-sm tracking-wide text-white truncate">
                 Samsun Büyükşehir
               </div>
-              <p className="text-[10px] text-sky-200/80 truncate">
-                VARS • Veri Analitiği
+              <p className="text-[10px] text-sky-200/85 truncate flex items-center gap-1.5">
+                <span className="inline-block w-1.5 h-1.5 rounded-full bg-[#F37021]" />
+                <span>VARS • Veri Analitiği</span>
               </p>
             </div>
           )}
@@ -193,7 +183,7 @@ export default function SidebarLayout({ children }) {
               type="button"
               onClick={openCreateModal}
               title="Yeni Dashboard Oluştur"
-              className={`flex items-center gap-1 rounded-md bg-white/10 hover:bg-[#0066B2] text-sky-100 hover:text-white transition ${
+              className={`flex items-center gap-1 rounded-md bg-[#F37021]/90 hover:bg-[#F37021] text-white shadow-sm transition ${
                 collapsed ? 'p-2' : 'px-2 py-1 text-[11px] font-semibold'
               }`}
             >
@@ -210,7 +200,7 @@ export default function SidebarLayout({ children }) {
                 value={boardSearch}
                 onChange={(e) => setBoardSearch(e.target.value)}
                 placeholder="Panel ara..."
-                className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-[#071F3D] border border-white/10 rounded-lg text-white placeholder-slate-400 focus:outline-none focus:border-[#38BDF8]"
+                className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-[#071F3D] border border-white/10 rounded-lg text-white placeholder-slate-400 focus:outline-none focus:border-[#F37021]"
               />
             </div>
           )}
@@ -221,7 +211,7 @@ export default function SidebarLayout({ children }) {
                 <button
                   type="button"
                   onClick={openCreateModal}
-                  className="w-full px-3 py-3 rounded-lg border border-dashed border-white/20 text-xs text-sky-200 hover:bg-white/5 transition text-center"
+                  className="w-full px-3 py-3 rounded-lg border border-dashed border-white/20 text-xs text-sky-200 hover:bg-white/5 hover:border-[#F37021]/60 transition text-center"
                 >
                   + İlk Panelini Oluştur
                 </button>
@@ -238,22 +228,27 @@ export default function SidebarLayout({ children }) {
                       setMobileOpen(false);
                     }}
                     title={board.title}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-sm transition-all ${
+                    className={`relative w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-sm transition-all ${
                       collapsed ? 'justify-center px-2' : 'justify-between'
                     } ${
                       active
-                        ? 'bg-[#0066B2] text-white font-semibold shadow-sm ring-1 ring-white/20'
+                        ? 'bg-[#0066B2] text-white font-semibold shadow-sm ring-1 ring-white/20 before:content-[""] before:absolute before:left-0 before:top-2 before:bottom-2 before:w-1 before:rounded-r before:bg-[#F37021]'
                         : 'text-slate-200/90 hover:bg-white/10 hover:text-white font-medium'
                     }`}
                   >
                     <span className="flex items-center gap-2.5 min-w-0">
-                      <LayoutDashboard size={16} className="shrink-0" />
+                      <LayoutDashboard
+                        size={16}
+                        className={`shrink-0 ${active ? 'text-[#FFB380]' : ''}`}
+                      />
                       {!collapsed && <span className="truncate">{board.title}</span>}
                     </span>
                     {!collapsed && (
                       <span
                         className={`text-[10px] px-1.5 py-0.5 rounded-full shrink-0 font-semibold ${
-                          active ? 'bg-white/20 text-white' : 'bg-white/10 text-sky-200'
+                          active
+                            ? 'bg-[#F37021] text-white'
+                            : 'bg-white/10 text-sky-200'
                         }`}
                       >
                         {board.widget_count ?? 0}
@@ -296,38 +291,73 @@ export default function SidebarLayout({ children }) {
             </NavLink>
           </nav>
         </div>
+
+        {/* BÖLÜM 3: KURUMSAL YÖNETİM (YALNIZCA ADMIN) */}
+        {isAdmin && (
+          <div className="pt-4 border-t border-white/10">
+            {!collapsed && (
+              <div className="px-2 mb-2 flex items-center justify-between">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-sky-300/80">
+                  Yönetim
+                </span>
+                <span className="w-1.5 h-1.5 rounded-full bg-[#F37021]" />
+              </div>
+            )}
+            <nav className="space-y-1">
+              <NavLink
+                to="/admin"
+                onClick={() => setMobileOpen(false)}
+                className={toolNavClass}
+                title="Kurumsal Yönetim Merkezi"
+              >
+                <Settings size={17} className="shrink-0 text-[#FFB380]" />
+                {!collapsed && <span>Kurumsal Yönetim</span>}
+              </NavLink>
+            </nav>
+          </div>
+        )}
       </div>
 
-      {/* Alt Kullanıcı Kartı ve Çıkış */}
-      <div className="p-3 border-t border-white/10 bg-[#071F3D]/80 shrink-0">
+      {/* Alt Kullanıcı Kartı, Birim Rozeti ve Çıkış */}
+      <div className="p-3 border-t border-white/10 bg-[#071F3D]/85 shrink-0">
         {!collapsed ? (
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-lg bg-[#0066B2]/40 border border-sky-400/30 flex items-center justify-center shrink-0">
-                <ShieldCheck size={16} className="text-[#48CAE4]" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-white truncate">{user.full_name}</div>
-                <div className="text-[10px] text-[#90E0EF] truncate">
-                  {ROLE_LABELS[user.role] || user.role}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-[#0066B2]/40 border border-[#F37021]/40 flex items-center justify-center shrink-0">
+                  <ShieldCheck size={16} className="text-[#FFB380]" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-white truncate">{user.full_name}</div>
+                  <div className="text-[10px] text-[#90E0EF] truncate">
+                    {ROLE_LABELS[user.role] || user.role}
+                  </div>
                 </div>
               </div>
+              <button
+                type="button"
+                onClick={logout}
+                title="Güvenli Çıkış"
+                className="p-2 rounded-lg bg-white/10 hover:bg-[#C8102E] text-slate-200 hover:text-white transition shrink-0"
+              >
+                <LogOut size={15} />
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={logout}
-              title="Güvenli Çıkış"
-              className="p-2 rounded-lg bg-white/10 hover:bg-[#C8102E] text-slate-200 hover:text-white transition shrink-0"
+
+            <div
+              title={getDepartmentPath(user.department_id)}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/5 border border-white/10 text-[10px] text-slate-200 truncate"
             >
-              <LogOut size={15} />
-            </button>
+              <span className="w-1.5 h-1.5 rounded-full bg-[#F37021] shrink-0" />
+              <span className="truncate">{getDepartmentName(user.department_id)}</span>
+            </div>
           </div>
         ) : (
           <div className="flex flex-col items-center gap-2">
             <button
               type="button"
               onClick={logout}
-              title={`${user.full_name} — Güvenli Çıkış`}
+              title={`${user.full_name} (${getDepartmentName(user.department_id)}) — Güvenli Çıkış`}
               className="p-2 rounded-lg bg-white/10 hover:bg-[#C8102E] text-slate-200 hover:text-white transition"
             >
               <LogOut size={16} />
@@ -372,7 +402,7 @@ export default function SidebarLayout({ children }) {
       {/* Sağ Ana İçerik Alanı */}
       <div className="flex-1 min-w-0 flex flex-col min-h-screen">
         {/* Mobil Üst Çubuk */}
-        <header className="lg:hidden sticky top-0 z-20 bg-[#0B2E59] text-white px-4 py-3 flex items-center justify-between shadow">
+        <header className="lg:hidden sticky top-0 z-20 bg-[#0B2E59] text-white px-4 py-3 flex items-center justify-between shadow border-b-2 border-[#F37021]">
           <div className="flex items-center gap-3">
             <button
               type="button"
@@ -386,7 +416,7 @@ export default function SidebarLayout({ children }) {
           <button
             type="button"
             onClick={openCreateModal}
-            className="px-2.5 py-1.5 rounded-lg bg-[#0066B2] text-xs font-semibold flex items-center gap-1"
+            className="px-2.5 py-1.5 rounded-lg bg-[#F37021] text-xs font-semibold flex items-center gap-1"
           >
             <Plus size={14} /> Yeni Panel
           </button>
@@ -401,7 +431,10 @@ export default function SidebarLayout({ children }) {
             <span>
               © {new Date().getFullYear()} <strong>Samsun Büyükşehir Belediyesi</strong> — Bilgi İşlem Dairesi Başkanlığı
             </span>
-            <span className="text-slate-400">VARS • Veri Analitiği ve Raporlama Sistemi</span>
+            <span className="text-slate-400 flex items-center gap-1.5">
+              <span className="inline-block w-1.5 h-1.5 rounded-full bg-[#F37021]" />
+              VARS • Veri Analitiği ve Raporlama Sistemi
+            </span>
           </div>
         </footer>
       </div>
@@ -410,9 +443,9 @@ export default function SidebarLayout({ children }) {
       {createModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-lg rounded-2xl shadow-2xl border border-slate-200 overflow-hidden">
-            <div className="bg-[#0B2E59] text-white px-6 py-4 flex items-center justify-between">
+            <div className="bg-[#0B2E59] text-white px-6 py-4 flex items-center justify-between border-b-2 border-[#F37021]">
               <div className="flex items-center gap-2">
-                <LayoutGrid size={18} className="text-sky-300" />
+                <LayoutGrid size={18} className="text-[#FFB380]" />
                 <h3 className="font-bold text-base">Yeni Dashboard Oluştur</h3>
               </div>
               <button
@@ -448,24 +481,27 @@ export default function SidebarLayout({ children }) {
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  İlgili Birim (Opsiyonel)
+                  Birim Kapsamı (Erişim Yetkisi)
                 </label>
                 <div className="relative">
-                  <Building2 size={15} className="absolute left-3 top-2.5 text-slate-400 pointer-events-none" />
+                  <Building2 size={15} className="absolute left-3 top-2.5 text-[#F37021] pointer-events-none" />
                   <select
-                    value={selectedDept}
+                    value={selectedDeptId}
                     onChange={(e) => {
                       const val = e.target.value;
-                      setSelectedDept(val);
-                      if (!newTitle.trim() && val !== SBB_DIRECTORATES[0]) {
-                        setNewTitle(`${val.replace(' Dairesi Başkanlığı', '')} Paneli`);
+                      setSelectedDeptId(val);
+                      if (!newTitle.trim() && val !== '') {
+                        const deptName = getDepartmentName(Number(val));
+                        setNewTitle(`${deptName.replace(' Dairesi Başkanlığı', '')} Paneli`);
                       }
                     }}
                     className="w-full pl-9 pr-3 py-2 text-sm bg-[#F8FAFC] border border-slate-300 rounded-lg focus:outline-none focus:border-[#0066B2]"
                   >
-                    {SBB_DIRECTORATES.map((d) => (
-                      <option key={d} value={d}>
-                        {d}
+                    <option value="">Kurumsal Genel (Tüm Birimler Erişebilir)</option>
+                    {selectableDepartments.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.code ? `[${d.code}] ` : ''}
+                        {getDepartmentPath(d.id)}
                       </option>
                     ))}
                   </select>

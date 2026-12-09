@@ -12,7 +12,7 @@ class FilterCondition(BaseModel):
     column: str
     operator: Literal["eq", "neq", "gt", "gte", "lt", "lte", "between"]
     value: Any
-    value_end: Optional[Any] = None  # "between" (tarih/sayı aralığı) operatörü için ikinci değer
+    value_end: Optional[Any] = None
 
 
 class QueryConfig(BaseModel):
@@ -20,14 +20,13 @@ class QueryConfig(BaseModel):
     table_name: str
     metric_column: str
     aggregation: Literal["SUM", "COUNT", "AVG", "MIN", "MAX"] = "SUM"
-    dimension_column: Optional[str] = None  # KPI kartında boş bırakılabilir
-    date_column: Optional[str] = None       # Dashboard ortak tarih filtresi için hedef sütun
+    dimension_column: Optional[str] = None
+    date_column: Optional[str] = None
     filters: list[FilterCondition] = Field(default_factory=list)
-    sort_by: Optional[str] = None           # "metric", "dimension" veya sütun adı
+    sort_by: Optional[str] = None
     sort_dir: Literal["ASC", "DESC"] = "DESC"
     limit: int = Field(default=100, ge=1, le=5000)
 
-    # KPI Hedef ve Dönem Kıyaslama Ayarları
     kpi_target: Optional[float] = None
     kpi_unit: Optional[str] = None
     kpi_direction: Literal["higher_is_better", "lower_is_better"] = "higher_is_better"
@@ -64,9 +63,11 @@ class ReportOut(BaseModel):
     name: str
     description: Optional[str]
     datasource_id: int
+    datasource_name: Optional[str] = None
     chart_type: str
     query_config: dict[str, Any]
     department_id: Optional[int] = None
+    created_by: Optional[int] = None
     created_at: datetime
 
     class Config:
@@ -92,8 +93,10 @@ class WidgetLayoutItem(BaseModel):
 class DashboardCreate(BaseModel):
     title: str = Field(..., min_length=2, max_length=150)
     description: Optional[str] = None
+    department_id: Optional[int] = None
 
 
 class DashboardUpdate(BaseModel):
     title: Optional[str] = Field(None, min_length=2, max_length=150)
     description: Optional[str] = None
+    department_id: Optional[int] = None

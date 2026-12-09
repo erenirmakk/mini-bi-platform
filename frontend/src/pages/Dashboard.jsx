@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   BarChart3,
+  Building2,
   Check,
   CheckCircle2,
   Clock,
@@ -28,6 +29,7 @@ import { useAuth } from '../context/AuthContext';
 import { useDashboards } from '../context/DashboardContext';
 import ChartRenderer, { ExportToolbar } from '../components/ChartRenderer';
 import DateRangePicker from '../components/DateRangePicker';
+import DepartmentScopeSelect from '../components/DepartmentScopeSelect';
 
 const CHART_META = {
   bar: { label: 'Çubuk Grafik', icon: BarChart3, defaultW: 6 },
@@ -46,7 +48,7 @@ const WIDTH_OPTIONS = [
 export default function Dashboard() {
   const { dashboardId } = useParams();
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const { user, getDepartmentName, getDepartmentPath } = useAuth();
   const {
     dashboards,
     loadingDashboards,
@@ -82,6 +84,7 @@ export default function Dashboard() {
   const [showEditBoardModal, setShowEditBoardModal] = useState(false);
   const [editTitle, setEditTitle] = useState('');
   const [editDesc, setEditDesc] = useState('');
+  const [editDeptId, setEditDeptId] = useState(null);
 
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [toast, setToast] = useState('');
@@ -231,6 +234,7 @@ export default function Dashboard() {
   const openEditBoardModal = () => {
     setEditTitle(dashboardData?.title || '');
     setEditDesc(dashboardData?.description || '');
+    setEditDeptId(dashboardData?.department_id ?? null);
     setShowEditBoardModal(true);
   };
 
@@ -240,6 +244,7 @@ export default function Dashboard() {
     await updateDashboard(activeId, {
       title: editTitle.trim(),
       description: editDesc.trim(),
+      department_id: editDeptId,
     });
     setShowEditBoardModal(false);
     await loadDashboard(activeId);
@@ -259,6 +264,10 @@ export default function Dashboard() {
     }
   };
 
+  const openEditWidgetReport = (reportId) => {
+    navigate(`/builder?editReportId=${reportId}&returnDashboardId=${activeId}`);
+  };
+
   const getColSpanClass = (w) => {
     if (w === 12) return 'col-span-12';
     if (w === 4) return 'col-span-12 md:col-span-6 xl:col-span-4';
@@ -267,7 +276,7 @@ export default function Dashboard() {
 
   const filteredReports = widgetSearch.trim()
     ? allReports.filter((r) =>
-        `${r.name} ${r.chart_type}`
+        `${r.name} ${r.chart_type} ${getDepartmentName(r.department_id)}`
           .toLocaleLowerCase('tr-TR')
           .includes(widgetSearch.toLocaleLowerCase('tr-TR'))
       )
@@ -294,6 +303,9 @@ export default function Dashboard() {
     );
   }
 
+  const isScopedBoard =
+    dashboardData?.department_id !== null && dashboardData?.department_id !== undefined;
+
   return (
     <div className="space-y-5">
       {/* Üst Kontrol Çubuğu */}
@@ -304,9 +316,24 @@ export default function Dashboard() {
               <h1 className="text-xl font-extrabold text-[#0B2E59] tracking-tight truncate">
                 {dashboardData?.title || 'Panel Yükleniyor...'}
               </h1>
+
+              {dashboardData && (
+                <span
+                  title={getDepartmentPath(dashboardData.department_id)}
+                  className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border inline-flex items-center gap-1 ${
+                    isScopedBoard
+                      ? 'bg-orange-50 text-[#C2410C] border-orange-200'
+                      : 'bg-slate-100 text-slate-600 border-slate-200'
+                  }`}
+                >
+                  <Building2 size={11} className={isScopedBoard ? 'text-[#F37021]' : 'text-slate-500'} />
+                  {getDepartmentName(dashboardData.department_id)}
+                </span>
+              )}
+
               {editMode && (
                 <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
-                  Düzenleme Modu
+                  Yerleşim Düzenleme Modu
                 </span>
               )}
             </div>
@@ -336,6 +363,14 @@ export default function Dashboard() {
 
                 <button
                   type="button"
+                  onClick={openEditBoardModal}
+                  className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
+                >
+                  <Pencil size={13} /> Panel Ayarları
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => setEditMode((prev) => !prev)}
                   className={`px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition ${
                     editMode
@@ -344,28 +379,18 @@ export default function Dashboard() {
                   }`}
                 >
                   {editMode ? <Check size={14} /> : <SlidersHorizontal size={14} />}
-                  {editMode ? 'Düzenlemeyi Bitir' : 'Paneli Düzenle'}
+                  {editMode ? 'Düzenlemeyi Bitir' : 'Yerleşimi Düzenle'}
                 </button>
 
                 {editMode && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={openEditBoardModal}
-                      title="Panel Adını ve Açıklamasını Düzenle"
-                      className="p-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 transition"
-                    >
-                      <Pencil size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowDeleteConfirm(true)}
-                      title="Bu Paneli Sil"
-                      className="p-2 rounded-lg bg-red-50 hover:bg-[#C8102E] text-[#C8102E] hover:text-white transition"
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    onClick={() => setShowDeleteConfirm(true)}
+                    title="Bu Paneli Sil"
+                    className="p-2 rounded-lg bg-red-50 hover:bg-[#C8102E] text-[#C8102E] hover:text-white transition"
+                  >
+                    <Trash2 size={14} />
+                  </button>
                 )}
               </>
             )}
@@ -399,7 +424,7 @@ export default function Dashboard() {
                   onClick={() => applyQuickRange(p.id)}
                   className={`px-2.5 py-1 rounded-md border font-medium transition ${
                     active
-                      ? 'bg-[#0B2E59] text-white border-[#0B2E59] shadow-sm'
+                      ? 'bg-[#0B2E59] text-white border-[#0B2E59] border-b-2 border-b-[#F37021] shadow-sm'
                       : 'bg-[#F8FAFC] hover:bg-[#0B2E59] text-slate-600 hover:text-white border-slate-200'
                   }`}
                 >
@@ -484,7 +509,6 @@ export default function Dashboard() {
                     : 'border-slate-200/90 hover:border-slate-300 shadow-[0_1px_3px_rgba(15,23,42,0.04)] hover:shadow-[0_4px_12px_rgba(15,23,42,0.06)]'
                 } transition-all flex flex-col justify-between`}
               >
-                {/* Sadeleştirilmiş Power BI Kart Başlığı */}
                 <div className="flex items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-100">
                   <div className="flex items-center gap-2 min-w-0">
                     <h3 className="font-bold text-[#0B2E59] text-[15px] truncate">
@@ -495,7 +519,7 @@ export default function Dashboard() {
                       <div className="relative group shrink-0">
                         <Info
                           size={14}
-                          className="text-slate-300 group-hover:text-[#0066B2] cursor-help transition"
+                          className="text-slate-300 group-hover:text-[#F37021] cursor-help transition"
                         />
                         <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute left-0 top-full mt-1.5 z-20 w-56 rounded-lg bg-[#0B2E59] text-white text-[11px] px-2.5 py-2 shadow-lg">
                           <div className="font-semibold text-sky-200">Veri Kaynağı</div>
@@ -516,17 +540,29 @@ export default function Dashboard() {
 
                   <div className="flex items-center gap-1.5 shrink-0">
                     {!editMode && (
-                      <ExportToolbar
-                        reportId={w.report.id}
-                        reportName={w.report.name}
-                        data={w.data}
-                        dateFrom={dateFrom}
-                        dateTo={dateTo}
-                        onExpand={() => setFocusedWidget(w)}
-                        canToggleTable={canToggleTable}
-                        isTableView={isTableView}
-                        onToggleTable={() => toggleWidgetTable(w.widget_id)}
-                      />
+                      <>
+                        {canManage && (
+                          <button
+                            type="button"
+                            onClick={() => openEditWidgetReport(w.report.id)}
+                            title="Widget Raporunu ve Sorgusunu Düzenle"
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-[#0066B2] hover:bg-sky-50 transition"
+                          >
+                            <Pencil size={14} />
+                          </button>
+                        )}
+                        <ExportToolbar
+                          reportId={w.report.id}
+                          reportName={w.report.name}
+                          data={w.data}
+                          dateFrom={dateFrom}
+                          dateTo={dateTo}
+                          onExpand={() => setFocusedWidget(w)}
+                          canToggleTable={canToggleTable}
+                          isTableView={isTableView}
+                          onToggleTable={() => toggleWidgetTable(w.widget_id)}
+                        />
+                      </>
                     )}
 
                     {canManage && editMode && (
@@ -556,6 +592,14 @@ export default function Dashboard() {
                           className="px-1.5 py-1 hover:bg-white rounded text-[11px] font-bold text-[#0066B2] flex items-center gap-1"
                         >
                           <Columns2 size={13} /> {widthLabel}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openEditWidgetReport(w.report.id)}
+                          title="Widget Raporunu / Sorgusunu Düzenle"
+                          className="p-1 hover:bg-amber-50 rounded text-amber-600 hover:text-amber-800"
+                        >
+                          <Pencil size={14} />
                         </button>
                         <button
                           type="button"
@@ -591,7 +635,7 @@ export default function Dashboard() {
       {showWidgetPicker && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-2xl rounded-2xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[85vh]">
-            <div className="bg-[#0B2E59] text-white px-6 py-4 flex items-center justify-between shrink-0">
+            <div className="bg-[#0B2E59] text-white px-6 py-4 flex items-center justify-between border-b-2 border-[#F37021] shrink-0">
               <div>
                 <h3 className="font-bold text-base">Panele Widget Ekle</h3>
                 <p className="text-[11px] text-sky-200">
@@ -615,7 +659,7 @@ export default function Dashboard() {
                   autoFocus
                   value={widgetSearch}
                   onChange={(e) => setWidgetSearch(e.target.value)}
-                  placeholder="Rapor adı veya grafik türü ara..."
+                  placeholder="Rapor adı, birim veya grafik türü ara..."
                   className="w-full pl-9 pr-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#0066B2]"
                 />
               </div>
@@ -658,6 +702,7 @@ export default function Dashboard() {
                   const meta = CHART_META[rep.chart_type] || CHART_META.bar;
                   const Icon = meta.icon;
                   const isAdding = addingReportId === rep.id;
+                  const isScopedRep = rep.department_id !== null && rep.department_id !== undefined;
                   return (
                     <div
                       key={rep.id}
@@ -669,9 +714,18 @@ export default function Dashboard() {
                         </div>
                         <div className="min-w-0">
                           <div className="font-bold text-sm text-[#0B2E59] truncate">{rep.name}</div>
-                          <div className="flex items-center gap-2 text-[11px] text-slate-500">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 mt-0.5">
                             <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-semibold">
                               {meta.label}
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded font-semibold ${
+                                isScopedRep
+                                  ? 'bg-orange-50 text-[#C2410C]'
+                                  : 'bg-slate-100 text-slate-500'
+                              }`}
+                            >
+                              {getDepartmentName(rep.department_id)}
                             </span>
                             {rep.description && <span className="truncate">{rep.description}</span>}
                           </div>
@@ -709,7 +763,7 @@ export default function Dashboard() {
       {showEditBoardModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl border border-slate-200 overflow-hidden">
-            <div className="bg-[#0B2E59] text-white px-6 py-4 flex items-center justify-between">
+            <div className="bg-[#0B2E59] text-white px-6 py-4 flex items-center justify-between border-b-2 border-[#F37021]">
               <h3 className="font-bold text-base">Panel Bilgilerini Düzenle</h3>
               <button type="button" onClick={() => setShowEditBoardModal(false)}>
                 <X size={18} />
@@ -726,6 +780,13 @@ export default function Dashboard() {
                   className="w-full px-3 py-2 text-sm bg-[#F8FAFC] border border-slate-300 rounded-lg focus:outline-none focus:border-[#0066B2]"
                 />
               </div>
+
+              <DepartmentScopeSelect
+                value={editDeptId}
+                onChange={setEditDeptId}
+                label="Birim Kapsamı (Erişim Yetkisi)"
+              />
+
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Açıklama</label>
                 <input
@@ -788,14 +849,23 @@ export default function Dashboard() {
       {focusedWidget && (
         <div className="fixed inset-0 z-50 bg-slate-900/70 flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-5xl rounded-2xl shadow-2xl border border-slate-200 overflow-hidden">
-            <div className="bg-[#0B2E59] text-white px-6 py-4 flex items-center justify-between">
+            <div className="bg-[#0B2E59] text-white px-6 py-4 flex items-center justify-between border-b-2 border-[#F37021]">
               <div>
-                <span className="text-[10px] uppercase tracking-widest text-sky-300 font-bold">
+                <span className="text-[10px] uppercase tracking-widest text-[#FFB380] font-bold">
                   Samsun Büyükşehir Belediyesi • Brifing Görünümü
                 </span>
                 <h3 className="text-lg font-bold">{focusedWidget.report.name}</h3>
               </div>
               <div className="flex items-center gap-3">
+                {canManage && (
+                  <button
+                    type="button"
+                    onClick={() => openEditWidgetReport(focusedWidget.report.id)}
+                    className="px-3 py-1.5 bg-white/10 hover:bg-[#F37021] rounded-lg text-xs font-semibold text-white flex items-center gap-1.5 transition"
+                  >
+                    <Pencil size={13} /> Raporu Düzenle
+                  </button>
+                )}
                 <ExportToolbar
                   reportId={focusedWidget.report.id}
                   reportName={focusedWidget.report.name}
@@ -825,7 +895,7 @@ export default function Dashboard() {
       {/* Sağ Alt Toast Bildirimi */}
       {toast && (
         <div className="fixed bottom-5 right-5 z-50 bg-[#0B2E59] text-white px-4 py-3 rounded-xl shadow-xl border border-white/15 flex items-center gap-2.5 text-xs font-medium">
-          <CheckCircle2 size={16} className="text-[#38BDF8]" />
+          <CheckCircle2 size={16} className="text-[#F37021]" />
           <span>{toast}</span>
         </div>
       )}

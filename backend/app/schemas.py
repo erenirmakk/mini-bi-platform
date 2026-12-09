@@ -3,23 +3,54 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
 
 
-# --- Auth & Kullanıcı Şemaları ---
-class UserRegister(BaseModel):
+# --- Birim (Daire Başkanlığı / Şube Müdürlüğü) Şemaları ---
+class DepartmentCreate(BaseModel):
+    name: str = Field(..., min_length=2, max_length=150)
+    code: Optional[str] = Field(None, max_length=50)
+    parent_id: Optional[int] = None
+
+
+class DepartmentUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=2, max_length=150)
+    code: Optional[str] = Field(None, max_length=50)
+    parent_id: Optional[int] = None
+
+
+class DepartmentOut(BaseModel):
+    id: int
+    name: str
+    code: Optional[str] = None
+    parent_id: Optional[int] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+# --- Auth & Kullanıcı Yönetimi Şemaları ---
+class UserCreate(BaseModel):
+    email: str
+    full_name: str
+    password: str
+    role: Literal["admin", "analyst", "viewer"] = "viewer"
+    department_id: Optional[int] = None
+
+UserRegister = UserCreate
+
+
+class AdminUserCreate(BaseModel):
     email: str = Field(..., min_length=5, max_length=255)
-    full_name: str = Field(..., min_length=2, max_length=120)
-    password: str = Field(..., min_length=8, max_length=128)
-
-
-class AdminUserCreate(UserRegister):
+    full_name: str = Field(..., min_length=2, max_length=150)
+    password: str = Field(..., min_length=6, max_length=128)
     role: Literal["admin", "analyst", "viewer"] = "viewer"
     department_id: Optional[int] = None
 
 
 class AdminUserUpdate(BaseModel):
-    full_name: Optional[str] = Field(None, min_length=2, max_length=120)
+    full_name: Optional[str] = Field(None, min_length=2, max_length=150)
     role: Optional[Literal["admin", "analyst", "viewer"]] = None
     department_id: Optional[int] = None
-    password: Optional[str] = Field(None, min_length=8, max_length=128)
+    password: Optional[str] = Field(None, min_length=6, max_length=128)
 
 
 class UserOut(BaseModel):
@@ -40,31 +71,6 @@ class TokenOut(BaseModel):
     user: UserOut
 
 
-# --- Daire Başkanlığı / Birim (Department) Şemaları ---
-class DepartmentCreate(BaseModel):
-    name: str = Field(..., min_length=2, max_length=150)
-    code: Optional[str] = Field(None, max_length=50)
-    parent_id: Optional[int] = None
-
-
-class DepartmentUpdate(BaseModel):
-    name: Optional[str] = Field(None, min_length=2, max_length=150)
-    code: Optional[str] = Field(None, max_length=50)
-    parent_id: Optional[int] = None
-
-
-class DepartmentOut(BaseModel):
-    id: int
-    name: str
-    code: Optional[str] = None
-    parent_id: Optional[int] = None
-    created_at: Optional[datetime] = None
-
-    class Config:
-        from_attributes = True
-
-
-# --- Denetim İzi (AuditLog) Şeması ---
 class AuditLogOut(BaseModel):
     id: int
     user_id: Optional[int] = None
@@ -74,7 +80,7 @@ class AuditLogOut(BaseModel):
     resource_id: Optional[int] = None
     details: Optional[dict[str, Any]] = None
     ip_address: Optional[str] = None
-    created_at: Optional[datetime] = None
+    created_at: datetime
 
     class Config:
         from_attributes = True
@@ -84,7 +90,7 @@ class AuditLogOut(BaseModel):
 class DataSourceTestRequest(BaseModel):
     source_type: Literal["postgresql", "rest_api", "news_web"]
     connection_meta: dict[str, Any]
-    secret: Optional[str] = None  # PG şifresi veya API Bearer token
+    secret: Optional[str] = None
 
 
 class DataSourceCreate(BaseModel):
@@ -98,7 +104,7 @@ class DataSourceCreate(BaseModel):
 class DataSourceUpdate(BaseModel):
     name: Optional[str] = Field(None, min_length=2, max_length=150)
     connection_meta: Optional[dict[str, Any]] = None
-    secret: Optional[str] = None  # Dolu gönderilirse şifreyi günceller, boşsa eskisini korur
+    secret: Optional[str] = None
     department_id: Optional[int] = None
 
 
@@ -108,8 +114,8 @@ class DataSourceOut(BaseModel):
     source_type: str
     connection_meta: dict[str, Any]
     has_secret: bool
-    created_at: datetime
     department_id: Optional[int] = None
+    created_at: datetime
 
     class Config:
         from_attributes = True

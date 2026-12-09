@@ -9,7 +9,7 @@ import asyncpg
 
 from app.connectors import get_connector
 from app.database import redis_client
-from app.models import DataSource
+from app.models import DataSource, User
 from app.report_schemas import FilterCondition, QueryConfig
 
 ALLOWED_AGGS = {"SUM", "COUNT", "AVG", "MIN", "MAX"}
@@ -163,15 +163,21 @@ def build_cache_key(
     config: QueryConfig,
     global_date_from: Optional[str] = None,
     global_date_to: Optional[str] = None,
+    department_id: Optional[int] = None,
+    user_role: Optional[str] = None,
 ) -> str:
+    dept_segment = f"dept_{department_id}" if department_id is not None else "dept_global"
+    role_segment = (user_role or "anonymous").strip().lower()
     payload = {
         "config": config.model_dump(),
         "global_date_from": global_date_from,
         "global_date_to": global_date_to,
+        "department_id": department_id,
+        "user_role": role_segment,
     }
     canonical = json.dumps(payload, sort_keys=True, default=str)
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    return f"query_cache:ds_{datasource_id}:{digest}"
+    return f"query_cache:ds_{datasource_id}:{dept_segment}:role_{role_segment}:{digest}"
 
 
 async def execute_dynamic_query(
@@ -180,9 +186,32 @@ async def execute_dynamic_query(
     global_date_from: Optional[str] = None,
     global_date_to: Optional[str] = None,
     force_refresh: bool = False,
+    user: Optional[User] = None,
+    department_id: Optional[int] = None,
+    user_role: Optional[str] = None,
 ) -> dict[str, Any]:
     start_time = time.perf_counter()
-    cache_key = build_cache_key(datasource.id, config, global_date_from, global_date_to)
+
+    effective_dept_id = user.department_id if user is not None else department_id
+    effective_role = user.role if user is not None else user_role
+
+    # Sorgu motoru katmanında ikinci birim erişim kontrolü (Defense-in-Depth)
+    if (
+        user is not None
+        and user.role != "admin"
+        and datasource.department_id is not None
+        and user.department_id != datasource.department_id
+    ):
+        raise ValueError("Bu veri kaynağına erişim yetkiniz bulunmamaktadır (farklı birim kapsamı).")
+
+    cache_key = build_cache_key(
+        datasource.id,
+        config,
+        global_date_from=global_date_from,
+        global_date_to=global_date_to,
+        department_id=effective_dept_id,
+        user_role=effective_role,
+    )
 
     # 1. Önbellek kontrolü (Cache-Aside)
     if not force_refresh:

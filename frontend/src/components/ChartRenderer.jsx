@@ -22,8 +22,8 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import api from '../api/client';
 
-// SBB Kurumsal Grafik Renk Dizisi
-const SBB_COLORS = ['#0B2E59', '#0066B2', '#00B4D8', '#C8102E', '#0284C7', '#475569', '#0D9488'];
+// SBB Kurumsal Grafik Renk Dizisi (Lacivert, Mavi, Turuncu, Turkuaz, Kırmızı...)
+const SBB_COLORS = ['#0B2E59', '#0066B2', '#F37021', '#00B4D8', '#C8102E', '#0D9488', '#475569'];
 
 const MONTHS_SHORT_TR = ['Oca', 'Şub', 'Mar', 'Nis', 'May', 'Haz', 'Tem', 'Ağu', 'Eyl', 'Eki', 'Kas', 'Ara'];
 const MONTHS_FULL_TR = [
@@ -223,8 +223,12 @@ export function ExportToolbar({
       const title = toPdfSafeText(reportName || 'Kurumsal Rapor');
       const hasDim = rows[0]?.dimension_value !== undefined;
 
+      // SBB Lacivert Başlık + SBB Turuncu Alt Çizgi
       doc.setFillColor(11, 46, 89);
       doc.rect(0, 0, 210, 22, 'F');
+      doc.setFillColor(243, 112, 33);
+      doc.rect(0, 22, 210, 1.2, 'F');
+
       doc.setTextColor(255, 255, 255);
       doc.setFontSize(13);
       doc.text(title, 14, 14);
@@ -298,7 +302,7 @@ export function ExportToolbar({
           {exporting === 'pdf' ? (
             <Loader2 size={14} className="animate-spin" />
           ) : (
-            <FileText size={14} className="text-rose-300" />
+            <FileText size={14} className="text-[#FFB380]" />
           )}
           PDF
         </button>
@@ -338,7 +342,7 @@ export function ExportToolbar({
               }}
               className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-[#0B2E59] flex items-center gap-2.5 transition"
             >
-              <Expand size={14} className="text-[#0066B2]" />
+              <Expand size={14} className="text-[#F37021]" />
               <span>Tam Ekran Brifing</span>
             </button>
           )}
@@ -453,15 +457,15 @@ export default function ChartRenderer({ chartType, data, forceTable = false }) {
         progressBarColor = 'bg-[#C8102E]';
         progressTextColor = 'text-[#C8102E]';
       } else if (progressPct !== null && progressPct < 50) {
-        progressBarColor = 'bg-amber-500';
-        progressTextColor = 'text-amber-700';
+        progressBarColor = 'bg-[#F37021]';
+        progressTextColor = 'text-[#C2410C]';
       }
     }
 
     return (
-      <div className="min-h-[12rem] flex flex-col items-center justify-center bg-gradient-to-b from-slate-50/80 to-white rounded-xl border border-slate-100 px-6 py-5">
+      <div className="min-h-[12rem] flex flex-col items-center justify-center bg-gradient-to-b from-slate-50/80 to-white rounded-xl border border-slate-200/80 border-t-2 border-t-[#F37021] px-6 py-5">
         <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-sky-50 text-xs text-[#0066B2] font-semibold mb-2.5">
-          <TrendingUp size={13} />
+          <TrendingUp size={13} className="text-[#F37021]" />
           <span>{metricTitle}</span>
         </div>
 
@@ -511,7 +515,7 @@ export default function ChartRenderer({ chartType, data, forceTable = false }) {
           <div className="w-full max-w-xs mt-4 pt-3 border-t border-slate-100 space-y-1.5">
             <div className="flex items-center justify-between text-xs">
               <span className="inline-flex items-center gap-1 text-slate-500 font-medium">
-                <Target size={12} className="text-[#0066B2]" />
+                <Target size={12} className="text-[#F37021]" />
                 Hedef: <strong className="text-slate-700">{formatTrNumber(kpi.target)}{kpi.unit ? ` ${kpi.unit}` : ''}</strong>
               </span>
               {progressPct !== null && progressPct !== undefined && (
@@ -537,7 +541,7 @@ export default function ChartRenderer({ chartType, data, forceTable = false }) {
     return (
       <div className="max-h-64 overflow-auto border border-slate-200/80 rounded-lg">
         <table className="w-full text-sm text-left">
-          <thead className="bg-[#0B2E59] text-white sticky top-0 text-xs uppercase tracking-wider">
+          <thead className="bg-[#0B2E59] text-white border-b-2 border-b-[#F37021] sticky top-0 text-xs uppercase tracking-wider">
             <tr>
               {hasDim && <th className="px-3.5 py-2.5 font-semibold">{dimensionTitle}</th>}
               <th className="px-3.5 py-2.5 text-right font-semibold">{metricTitle}</th>
@@ -586,7 +590,14 @@ export default function ChartRenderer({ chartType, data, forceTable = false }) {
               labelFormatter={(label) => formatDimensionValue(label, true)}
               formatter={(v) => [Number(v).toLocaleString('tr-TR'), metricTitle]}
             />
-            <Bar dataKey="metric_value" name={metricTitle} fill="#0B2E59" radius={[4, 4, 0, 0]} maxBarSize={48} />
+            <Bar
+              dataKey="metric_value"
+              name={metricTitle}
+              fill="#0B2E59"
+              activeBar={{ fill: '#F37021' }}
+              radius={[4, 4, 0, 0]}
+              maxBarSize={48}
+            />
           </BarChart>
         </ResponsiveContainer>
       </div>
@@ -621,7 +632,7 @@ export default function ChartRenderer({ chartType, data, forceTable = false }) {
               stroke="#0066B2"
               strokeWidth={3}
               dot={{ r: 4, fill: '#0B2E59', strokeWidth: 2, stroke: '#fff' }}
-              activeDot={{ r: 6, fill: '#C8102E' }}
+              activeDot={{ r: 6, fill: '#F37021', stroke: '#fff', strokeWidth: 2 }}
             />
           </LineChart>
         </ResponsiveContainer>

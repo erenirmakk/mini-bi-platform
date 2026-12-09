@@ -7,7 +7,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
+from app.audit import can_access_scoped_resource, get_allowed_department_ids, log_audit
 from app.database import get_db
 from app.models import DataSource, Report, User
 from app.query_engine import execute_dynamic_query
@@ -19,16 +21,24 @@ from app.report_schemas import (
     ReportPreviewRequest,
     ReportUpdate,
 )
-from app.security import (
-    apply_department_scope,
-    check_department_access,
-    get_current_user,
-    require_roles,
-    resolve_target_department_id,
-    write_audit_log,
-)
+from app.security import get_current_user, require_roles
 
 router = APIRouter(prefix="/api/reports", tags=["Reports"])
+
+
+def _report_to_out(rep: Report) -> ReportOut:
+    return ReportOut(
+        id=rep.id,
+        name=rep.name,
+        description=rep.description,
+        datasource_id=rep.datasource_id,
+        datasource_name=rep.datasource.name if rep.datasource else None,
+        chart_type=rep.chart_type,
+        query_config=rep.query_config,
+        department_id=rep.department_id,
+        created_by=rep.created_by,
+        created_at=rep.created_at,
+    )
 
 
 @router.get("", response_model=list[ReportOut])
@@ -36,10 +46,14 @@ async def list_reports(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    stmt = apply_department_scope(select(Report), Report, current_user)
-    stmt = stmt.order_by(Report.created_at.desc())
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    stmt = select(Report).options(selectinload(Report.datasource)).order_by(Report.created_at.desc())
     result = await db.execute(stmt)
-    return result.scalars().all()
+    return [
+        _report_to_out(r)
+        for r in result.scalars().all()
+        if can_access_scoped_resource(current_user, r.department_id, allowed_ids)
+    ]
 
 
 @router.get("/{report_id}", response_model=ReportOut)
@@ -48,11 +62,14 @@ async def get_report(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    report = await db.get(Report, report_id)
+    stmt = select(Report).options(selectinload(Report.datasource)).where(Report.id == report_id)
+    report = (await db.execute(stmt)).scalar_one_or_none()
     if not report:
         raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
-    check_department_access(report.department_id, current_user)
-    return report
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, report.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu rapora erişim yetkiniz yok.")
+    return _report_to_out(report)
 
 
 @router.post("/preview")
@@ -64,7 +81,10 @@ async def preview_report(
     ds = await db.get(DataSource, payload.datasource_id)
     if not ds:
         raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
-    check_department_access(ds.department_id, current_user)
+
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu veri kaynağını sorgulama yetkiniz yok.")
 
     try:
         data = await execute_dynamic_query(ds, payload.query_config, force_refresh=payload.force_refresh)
@@ -83,11 +103,14 @@ async def create_report(
     ds = await db.get(DataSource, payload.datasource_id)
     if not ds:
         raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
-    check_department_access(ds.department_id, current_user)
 
-    target_dept_id = resolve_target_department_id(
-        getattr(payload, "department_id", None), current_user
-    )
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu veri kaynağına erişim yetkiniz yok.")
+
+    if current_user.role != "admin" and current_user.department_id is not None:
+        if payload.department_id not in (allowed_ids or set()):
+            raise HTTPException(status_code=403, detail="Yalnızca kendi biriminiz kapsamında rapor oluşturabilirsiniz.")
 
     report = Report(
         name=payload.name,
@@ -95,30 +118,24 @@ async def create_report(
         datasource_id=payload.datasource_id,
         chart_type=payload.chart_type,
         query_config=payload.query_config.model_dump(),
-        department_id=target_dept_id,
+        department_id=payload.department_id,
         created_by=current_user.id,
     )
     db.add(report)
     await db.flush()
-
-    await write_audit_log(
+    await log_audit(
         db,
         action="report.create",
         user=current_user,
         resource_type="report",
         resource_id=report.id,
-        details={
-            "name": report.name,
-            "datasource_id": report.datasource_id,
-            "chart_type": report.chart_type,
-            "department_id": report.department_id,
-        },
+        details={"name": report.name, "chart_type": report.chart_type, "department_id": report.department_id},
         request=request,
-        commit=False,
     )
     await db.commit()
     await db.refresh(report)
-    return report
+    report.datasource = ds
+    return _report_to_out(report)
 
 
 @router.put("/{report_id}", response_model=ReportOut)
@@ -129,31 +146,36 @@ async def update_report(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_roles(["admin", "analyst"])),
 ):
-    report = await db.get(Report, report_id)
+    stmt = select(Report).options(selectinload(Report.datasource)).where(Report.id == report_id)
+    report = (await db.execute(stmt)).scalar_one_or_none()
     if not report:
         raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
-    check_department_access(report.department_id, current_user)
+
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, report.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu raporu düzenleme yetkiniz yok.")
 
     if payload.name is not None:
         report.name = payload.name
     if payload.description is not None:
         report.description = payload.description
     if payload.datasource_id is not None:
-        new_ds = await db.get(DataSource, payload.datasource_id)
-        if not new_ds:
+        ds = await db.get(DataSource, payload.datasource_id)
+        if not ds:
             raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
-        check_department_access(new_ds.department_id, current_user)
         report.datasource_id = payload.datasource_id
+        report.datasource = ds
     if payload.chart_type is not None:
         report.chart_type = payload.chart_type
     if payload.query_config is not None:
         report.query_config = payload.query_config.model_dump()
     if "department_id" in payload.model_fields_set:
-        report.department_id = resolve_target_department_id(
-            getattr(payload, "department_id", None), current_user
-        )
+        if current_user.role != "admin" and current_user.department_id is not None:
+            if payload.department_id not in (allowed_ids or set()):
+                raise HTTPException(status_code=403, detail="Yalnızca kendi biriminiz kapsamında yetkilendirebilirsiniz.")
+        report.department_id = payload.department_id
 
-    await write_audit_log(
+    await log_audit(
         db,
         action="report.update",
         user=current_user,
@@ -161,11 +183,10 @@ async def update_report(
         resource_id=report.id,
         details={"name": report.name, "department_id": report.department_id},
         request=request,
-        commit=False,
     )
     await db.commit()
     await db.refresh(report)
-    return report
+    return _report_to_out(report)
 
 
 @router.delete("/{report_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -178,20 +199,22 @@ async def delete_report(
     report = await db.get(Report, report_id)
     if not report:
         raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
-    check_department_access(report.department_id, current_user)
 
-    report_name = report.name
-    await write_audit_log(
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, report.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu raporu silme yetkiniz yok.")
+
+    rep_name = report.name
+    await db.delete(report)
+    await log_audit(
         db,
         action="report.delete",
         user=current_user,
         resource_type="report",
         resource_id=report_id,
-        details={"name": report_name},
+        details={"name": rep_name},
         request=request,
-        commit=False,
     )
-    await db.delete(report)
     await db.commit()
 
 
@@ -205,12 +228,14 @@ async def execute_saved_report(
     report = await db.get(Report, report_id)
     if not report:
         raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
-    check_department_access(report.department_id, current_user)
+
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, report.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu rapora erişim yetkiniz yok.")
 
     ds = await db.get(DataSource, report.datasource_id)
     if not ds:
         raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
-    check_department_access(ds.department_id, current_user)
 
     try:
         config = QueryConfig(**report.query_config)
@@ -239,36 +264,35 @@ async def export_report_data(
     report = await db.get(Report, report_id)
     if not report:
         raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
-    check_department_access(report.department_id, current_user)
+
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, report.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu raporu dışa aktarma yetkiniz yok.")
 
     ds = await db.get(DataSource, report.datasource_id)
     if not ds:
         raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
-    check_department_access(ds.department_id, current_user)
 
     config = QueryConfig(**report.query_config)
     result = await execute_dynamic_query(
-        ds, config, global_date_from=global_date_from, global_date_to=global_date_to
+        ds,
+        config,
+        global_date_from=global_date_from,
+        global_date_to=global_date_to,
     )
 
-    rows = result["rows"]
-    await write_audit_log(
+    await log_audit(
         db,
         action="report.export",
         user=current_user,
         resource_type="report",
         resource_id=report.id,
-        details={
-            "name": report.name,
-            "format": format,
-            "row_count": len(rows),
-            "global_date_from": global_date_from,
-            "global_date_to": global_date_to,
-        },
+        details={"name": report.name, "format": format},
         request=request,
         commit=True,
     )
 
+    rows = result["rows"]
     df = pd.DataFrame(rows) if rows else pd.DataFrame(columns=["dimension_value", "metric_value"])
     rename_map = {}
     if "dimension_value" in df.columns and result.get("dimension_label"):

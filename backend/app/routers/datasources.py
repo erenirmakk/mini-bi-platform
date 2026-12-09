@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Uplo
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.audit import can_access_scoped_resource, get_allowed_department_ids, log_audit
 from app.connectors import (
     FileConnector,
     NewsWebConnector,
@@ -23,15 +24,7 @@ from app.schemas import (
     DataSourceUpdate,
     TableSchema,
 )
-from app.security import (
-    apply_department_scope,
-    check_department_access,
-    encrypt_secret,
-    get_current_user,
-    require_roles,
-    resolve_target_department_id,
-    write_audit_log,
-)
+from app.security import encrypt_secret, get_current_user, require_roles
 
 router = APIRouter(prefix="/api/datasources", tags=["Data Sources"])
 
@@ -48,21 +41,34 @@ def _to_out(ds: DataSource) -> DataSourceOut:
     )
 
 
+def _validate_target_scope(user: User, target_dept_id: Optional[int], allowed_ids: Optional[set[int]]) -> None:
+    if user.role == "admin":
+        return
+    if user.department_id is not None and target_dept_id not in (allowed_ids or set()):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Yalnızca kendi biriminiz kapsamında kaynak tanımlayabilirsiniz.",
+        )
+
+
 @router.get("", response_model=list[DataSourceOut])
 async def list_datasources(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    stmt = apply_department_scope(select(DataSource), DataSource, current_user)
-    stmt = stmt.order_by(DataSource.created_at.desc())
-    result = await db.execute(stmt)
-    return [_to_out(ds) for ds in result.scalars().all()]
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    result = await db.execute(select(DataSource).order_by(DataSource.created_at.desc()))
+    items = [
+        ds for ds in result.scalars().all()
+        if can_access_scoped_resource(current_user, ds.department_id, allowed_ids)
+    ]
+    return [_to_out(ds) for ds in items]
 
 
 @router.post("/test")
 async def test_new_connection(
     payload: DataSourceTestRequest,
-    _: User = Depends(require_roles(["admin"])),
+    _: User = Depends(require_roles(["admin", "analyst"])),
 ):
     if payload.source_type == "postgresql":
         connector = PostgresConnector("postgresql", payload.connection_meta, payload.secret)
@@ -81,11 +87,15 @@ async def test_new_connection(
 async def test_existing_connection(
     ds_id: int,
     db: AsyncSession = Depends(get_db),
-    _: User = Depends(require_roles(["admin"])),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
 ):
     ds = await db.get(DataSource, ds_id)
     if not ds:
         raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu veri kaynağına erişim yetkiniz yok.")
+
     connector = get_connector(ds)
     ok, message = await connector.test_connection()
     if not ok:
@@ -98,11 +108,11 @@ async def create_datasource(
     payload: DataSourceCreate,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(require_roles(["admin"])),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
 ):
-    target_dept_id = resolve_target_department_id(
-        getattr(payload, "department_id", None), current_user
-    )
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    _validate_target_scope(current_user, payload.department_id, allowed_ids)
+
     meta = dict(payload.connection_meta)
 
     if payload.source_type == "postgresql":
@@ -110,7 +120,6 @@ async def create_datasource(
         ok, msg = await connector.test_connection()
         if not ok:
             raise HTTPException(status_code=400, detail=msg)
-
     elif payload.source_type == "rest_api":
         connector = RestApiConnector("rest_api", meta, payload.secret)
         try:
@@ -120,7 +129,6 @@ async def create_datasource(
         meta["target_table"] = table_name
         meta["row_count"] = row_count
         meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
-
     elif payload.source_type == "news_web":
         connector = NewsWebConnector("news_web", meta, None)
         try:
@@ -135,26 +143,20 @@ async def create_datasource(
         name=payload.name,
         source_type=payload.source_type,
         connection_meta=meta,
-        encrypted_secret=encrypt_secret(payload.secret) if payload.secret else None,
-        department_id=target_dept_id,
+        encrypted_secret=encrypt_secret(payload.secret),
+        department_id=payload.department_id,
         created_by=current_user.id,
     )
     db.add(ds)
     await db.flush()
-
-    await write_audit_log(
+    await log_audit(
         db,
         action="datasource.create",
         user=current_user,
         resource_type="datasource",
         resource_id=ds.id,
-        details={
-            "name": ds.name,
-            "source_type": ds.source_type,
-            "department_id": ds.department_id,
-        },
+        details={"name": ds.name, "source_type": ds.source_type, "department_id": ds.department_id},
         request=request,
-        commit=False,
     )
     await db.commit()
     await db.refresh(ds)
@@ -168,12 +170,14 @@ async def upload_file_datasource(
     department_id: Optional[int] = Form(None),
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(require_roles(["admin"])),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
 ):
     if not file.filename:
         raise HTTPException(status_code=400, detail="Dosya adı geçersiz.")
 
-    target_dept_id = resolve_target_department_id(department_id, current_user)
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    _validate_target_scope(current_user, department_id, allowed_ids)
+
     content = await file.read()
     try:
         table_name, row_count = await FileConnector.ingest_file(content, file.filename)
@@ -189,26 +193,19 @@ async def upload_file_datasource(
             "row_count": row_count,
         },
         encrypted_secret=None,
-        department_id=target_dept_id,
+        department_id=department_id,
         created_by=current_user.id,
     )
     db.add(ds)
     await db.flush()
-
-    await write_audit_log(
+    await log_audit(
         db,
         action="datasource.upload",
         user=current_user,
         resource_type="datasource",
         resource_id=ds.id,
-        details={
-            "name": ds.name,
-            "filename": file.filename,
-            "row_count": row_count,
-            "department_id": ds.department_id,
-        },
+        details={"name": ds.name, "filename": file.filename, "row_count": row_count, "department_id": department_id},
         request=request,
-        commit=False,
     )
     await db.commit()
     await db.refresh(ds)
@@ -221,19 +218,22 @@ async def update_datasource(
     payload: DataSourceUpdate,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(require_roles(["admin"])),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
 ):
     ds = await db.get(DataSource, ds_id)
     if not ds:
         raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
 
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu veri kaynağını düzenleme yetkiniz yok.")
+
     if payload.name is not None:
         ds.name = payload.name
 
     if "department_id" in payload.model_fields_set:
-        ds.department_id = resolve_target_department_id(
-            getattr(payload, "department_id", None), current_user
-        )
+        _validate_target_scope(current_user, payload.department_id, allowed_ids)
+        ds.department_id = payload.department_id
 
     if payload.connection_meta is not None:
         merged_meta = dict(ds.connection_meta)
@@ -243,7 +243,6 @@ async def update_datasource(
     if payload.secret is not None and payload.secret != "":
         ds.encrypted_secret = encrypt_secret(payload.secret)
 
-    # REST API veya Haber/Web kaynağı ise güncel ayarlarla tabloyu yenile
     if ds.source_type in ("rest_api", "news_web"):
         connector = get_connector(ds)
         assert isinstance(connector, (RestApiConnector, NewsWebConnector))
@@ -258,7 +257,7 @@ async def update_datasource(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Senkronizasyon hatası: {exc}")
 
-    await write_audit_log(
+    await log_audit(
         db,
         action="datasource.update",
         user=current_user,
@@ -266,7 +265,6 @@ async def update_datasource(
         resource_id=ds.id,
         details={"name": ds.name, "department_id": ds.department_id},
         request=request,
-        commit=False,
     )
     await db.commit()
     await db.refresh(ds)
@@ -279,11 +277,15 @@ async def sync_rest_api_datasource(
     ds_id: int,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(require_roles(["admin"])),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
 ):
     ds = await db.get(DataSource, ds_id)
     if not ds:
         raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu veri kaynağına erişim yetkiniz yok.")
+
     if ds.source_type not in ("rest_api", "news_web"):
         raise HTTPException(
             status_code=400,
@@ -305,7 +307,7 @@ async def sync_rest_api_datasource(
     updated_meta["last_synced_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
     ds.connection_meta = updated_meta
 
-    await write_audit_log(
+    await log_audit(
         db,
         action="datasource.sync",
         user=current_user,
@@ -313,7 +315,6 @@ async def sync_rest_api_datasource(
         resource_id=ds.id,
         details={"name": ds.name, "row_count": row_count},
         request=request,
-        commit=False,
     )
     await db.commit()
     await db.refresh(ds)
@@ -326,20 +327,24 @@ async def delete_datasource(
     ds_id: int,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(require_roles(["admin"])),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
 ):
     ds = await db.get(DataSource, ds_id)
     if not ds:
         raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
 
-    ds_name = ds.name
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu veri kaynağını silme yetkiniz yok.")
+
     target_table = (
         ds.connection_meta.get("target_table")
         if ds.source_type in ("file", "rest_api", "news_web")
         else None
     )
-
-    await write_audit_log(
+    ds_name = ds.name
+    await db.delete(ds)
+    await log_audit(
         db,
         action="datasource.delete",
         user=current_user,
@@ -347,9 +352,7 @@ async def delete_datasource(
         resource_id=ds_id,
         details={"name": ds_name},
         request=request,
-        commit=False,
     )
-    await db.delete(ds)
     await db.commit()
 
     if target_table:
@@ -367,7 +370,9 @@ async def get_datasource_schema(
     if not ds:
         raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
 
-    check_department_access(ds.department_id, current_user)
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu veri kaynağı şemasına erişim yetkiniz yok.")
 
     connector = get_connector(ds)
     try:

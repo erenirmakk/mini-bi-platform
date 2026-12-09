@@ -1,12 +1,12 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.config import settings
-from app.database import AsyncSessionLocal
-from app.models import Dashboard, DashboardWidget, DataSource, Report, User
-from app.routers import auth, dashboards, datasources, reports
+from app.database import AsyncSessionLocal, Base, engine
+from app.models import Dashboard, DashboardWidget, DataSource, Department, Report, User
+from app.routers import admin, auth, dashboards, datasources, departments, reports
 from app.security import hash_password
 
 INSECURE_DEFAULT_SECRETS = {
@@ -14,6 +14,26 @@ INSECURE_DEFAULT_SECRETS = {
     "changeme",
     "secret",
 }
+
+SBB_DEFAULT_DEPARTMENTS = [
+    {"code": "SBB-GS", "name": "Genel Sekreterlik"},
+    {"code": "SBB-BIDB", "name": "Bilgi İşlem Dairesi Başkanlığı"},
+    {"code": "SBB-SGDB", "name": "Strateji Geliştirme Dairesi Başkanlığı"},
+    {"code": "SBB-MHDB", "name": "Mali Hizmetler Dairesi Başkanlığı"},
+    {"code": "SBB-FIDB", "name": "Fen İşleri Dairesi Başkanlığı"},
+    {"code": "SBB-UDB", "name": "Ulaşım Dairesi Başkanlığı"},
+    {"code": "SBB-CKDB", "name": "Çevre Koruma ve Kontrol Dairesi Başkanlığı"},
+    {"code": "SBB-PBDB", "name": "Park ve Bahçeler Dairesi Başkanlığı"},
+    {"code": "SBB-SHDB", "name": "Sosyal Hizmetler Dairesi Başkanlığı"},
+    {"code": "SBB-KSIDB", "name": "Kültür ve Sosyal İşler Dairesi Başkanlığı"},
+    {"code": "SBB-IDB", "name": "İtfaiye Dairesi Başkanlığı"},
+    {"code": "SBB-ZDB", "name": "Zabıta Dairesi Başkanlığı"},
+    {"code": "SBB-ISDB", "name": "İmar ve Şehircilik Dairesi Başkanlığı"},
+    {"code": "SBB-EIDB", "name": "Emlak ve İstimlak Dairesi Başkanlığı"},
+    {"code": "SBB-DHDB", "name": "Destek Hizmetleri Dairesi Başkanlığı"},
+    {"code": "SBB-IKEDB", "name": "İnsan Kaynakları ve Eğitim Dairesi Başkanlığı"},
+    {"code": "SBB-BYHIDB", "name": "Basın Yayın ve Halkla İlişkiler Dairesi Başkanlığı"},
+]
 
 
 def _validate_runtime_security() -> None:
@@ -23,6 +43,58 @@ def _validate_runtime_security() -> None:
             raise RuntimeError(
                 "GÜVENLİK HATASI: Üretim ortamında güçlü ve en az 32 karakterlik bir SECRET_KEY tanımlanmalıdır."
             )
+
+
+async def ensure_database_schema() -> None:
+    """Eksik tabloları oluşturur ve mevcut kurulumlara birim kapsamı (department_id) sütunlarını güvenle ekler."""
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+        # Mevcut PostgreSQL hacimlerinde veri kaybı olmadan birim sütunlarını ekle
+        for table_name in ("users", "data_sources", "reports", "dashboards"):
+            await conn.execute(
+                text(
+                    f"ALTER TABLE {table_name} "
+                    f"ADD COLUMN IF NOT EXISTS department_id INTEGER "
+                    f"REFERENCES departments(id) ON DELETE SET NULL"
+                )
+            )
+
+        # Yerel staging/imported_data tablolarının salt-okunur kullanıcı tarafından okunabilmesini garanti et
+        await conn.execute(text("CREATE SCHEMA IF NOT EXISTS imported_data"))
+        await conn.execute(
+            text(
+                """
+                DO $$
+                BEGIN
+                    IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'bi_readonly') THEN
+                        GRANT USAGE ON SCHEMA imported_data TO bi_readonly;
+                        GRANT SELECT ON ALL TABLES IN SCHEMA imported_data TO bi_readonly;
+                        ALTER DEFAULT PRIVILEGES IN SCHEMA imported_data GRANT SELECT ON TABLES TO bi_readonly;
+                    END IF;
+                END
+                $$;
+                """
+            )
+        )
+
+
+async def seed_sbb_departments() -> dict[str, int]:
+    """Birimler tablosu boşsa Samsun Büyükşehir Belediyesi Daire Başkanlıklarını otomatik tanımlar."""
+    async with AsyncSessionLocal() as db:
+        existing = await db.execute(select(Department))
+        rows = existing.scalars().all()
+        if rows:
+            return {d.code: d.id for d in rows if d.code}
+
+        created: list[Department] = []
+        for item in SBB_DEFAULT_DEPARTMENTS:
+            dept = Department(name=item["name"], code=item["code"], parent_id=None)
+            db.add(dept)
+            created.append(dept)
+
+        await db.commit()
+        return {d.code: d.id for d in created if d.code}
 
 
 async def bootstrap_initial_admin() -> None:
@@ -40,12 +112,13 @@ async def bootstrap_initial_admin() -> None:
             full_name=settings.INITIAL_ADMIN_NAME.strip(),
             hashed_password=hash_password(settings.INITIAL_ADMIN_PASSWORD),
             role="admin",
+            department_id=None,
         )
         db.add(admin_user)
         await db.commit()
 
 
-async def seed_initial_data() -> None:
+async def seed_initial_data(dept_map: dict[str, int]) -> None:
     """Yalnızca geliştirme (development) ortamında demo kullanıcıları, SBB veri ambarı, raporlar ve panelleri oluşturur."""
     async with AsyncSessionLocal() as db:
         existing_admin = await db.execute(select(User).where(User.email == "admin@minibi.local"))
@@ -57,18 +130,21 @@ async def seed_initial_data() -> None:
             full_name="Sistem Yöneticisi (Bilgi İşlem)",
             hashed_password=hash_password("Admin123!"),
             role="admin",
+            department_id=dept_map.get("SBB-BIDB"),
         )
         analyst_user = User(
             email="analist@minibi.local",
             full_name="Strateji Geliştirme Analisti",
             hashed_password=hash_password("Analist123!"),
             role="analyst",
+            department_id=dept_map.get("SBB-SGDB"),
         )
         viewer_user = User(
             email="izleyici@minibi.local",
             full_name="Daire Başkanı / Yönetici",
             hashed_password=hash_password("Izleyici123!"),
             role="viewer",
+            department_id=None,
         )
         db.add_all([admin_user, analyst_user, viewer_user])
         await db.flush()
@@ -78,6 +154,7 @@ async def seed_initial_data() -> None:
             source_type="postgresql",
             connection_meta={"use_internal_sample": True, "schema": "imported_data"},
             encrypted_secret=None,
+            department_id=None,
             created_by=admin_user.id,
         )
         db.add(sbb_ds)
@@ -100,6 +177,7 @@ async def seed_initial_data() -> None:
                 "sort_dir": "DESC",
                 "limit": 100,
             },
+            department_id=None,
             created_by=analyst_user.id,
         )
         r_153_kpi = Report(
@@ -118,6 +196,7 @@ async def seed_initial_data() -> None:
                 "sort_dir": "DESC",
                 "limit": 100,
             },
+            department_id=None,
             created_by=analyst_user.id,
         )
         r_sla_kpi = Report(
@@ -136,6 +215,7 @@ async def seed_initial_data() -> None:
                 "sort_dir": "DESC",
                 "limit": 100,
             },
+            department_id=None,
             created_by=analyst_user.id,
         )
         r_daire_butce = Report(
@@ -155,6 +235,7 @@ async def seed_initial_data() -> None:
                 "sort_dir": "DESC",
                 "limit": 50,
             },
+            department_id=None,
             created_by=analyst_user.id,
         )
         r_aylik_butce = Report(
@@ -174,6 +255,7 @@ async def seed_initial_data() -> None:
                 "sort_dir": "ASC",
                 "limit": 100,
             },
+            department_id=None,
             created_by=analyst_user.id,
         )
         r_153_kategori = Report(
@@ -193,6 +275,7 @@ async def seed_initial_data() -> None:
                 "sort_dir": "DESC",
                 "limit": 50,
             },
+            department_id=None,
             created_by=analyst_user.id,
         )
 
@@ -214,6 +297,7 @@ async def seed_initial_data() -> None:
                 "sort_dir": "DESC",
                 "limit": 50,
             },
+            department_id=None,
             created_by=analyst_user.id,
         )
         r_153_daire_sla = Report(
@@ -233,6 +317,7 @@ async def seed_initial_data() -> None:
                 "sort_dir": "DESC",
                 "limit": 50,
             },
+            department_id=None,
             created_by=analyst_user.id,
         )
         r_153_durum = Report(
@@ -252,6 +337,7 @@ async def seed_initial_data() -> None:
                 "sort_dir": "DESC",
                 "limit": 20,
             },
+            department_id=None,
             created_by=analyst_user.id,
         )
         r_153_memnuniyet = Report(
@@ -271,6 +357,7 @@ async def seed_initial_data() -> None:
                 "sort_dir": "DESC",
                 "limit": 50,
             },
+            department_id=None,
             created_by=analyst_user.id,
         )
 
@@ -291,6 +378,7 @@ async def seed_initial_data() -> None:
                 "sort_dir": "DESC",
                 "limit": 100,
             },
+            department_id=None,
             created_by=analyst_user.id,
         )
         r_yatirim_ilce = Report(
@@ -310,6 +398,7 @@ async def seed_initial_data() -> None:
                 "sort_dir": "DESC",
                 "limit": 50,
             },
+            department_id=None,
             created_by=analyst_user.id,
         )
         r_ulasim_hat = Report(
@@ -329,6 +418,7 @@ async def seed_initial_data() -> None:
                 "sort_dir": "DESC",
                 "limit": 20,
             },
+            department_id=None,
             created_by=analyst_user.id,
         )
         r_ulasim_trend = Report(
@@ -348,6 +438,7 @@ async def seed_initial_data() -> None:
                 "sort_dir": "ASC",
                 "limit": 100,
             },
+            department_id=None,
             created_by=analyst_user.id,
         )
 
@@ -362,18 +453,21 @@ async def seed_initial_data() -> None:
         dash_genel = Dashboard(
             title="Genel Yönetim ve Stratejik Performans",
             description="Başkanlık ve Genel Sekreterlik için bütçe, harcama ve vatandaş hizmeti özeti",
+            department_id=None,
             created_by=admin_user.id,
         )
         # --- DASHBOARD 2: ALO 153 ÇÖZÜM MERKEZİ ---
         dash_153 = Dashboard(
             title="ALO 153 Çözüm Merkezi İzleme Paneli",
             description="İlçe ve daire başkanlığı bazında vatandaş talepleri, SLA süreleri ve memnuniyet",
+            department_id=None,
             created_by=admin_user.id,
         )
         # --- DASHBOARD 3: YATIRIM VE ULAŞIM ---
         dash_yatirim = Dashboard(
             title="Yatırım Projeleri ve Toplu Taşıma (SAMULAŞ)",
             description="Fen İşleri proje ödenekleri, ilçe yatırımları ve toplu taşıma biniş istatistikleri",
+            department_id=None,
             created_by=admin_user.id,
         )
         db.add_all([dash_genel, dash_153, dash_yatirim])
@@ -406,10 +500,12 @@ async def seed_initial_data() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _validate_runtime_security()
+    await ensure_database_schema()
+    dept_map = await seed_sbb_departments()
 
     is_dev = settings.APP_ENV.lower() == "development"
     if is_dev and settings.ENABLE_DEMO_SEED:
-        await seed_initial_data()
+        await seed_initial_data(dept_map)
     else:
         await bootstrap_initial_admin()
 
@@ -443,6 +539,8 @@ app.add_middleware(
 )
 
 app.include_router(auth.router)
+app.include_router(departments.router)
+app.include_router(admin.router)
 app.include_router(datasources.router)
 app.include_router(reports.router)
 app.include_router(dashboards.router)
