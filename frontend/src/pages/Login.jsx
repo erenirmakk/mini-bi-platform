@@ -16,9 +16,12 @@ import {
 import { useAuth } from '../context/AuthContext';
 import VarsLogo from '../components/VarsLogo';
 
+const SHOW_DEMO_ACCOUNTS =
+  import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEMO_LOGIN === 'true';
+
 export default function Login() {
-  const [email, setEmail] = useState('admin@minibi.local');
-  const [password, setPassword] = useState('Admin123!');
+  const [email, setEmail] = useState(SHOW_DEMO_ACCOUNTS ? 'admin@minibi.local' : '');
+  const [password, setPassword] = useState(SHOW_DEMO_ACCOUNTS ? '12345678' : '');
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [showForgotNote, setShowForgotNote] = useState(false);
@@ -164,6 +167,7 @@ export default function Login() {
                 <input
                   type="text"
                   required
+                  autoComplete="username"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="Kullanıcı adınız"
@@ -181,6 +185,7 @@ export default function Login() {
                 <input
                   type={showPassword ? 'text' : 'password'}
                   required
+                  autoComplete="current-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Şifreniz"
@@ -228,35 +233,37 @@ export default function Login() {
             </button>
           </form>
 
-          {/* Hızlı Rol Seçimi */}
-          <div className="mt-7 pt-5 border-t border-slate-200/80">
-            <p className="text-[11px] text-slate-400 mb-2 font-medium">
-              Hızlı Rol Seçimi (Test Hesapları):
-            </p>
-            <div className="grid grid-cols-3 gap-2 text-xs">
-              <button
-                type="button"
-                onClick={() => quickFill('admin@minibi.local', 'Admin123!')}
-                className="py-1.5 px-2 bg-white border border-slate-200 rounded-md hover:border-[#0066B2] hover:text-[#0066B2] text-slate-600 font-medium transition"
-              >
-                Yönetici
-              </button>
-              <button
-                type="button"
-                onClick={() => quickFill('analist@minibi.local', 'Analist123!')}
-                className="py-1.5 px-2 bg-white border border-slate-200 rounded-md hover:border-[#0066B2] hover:text-[#0066B2] text-slate-600 font-medium transition"
-              >
-                Analist
-              </button>
-              <button
-                type="button"
-                onClick={() => quickFill('izleyici@minibi.local', 'Izleyici123!')}
-                className="py-1.5 px-2 bg-white border border-slate-200 rounded-md hover:border-[#0066B2] hover:text-[#0066B2] text-slate-600 font-medium transition"
-              >
-                İzleyici
-              </button>
+          {/* Hızlı Rol Seçimi (Yalnızca Geliştirme Ortamında) */}
+          {SHOW_DEMO_ACCOUNTS && (
+            <div className="mt-7 pt-5 border-t border-slate-200/80">
+              <p className="text-[11px] text-slate-400 mb-2 font-medium">
+                Hızlı Rol Seçimi (Test Hesapları):
+              </p>
+              <div className="grid grid-cols-3 gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => quickFill('admin@minibi.local', '12345678')}
+                  className="py-1.5 px-2 bg-white border border-slate-200 rounded-md hover:border-[#0066B2] hover:text-[#0066B2] text-slate-600 font-medium transition"
+                >
+                  Yönetici
+                </button>
+                <button
+                  type="button"
+                  onClick={() => quickFill('analist@minibi.local', 'Analist123!')}
+                  className="py-1.5 px-2 bg-white border border-slate-200 rounded-md hover:border-[#0066B2] hover:text-[#0066B2] text-slate-600 font-medium transition"
+                >
+                  Analist
+                </button>
+                <button
+                  type="button"
+                  onClick={() => quickFill('izleyici@minibi.local', 'Izleyici123!')}
+                  className="py-1.5 px-2 bg-white border border-slate-200 rounded-md hover:border-[#0066B2] hover:text-[#0066B2] text-slate-600 font-medium transition"
+                >
+                  İzleyici
+                </button>
+              </div>
             </div>
-          </div>
+          )}
         </div>
 
         {/* Sağ Panel Alt Kurumsal Footer */}

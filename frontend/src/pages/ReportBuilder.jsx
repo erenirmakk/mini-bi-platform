@@ -76,6 +76,17 @@ const LIMIT_OPTIONS = [
   { value: 100, label: 'Tümü (100)' },
 ];
 
+const DATE_GRANULARITY_OPTIONS = [
+  { value: '', label: 'Ham', titleLabel: '' },
+  { value: 'day', label: 'Gün', titleLabel: 'Günlük' },
+  { value: 'week', label: 'Hafta', titleLabel: 'Haftalık' },
+  { value: 'month', label: 'Ay', titleLabel: 'Aylık' },
+  { value: 'quarter', label: 'Çeyrek', titleLabel: 'Çeyreklik' },
+  { value: 'year', label: 'Yıl', titleLabel: 'Yıllık' },
+];
+
+const MAX_EXTRA_METRICS = 4;
+
 const TURKISH_WORD_MAP = {
   id: 'Kayıt No',
   no: 'No',
@@ -207,10 +218,10 @@ export default function ReportBuilder() {
 
   // Sürükle-bırak durumları
   const [draggingField, setDraggingField] = useState(null); // { tableKey, column }
-  const [activeDropZone, setActiveDropZone] = useState(null); // 'metric' | 'dimension' | 'filter' | 'date' | 'canvas'
+  const [activeDropZone, setActiveDropZone] = useState(null); // 'metric' | 'extra_metric' | 'dimension' | 'series' | 'filter' | 'date' | 'canvas'
   const [uxToast, setUxToast] = useState('');
 
-  // Filtre benzersiz değer önerileri cache { "tableKey::colName": [val1, val2...] }
+  // Filtre benzersiz değer önerileri cache
   const [distinctCache, setDistinctCache] = useState({});
 
   // Düzenleme modu
@@ -225,7 +236,11 @@ export default function ReportBuilder() {
   const [chartType, setChartType] = useState('bar');
   const [metricCol, setMetricCol] = useState('');
   const [aggregation, setAggregation] = useState('COUNT');
+  const [extraMetrics, setExtraMetrics] = useState([]); // [{ column, aggregation }]
   const [dimensionCol, setDimensionCol] = useState('');
+  const [dateGranularity, setDateGranularity] = useState(''); // '' | 'day' | 'week' | 'month' | 'quarter' | 'year'
+  const [seriesCol, setSeriesCol] = useState('');
+  const [stacked, setStacked] = useState(false);
   const [dateCol, setDateCol] = useState('');
   const [sortBy, setSortBy] = useState('metric');
   const [sortDir, setSortDir] = useState('DESC');
@@ -246,6 +261,8 @@ export default function ReportBuilder() {
   const [saveStatus, setSaveStatus] = useState({ type: '', text: '' });
   const [saving, setSaving] = useState(false);
 
+  const supportsMultiSeries = chartType === 'bar' || chartType === 'line' || chartType === 'table';
+
   const notifyUx = (msg) => {
     setUxToast(msg);
     setTimeout(() => setUxToast(''), 3200);
@@ -265,6 +282,11 @@ export default function ReportBuilder() {
     [tables, selectedTableKey]
   );
   const columns = currentTable?.columns || [];
+
+  const isDateDimension = useMemo(() => {
+    if (!dimensionCol) return false;
+    return columns.find((c) => c.name === dimensionCol)?.normalized_type === 'date';
+  }, [columns, dimensionCol]);
 
   // Sütunun benzersiz değerlerini filtre autocomplete için yükle
   const ensureDistinctValues = async (tbl, colName) => {
@@ -312,6 +334,7 @@ export default function ReportBuilder() {
       cols.find((c) => c.normalized_type === 'date') ||
       cols[0];
     setDimensionCol(dimCol?.name || '');
+    setDateGranularity(dimCol?.normalized_type === 'date' ? 'month' : '');
 
     if (isTimeLikeColumn(dimCol)) {
       setSortBy('dimension');
@@ -323,6 +346,9 @@ export default function ReportBuilder() {
 
     const dtCol = cols.find((c) => c.normalized_type === 'date');
     setDateCol(dtCol?.name || '');
+    setExtraMetrics([]);
+    setSeriesCol('');
+    setStacked(false);
     setFilters([]);
   };
 
@@ -357,9 +383,30 @@ export default function ReportBuilder() {
       applySmartDefaults(matchedTbl);
     }
 
-    setDimensionCol(
-      cfg.dimension_column && colNames.has(cfg.dimension_column) ? cfg.dimension_column : ''
+    const resolvedDim =
+      cfg.dimension_column && colNames.has(cfg.dimension_column) ? cfg.dimension_column : '';
+    setDimensionCol(resolvedDim);
+    const dimObj = (matchedTbl?.columns || []).find((c) => c.name === resolvedDim);
+    setDateGranularity(
+      dimObj?.normalized_type === 'date' && cfg.date_granularity ? cfg.date_granularity : ''
     );
+
+    setSeriesCol(
+      cfg.series_column && colNames.has(cfg.series_column) ? cfg.series_column : ''
+    );
+    setStacked(Boolean(cfg.stacked));
+
+    const loadedExtras = Array.isArray(cfg.extra_metrics)
+      ? cfg.extra_metrics
+          .filter((em) => em?.column && colNames.has(em.column))
+          .slice(0, MAX_EXTRA_METRICS)
+          .map((em) => ({
+            column: em.column,
+            aggregation: em.aggregation || 'SUM',
+          }))
+      : [];
+    setExtraMetrics(loadedExtras);
+
     setDateCol(cfg.date_column && colNames.has(cfg.date_column) ? cfg.date_column : '');
     setSortBy(cfg.sort_by || 'metric');
     setSortDir(cfg.sort_dir || 'DESC');
@@ -448,42 +495,42 @@ export default function ReportBuilder() {
     });
   }, [selectedDsId]);
 
-  // Seçili sayfa/tablo değiştiğinde canlı ham veri önizlemesini (Excel tablosu) çek
+  // Seçili sayfa/tablo değiştiğinde canlı ham veri önizlemesini çek
   useEffect(() => {
-  if (!selectedDsId || !currentTable) {
-    setRawPreview(null);
+    if (!selectedDsId || !currentTable) {
+      setRawPreview(null);
+      setRawPreviewError('');
+      return;
+    }
+    let cancelled = false;
+    setRawPreviewLoading(true);
     setRawPreviewError('');
-    return;
-  }
-  let cancelled = false;
-  setRawPreviewLoading(true);
-  setRawPreviewError('');
-  api
-    .get(`/api/datasources/${selectedDsId}/table-preview`, {
-      params: {
-        schema_name: currentTable.schema_name,
-        table_name: currentTable.table_name,
-        limit: 20,
-      },
-    })
-    .then(({ data }) => {
-      if (!cancelled) setRawPreview(data);
-    })
-    .catch((err) => {
-      if (!cancelled) {
-        setRawPreview(null);
-        setRawPreviewError(err.response?.data?.detail || 'Veri önizlemesi yüklenemedi.');
-      }
-    })
-    .finally(() => {
-      if (!cancelled) setRawPreviewLoading(false);
-    });
-  return () => {
-    cancelled = true;
-  };
-}, [selectedDsId, currentTable?.full_name]);
+    api
+      .get(`/api/datasources/${selectedDsId}/table-preview`, {
+        params: {
+          schema_name: currentTable.schema_name,
+          table_name: currentTable.table_name,
+          limit: 20,
+        },
+      })
+      .then(({ data }) => {
+        if (!cancelled) setRawPreview(data);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setRawPreview(null);
+          setRawPreviewError(err.response?.data?.detail || 'Veri önizlemesi yüklenemedi.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setRawPreviewLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedDsId, currentTable?.full_name]);
 
-  // Tablo değiştirme (elle tıklama veya başka sayfadan sürükleme)
+  // Tablo değiştirme
   const switchToTable = (tbl, preserveRole, droppedCol) => {
     if (!tbl) return;
     setSchemaWarning('');
@@ -493,9 +540,12 @@ export default function ReportBuilder() {
     const cols = tbl.columns || [];
     const dtCol = cols.find((c) => c.normalized_type === 'date');
     setDateCol(preserveRole === 'date' ? droppedCol.name : dtCol?.name || '');
+    setExtraMetrics([]);
+    setSeriesCol('');
+    setStacked(false);
     setFilters([]);
 
-    if (preserveRole === 'metric' && droppedCol) {
+    if ((preserveRole === 'metric' || preserveRole === 'extra_metric') && droppedCol) {
       setMetricCol(droppedCol.name);
       const isNum = droppedCol.normalized_type === 'number' && !isIdColumn(droppedCol.name);
       setAggregation(isNum ? 'SUM' : 'COUNT');
@@ -504,10 +554,12 @@ export default function ReportBuilder() {
         cols.find((c) => c.name !== droppedCol.name) ||
         droppedCol;
       setDimensionCol(dimCol?.name || '');
+      setDateGranularity(dimCol?.normalized_type === 'date' ? 'month' : '');
       setSortBy(isTimeLikeColumn(dimCol) ? 'dimension' : 'metric');
       setSortDir(isTimeLikeColumn(dimCol) ? 'ASC' : 'DESC');
     } else if (preserveRole === 'dimension' && droppedCol) {
       setDimensionCol(droppedCol.name);
+      setDateGranularity(droppedCol.normalized_type === 'date' ? 'month' : '');
       setSortBy(isTimeLikeColumn(droppedCol) ? 'dimension' : 'metric');
       setSortDir(isTimeLikeColumn(droppedCol) ? 'ASC' : 'DESC');
       const numCol = cols.find(
@@ -520,6 +572,10 @@ export default function ReportBuilder() {
         setMetricCol(droppedCol.name);
         setAggregation('COUNT');
       }
+    } else if (preserveRole === 'series' && droppedCol) {
+      applySmartDefaults(tbl);
+      setSeriesCol(droppedCol.name);
+      if (!supportsMultiSeries) setChartType('bar');
     } else if (preserveRole === 'filter' && droppedCol) {
       applySmartDefaults(tbl);
       setFilters([{ column: droppedCol.name, operator: 'eq', value: '', value_end: '' }]);
@@ -548,10 +604,34 @@ export default function ReportBuilder() {
     setActiveDropZone(null);
   };
 
+  const appendExtraMetric = (col) => {
+    if (!col) return;
+    if (!supportsMultiSeries) {
+      setChartType('bar');
+    }
+    if (extraMetrics.length >= MAX_EXTRA_METRICS) {
+      notifyUx(`En fazla ${MAX_EXTRA_METRICS + 1} ölçü aynı anda karşılaştırılabilir.`);
+      return;
+    }
+    const isNum = col.normalized_type === 'number' && !isIdColumn(col.name);
+    const defaultAgg = isNum ? 'SUM' : 'COUNT';
+    if (
+      (metricCol === col.name && aggregation === defaultAgg) ||
+      extraMetrics.some((em) => em.column === col.name && em.aggregation === defaultAgg)
+    ) {
+      notifyUx(`"${formatIdentifier(col.name)}" zaten ölçüler arasında.`);
+      return;
+    }
+    if (seriesCol) {
+      setSeriesCol('');
+    }
+    setExtraMetrics((prev) => [...prev, { column: col.name, aggregation: defaultAgg }]);
+    notifyUx(`"${formatIdentifier(col.name)}" karşılaştırma ölçüsü olarak eklendi.`);
+  };
+
   const assignFieldToRole = (tbl, col, role) => {
     if (!tbl || !col) return;
 
-    // Farklı bir Excel sayfasından sürüklenip bırakıldıysa o sayfaya akıllı geçiş yap
     if (tbl.full_name !== selectedTableKey) {
       if (role === 'canvas') {
         const smartRole =
@@ -576,12 +656,22 @@ export default function ReportBuilder() {
       } else {
         setAggregation('COUNT');
       }
-      notifyUx(`"${formatIdentifier(col.name)}" Ölçü (Y) alanına eklendi.`);
+      notifyUx(`"${formatIdentifier(col.name)}" Ana Ölçü (Y) alanına eklendi.`);
+    } else if (resolvedRole === 'extra_metric') {
+      appendExtraMetric(col);
     } else if (resolvedRole === 'dimension') {
       if (chartType === 'kpi') {
         setChartType('bar');
       }
+      if (seriesCol === col.name) {
+        setSeriesCol('');
+      }
       setDimensionCol(col.name);
+      if (col.normalized_type === 'date') {
+        setDateGranularity((prev) => prev || 'month');
+      } else {
+        setDateGranularity('');
+      }
       if (isTimeLikeColumn(col)) {
         setSortBy('dimension');
         setSortDir('ASC');
@@ -590,6 +680,19 @@ export default function ReportBuilder() {
         setSortDir('DESC');
       }
       notifyUx(`"${formatIdentifier(col.name)}" Kategori / Kırılım (X) alanına eklendi.`);
+    } else if (resolvedRole === 'series') {
+      if (col.name === dimensionCol) {
+        notifyUx('Seri (Legend) alanı X ekseni ile aynı sütun olamaz.');
+        return;
+      }
+      if (!supportsMultiSeries) {
+        setChartType('bar');
+      }
+      if (extraMetrics.length > 0) {
+        setExtraMetrics([]);
+      }
+      setSeriesCol(col.name);
+      notifyUx(`"${formatIdentifier(col.name)}" Seri / Renk Kırılımı (Legend) olarak eklendi.`);
     } else if (resolvedRole === 'filter') {
       setFilters((prev) => [
         ...prev,
@@ -641,6 +744,7 @@ export default function ReportBuilder() {
         const districtCol = columns.find((c) => isDistrictColumn(c.name));
         if (districtCol) {
           setDimensionCol(districtCol.name);
+          setDateGranularity('');
           setSortBy('metric');
           setSortDir('DESC');
         }
@@ -661,6 +765,35 @@ export default function ReportBuilder() {
     }
   };
 
+  const handleExtraMetricAggChange = (idx, nextAgg) => {
+    setExtraMetrics((prev) => {
+      const next = [...prev];
+      const item = next[idx];
+      if (!item) return prev;
+      if (nextAgg !== 'COUNT') {
+        const colObj = columns.find((c) => c.name === item.column);
+        if (!colObj || colObj.normalized_type !== 'number') {
+          notifyUx(`"${formatIdentifier(item.column)}" metin sütunu olduğundan yalnızca SAYIM yapılabilir.`);
+          return prev;
+        }
+      }
+      next[idx] = { ...item, aggregation: nextAgg };
+      return next;
+    });
+  };
+
+  const handleAddNextAvailableMetric = () => {
+    const used = new Set([metricCol, ...extraMetrics.map((em) => em.column)]);
+    const nextNum =
+      columns.find((c) => c.normalized_type === 'number' && !isIdColumn(c.name) && !used.has(c.name)) ||
+      columns.find((c) => !used.has(c.name));
+    if (!nextNum) {
+      notifyUx('Karşılaştırılabilecek başka sütun kalmadı.');
+      return;
+    }
+    appendExtraMetric(nextNum);
+  };
+
   // Akıllı kurumsal başlık önerisi
   const suggestedTitle = useMemo(() => {
     if (!metricCol) return '';
@@ -669,14 +802,42 @@ export default function ReportBuilder() {
     if (chartType === 'kpi' || !dimensionCol) {
       return `${aggLabel} ${metricLabel}`;
     }
-    return `${formatIdentifier(dimensionCol)} Bazlı ${aggLabel} ${metricLabel}`;
-  }, [metricCol, aggregation, dimensionCol, chartType]);
+    const granLabel =
+      isDateDimension && dateGranularity
+        ? DATE_GRANULARITY_OPTIONS.find((g) => g.value === dateGranularity)?.titleLabel || ''
+        : '';
+    const prefix = granLabel ? `${granLabel} ` : `${formatIdentifier(dimensionCol)} Bazlı `;
 
-  // Akıllı görselleştirme önerisi (Power BI / Tableau tarzı)
+    if (supportsMultiSeries && seriesCol) {
+      return `${prefix}${formatIdentifier(seriesCol)} Kırılımlı ${aggLabel} ${metricLabel}`;
+    }
+    if (supportsMultiSeries && extraMetrics.length > 0) {
+      const secondLabel = formatIdentifier(extraMetrics[0].column);
+      return `${prefix}${metricLabel} vs ${secondLabel}`;
+    }
+    return `${prefix}${aggLabel} ${metricLabel}`;
+  }, [
+    metricCol,
+    aggregation,
+    dimensionCol,
+    chartType,
+    isDateDimension,
+    dateGranularity,
+    supportsMultiSeries,
+    seriesCol,
+    extraMetrics,
+  ]);
+
+  // Akıllı görselleştirme önerisi
   const smartChartHint = useMemo(() => {
     if (!dimensionCol || chartType === 'kpi') return null;
     const dimObj = columns.find((c) => c.name === dimensionCol);
-    if (isDistrictColumn(dimensionCol) && chartType !== 'samsun_map') {
+    if (
+      isDistrictColumn(dimensionCol) &&
+      chartType !== 'samsun_map' &&
+      !seriesCol &&
+      extraMetrics.length === 0
+    ) {
       return {
         targetType: 'samsun_map',
         text: 'İlçe verisi algılandı — Samsun İlçe Haritası olarak görüntüle',
@@ -689,7 +850,7 @@ export default function ReportBuilder() {
       };
     }
     return null;
-  }, [dimensionCol, columns, chartType]);
+  }, [dimensionCol, columns, chartType, seriesCol, extraMetrics]);
 
   const buildQueryConfig = () => {
     const validFilters = filters.filter((f) => f.column && f.value !== '');
@@ -698,12 +859,32 @@ export default function ReportBuilder() {
         ? Number(kpiTarget)
         : null;
 
+    const effectiveSeries = supportsMultiSeries && seriesCol && seriesCol !== dimensionCol
+      ? seriesCol
+      : null;
+
+    const effectiveExtras =
+      supportsMultiSeries && !effectiveSeries
+        ? extraMetrics.map((em) => ({
+            column: em.column,
+            aggregation: em.aggregation,
+          }))
+        : [];
+
+    const hasMulti = Boolean(effectiveSeries || effectiveExtras.length > 0);
+    const effectiveGranularity =
+      chartType !== 'kpi' && isDateDimension && dateGranularity ? dateGranularity : null;
+
     return {
       schema_name: currentTable.schema_name,
       table_name: currentTable.table_name,
       metric_column: metricCol,
       aggregation,
+      extra_metrics: effectiveExtras,
       dimension_column: chartType === 'kpi' ? null : dimensionCol || null,
+      date_granularity: effectiveGranularity,
+      series_column: effectiveSeries,
+      stacked: chartType === 'bar' && hasMulti ? stacked : false,
       date_column: dateCol || null,
       filters: validFilters,
       sort_by: sortBy,
@@ -744,7 +925,11 @@ export default function ReportBuilder() {
     chartType,
     metricCol,
     aggregation,
+    extraMetrics,
     dimensionCol,
+    dateGranularity,
+    seriesCol,
+    stacked,
     dateCol,
     sortBy,
     sortDir,
@@ -781,6 +966,10 @@ export default function ReportBuilder() {
     setDepartmentId(user?.department_id ?? null);
     setTargetDashboardId('');
     setChartType('bar');
+    setExtraMetrics([]);
+    setDateGranularity('');
+    setSeriesCol('');
+    setStacked(false);
     setRowLimit(20);
     setKpiTarget('');
     setKpiUnit('');
@@ -915,13 +1104,24 @@ export default function ReportBuilder() {
 
   const isDragging = Boolean(draggingField);
   const draggingType = draggingField?.column?.normalized_type;
+  const hasMultiBarSeries = chartType === 'bar' && Boolean(seriesCol || extraMetrics.length > 0);
 
   const getFieldRoles = (tblFullName, colName) => {
     if (tblFullName !== selectedTableKey) return [];
     const roles = [];
     if (metricCol === colName) roles.push({ label: 'Y', cls: 'bg-emerald-100 text-emerald-800' });
+    if (supportsMultiSeries) {
+      extraMetrics.forEach((em, idx) => {
+        if (em.column === colName) {
+          roles.push({ label: `Y${idx + 2}`, cls: 'bg-teal-100 text-teal-800' });
+        }
+      });
+    }
     if (chartType !== 'kpi' && dimensionCol === colName) {
       roles.push({ label: 'X', cls: 'bg-sky-100 text-[#0066B2]' });
+    }
+    if (supportsMultiSeries && seriesCol === colName) {
+      roles.push({ label: 'S', cls: 'bg-indigo-100 text-indigo-800' });
     }
     if (filters.some((f) => f.column === colName)) {
       roles.push({ label: 'F', cls: 'bg-orange-100 text-[#C2410C]' });
@@ -948,12 +1148,11 @@ export default function ReportBuilder() {
             )}
           </div>
           <p className="text-xs text-slate-500 mt-0.5">
-            Sol paneldeki Excel sayfalarından veya alttaki canlı tablodan istediğiniz sütunu sürükleyip grafik alanlarına bırakın.
+            Çoklu ölçü karşılaştırması, seri kırılımı (Legend) veya zaman dönemlemesi için sütunları ilgili raflara sürükleyip bırakın.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {/* Çalışma Alanı Görünüm Anahtarı (Grafik / Bölünmüş / Ham Veri) */}
           <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-[11px] font-semibold">
             <button
               type="button"
@@ -1019,9 +1218,9 @@ export default function ReportBuilder() {
         </div>
       )}
 
-      {/* ANA BI ÇALIŞMA ALANI: Sol Veri/Alanlar Paneli + Sağ Stüdyo */}
+      {/* ANA BI ÇALIŞMA ALANI */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* SOL PANEL: Power BI Tarzı Veri Kaynağı & Sayfalar / Alanlar Ağacı */}
+        {/* SOL PANEL: Veri Kaynağı & Alanlar Ağacı */}
         <aside className="lg:col-span-3 bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden flex flex-col lg:sticky lg:top-4 lg:max-h-[calc(100vh-2rem)]">
           <div className="p-3.5 bg-slate-50 border-b border-slate-200 space-y-2.5">
             <div className="flex items-center justify-between">
@@ -1067,7 +1266,6 @@ export default function ReportBuilder() {
             </div>
           </div>
 
-          {/* Açılır-Kapanır Sayfalar ve Sürüklenebilir Sütunlar */}
           <div className="overflow-y-auto divide-y divide-slate-100 flex-1">
             {tables.length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-400">
@@ -1097,7 +1295,6 @@ export default function ReportBuilder() {
 
                 return (
                   <div key={tbl.full_name} className={isSelectedTable ? 'bg-sky-50/30' : ''}>
-                    {/* Sayfa / Tablo Başlığı */}
                     <div
                       className={`px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer transition ${
                         isSelectedTable
@@ -1138,7 +1335,6 @@ export default function ReportBuilder() {
                       </span>
                     </div>
 
-                    {/* Sürüklenebilir Sütun Listesi */}
                     {isExpanded && (
                       <div className="px-2 pb-2.5 pt-1 space-y-1">
                         {(matchedCols.length > 0 ? matchedCols : tbl.columns).map((col) => {
@@ -1153,7 +1349,7 @@ export default function ReportBuilder() {
                               onDragStart={(e) => handleFieldDragStart(e, tbl, col)}
                               onDragEnd={handleFieldDragEnd}
                               onDoubleClick={() => handleQuickAddField(tbl, col)}
-                              title="Sürükleyip sağdaki raflara veya grafiğe bırakın (ya da çift tıklayarak hızlı ekleyin)"
+                              title="Sürükleyip sağdaki raflara bırakın veya çift tıklayarak hızlı ekleyin"
                               className="group flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg bg-white border border-slate-200/80 hover:border-[#0066B2] hover:shadow-xs cursor-grab active:cursor-grabbing transition select-none"
                             >
                               <div className="flex items-center gap-1.5 min-w-0">
@@ -1205,13 +1401,13 @@ export default function ReportBuilder() {
           </div>
 
           <div className="px-3 py-2 bg-slate-50 border-t border-slate-200 text-[10px] text-slate-500">
-            İpucu: Sütunları sürükleyip raflara bırakın ya da çift tıklayarak otomatik ekleyin.
+            İpucu: Sütunları Y, X veya Seri (Legend) raflarına sürükleyip bırakın.
           </div>
         </aside>
 
-        {/* SAĞ ÇALIŞMA ALANI: Görsel Seçici + Sürükle-Bırak Rafları + Canlı Grafik & Excel Önizleme */}
+        {/* SAĞ ÇALIŞMA ALANI */}
         <div className="lg:col-span-9 space-y-4">
-          {/* 1. Görselleştirme Tipi & Hızlı Kontroller Şeridi */}
+          {/* 1. Görselleştirme Tipi, Sıralama & Sürükle-Bırak Rafları */}
           <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -1236,9 +1432,39 @@ export default function ReportBuilder() {
                 })}
               </div>
 
-              {/* Sıralama ve Top-N Limit Kontrolleri */}
+              {/* Sıralama, Yığılmış/Yan Yana ve Top-N Limit Kontrolleri */}
               {chartType !== 'kpi' && (
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  {hasMultiBarSeries && (
+                    <div
+                      className="inline-flex rounded-lg border border-indigo-200 bg-indigo-50/70 p-0.5"
+                      title="Çoklu serilerin çubuk grafikte yerleşim biçimi"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setStacked(false)}
+                        className={`px-2 py-1 rounded font-semibold transition ${
+                          !stacked
+                            ? 'bg-[#0B2E59] text-white shadow-xs'
+                            : 'text-indigo-700 hover:text-[#0B2E59]'
+                        }`}
+                      >
+                        Yan Yana
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setStacked(true)}
+                        className={`px-2 py-1 rounded font-semibold transition ${
+                          stacked
+                            ? 'bg-[#F37021] text-white shadow-xs'
+                            : 'text-indigo-700 hover:text-[#0B2E59]'
+                        }`}
+                      >
+                        Yığılmış
+                      </button>
+                    </div>
+                  )}
+
                   <div className="inline-flex rounded-lg border border-slate-200 bg-[#F8FAFC] p-0.5">
                     <button
                       type="button"
@@ -1320,9 +1546,9 @@ export default function ReportBuilder() {
               </div>
             )}
 
-            {/* SÜRÜKLE-BIRAK RAFLARI (DROP SHELVES) */}
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 pt-1">
-              {/* RAF 1: Ölçü / Değer (Y Ekseni) */}
+            {/* SÜRÜKLE-BIRAK RAFLARI (Üst 3 Eksen Rafı + Alt 2 Kapsam Rafı) */}
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-6 gap-3 pt-1">
+              {/* RAF 1: Değer / Ölçü (Y Ekseni — Çoklu Ölçü Destekli) */}
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -1330,7 +1556,7 @@ export default function ReportBuilder() {
                 }}
                 onDragLeave={() => activeDropZone === 'metric' && setActiveDropZone(null)}
                 onDrop={(e) => handleDropOnZone(e, 'metric')}
-                className={`p-3 rounded-xl border-2 transition ${
+                className={`xl:col-span-2 p-3 rounded-xl border-2 transition space-y-1.5 ${
                   activeDropZone === 'metric'
                     ? 'border-[#F37021] bg-orange-50/70 scale-[1.01]'
                     : isDragging && draggingType === 'number'
@@ -1338,29 +1564,100 @@ export default function ReportBuilder() {
                     : 'border-dashed border-slate-200 bg-[#F8FAFC]'
                 }`}
               >
-                <div className="flex items-center justify-between mb-1.5">
+                <div className="flex items-center justify-between">
                   <span className="text-[11px] font-extrabold uppercase tracking-wide text-emerald-800 flex items-center gap-1">
                     <Hash size={12} /> Değer / Ölçü (Y)
                   </span>
-                  <span className="text-[10px] text-slate-400">Sürükle bırak</span>
+                  {supportsMultiSeries && !seriesCol && extraMetrics.length < MAX_EXTRA_METRICS ? (
+                    <button
+                      type="button"
+                      onClick={handleAddNextAvailableMetric}
+                      title="İkinci bir karşılaştırma ölçüsü ekle"
+                      className="text-[10px] font-bold text-emerald-700 hover:text-[#F37021] flex items-center gap-0.5"
+                    >
+                      <Plus size={11} /> Ölçü Ekle
+                    </button>
+                  ) : (
+                    <span className="text-[10px] text-slate-400">Sürükle bırak</span>
+                  )}
                 </div>
 
                 {metricCol ? (
-                  <div className="flex items-center gap-1.5 bg-emerald-600 text-white px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-xs">
-                    <select
-                      value={aggregation}
-                      onChange={(e) => handleAggregationChange(e.target.value)}
-                      className="bg-emerald-700/90 text-white text-[10px] font-bold rounded px-1.5 py-0.5 border border-emerald-500 outline-none cursor-pointer"
-                    >
-                      {AGG_OPTIONS.map((a) => (
-                        <option key={a.value} value={a.value} className="text-slate-900 bg-white">
-                          {a.short}
-                        </option>
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-1.5 bg-emerald-600 text-white px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-xs">
+                      <select
+                        value={aggregation}
+                        onChange={(e) => handleAggregationChange(e.target.value)}
+                        className="bg-emerald-700/90 text-white text-[10px] font-bold rounded px-1.5 py-0.5 border border-emerald-500 outline-none cursor-pointer"
+                      >
+                        {AGG_OPTIONS.map((a) => (
+                          <option key={a.value} value={a.value} className="text-slate-900 bg-white">
+                            {a.short}
+                          </option>
+                        ))}
+                      </select>
+                      <span className="truncate flex-1" title={formatIdentifier(metricCol)}>
+                        {formatIdentifier(metricCol)}
+                      </span>
+                    </div>
+
+                    {/* Ek Karşılaştırma Ölçüleri */}
+                    {supportsMultiSeries &&
+                      !seriesCol &&
+                      extraMetrics.map((em, idx) => (
+                        <div
+                          key={`${em.column}-${idx}`}
+                          className="flex items-center gap-1.5 bg-teal-600 text-white px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-xs"
+                        >
+                          <select
+                            value={em.aggregation}
+                            onChange={(e) => handleExtraMetricAggChange(idx, e.target.value)}
+                            className="bg-teal-700/90 text-white text-[10px] font-bold rounded px-1.5 py-0.5 border border-teal-500 outline-none cursor-pointer"
+                          >
+                            {AGG_OPTIONS.map((a) => (
+                              <option key={a.value} value={a.value} className="text-slate-900 bg-white">
+                                {a.short}
+                              </option>
+                            ))}
+                          </select>
+                          <span className="truncate flex-1" title={formatIdentifier(em.column)}>
+                            {formatIdentifier(em.column)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExtraMetrics((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            title="Bu ölçüyü kaldır"
+                            className="text-teal-100 hover:text-white"
+                          >
+                            <X size={13} />
+                          </button>
+                        </div>
                       ))}
-                    </select>
-                    <span className="truncate flex-1" title={formatIdentifier(metricCol)}>
-                      {formatIdentifier(metricCol)}
-                    </span>
+
+                    {/* İkinci Ölçü Sürükle-Bırak Alt Alanı */}
+                    {supportsMultiSeries && !seriesCol && extraMetrics.length < MAX_EXTRA_METRICS && (
+                      <div
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setActiveDropZone('extra_metric');
+                        }}
+                        onDragLeave={(e) => {
+                          e.stopPropagation();
+                          if (activeDropZone === 'extra_metric') setActiveDropZone(null);
+                        }}
+                        onDrop={(e) => handleDropOnZone(e, 'extra_metric')}
+                        className={`px-2 py-1 rounded-md border border-dashed text-[10px] text-center transition ${
+                          activeDropZone === 'extra_metric'
+                            ? 'border-[#F37021] bg-orange-100 text-[#C2410C] font-bold'
+                            : 'border-emerald-300/80 text-emerald-700/80 bg-white/70'
+                        }`}
+                      >
+                        + Karşılaştırma ölçüsü bırak (Y{extraMetrics.length + 2})
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="text-[11px] text-slate-400 py-1.5 text-center">
@@ -1369,13 +1666,13 @@ export default function ReportBuilder() {
                 )}
 
                 {showIdWarning && (
-                  <div className="mt-1.5 text-[10px] text-amber-700 font-medium">
+                  <div className="text-[10px] text-amber-700 font-medium">
                     Kimlik alanı için SAYIM önerilir.
                   </div>
                 )}
               </div>
 
-              {/* RAF 2: Kategori / Kırılım (X Ekseni) */}
+              {/* RAF 2: Kategori / Kırılım (X Ekseni + Zaman Granülaritesi) */}
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -1383,7 +1680,7 @@ export default function ReportBuilder() {
                 }}
                 onDragLeave={() => activeDropZone === 'dimension' && setActiveDropZone(null)}
                 onDrop={(e) => handleDropOnZone(e, 'dimension')}
-                className={`p-3 rounded-xl border-2 transition ${
+                className={`xl:col-span-2 p-3 rounded-xl border-2 transition ${
                   chartType === 'kpi'
                     ? 'border-slate-200 bg-slate-50/70 opacity-60'
                     : activeDropZone === 'dimension'
@@ -1407,18 +1704,54 @@ export default function ReportBuilder() {
                     KPI kartında tek özet değer gösterilir
                   </div>
                 ) : dimensionCol ? (
-                  <div className="flex items-center justify-between gap-1.5 bg-[#0B2E59] text-white px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-xs">
-                    <span className="truncate" title={formatIdentifier(dimensionCol)}>
-                      {formatIdentifier(dimensionCol)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setDimensionCol('')}
-                      title="Kırılımı temizle"
-                      className="text-sky-200 hover:text-white"
-                    >
-                      <X size={13} />
-                    </button>
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-1.5 bg-[#0B2E59] text-white px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-xs">
+                      <span className="truncate" title={formatIdentifier(dimensionCol)}>
+                        {formatIdentifier(dimensionCol)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDimensionCol('');
+                          setDateGranularity('');
+                        }}
+                        title="Kırılımı temizle"
+                        className="text-sky-200 hover:text-white"
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+
+                    {isDateDimension && (
+                      <div className="space-y-1">
+                        <span className="text-[10px] font-semibold text-purple-800 flex items-center gap-1">
+                          <Calendar size={10} /> Zaman Gruplama
+                        </span>
+                        <div className="flex flex-wrap gap-1">
+                          {DATE_GRANULARITY_OPTIONS.map((opt) => {
+                            const active = dateGranularity === opt.value;
+                            return (
+                              <button
+                                key={opt.value || 'raw'}
+                                type="button"
+                                onClick={() => {
+                                  setDateGranularity(opt.value);
+                                  setSortBy('dimension');
+                                  setSortDir('ASC');
+                                }}
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold border transition ${
+                                  active
+                                    ? 'bg-[#F37021] text-white border-[#F37021] shadow-xs'
+                                    : 'bg-white text-slate-600 border-slate-200 hover:border-[#0066B2] hover:text-[#0B2E59]'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="text-[11px] text-slate-400 py-1.5 text-center">
@@ -1427,7 +1760,64 @@ export default function ReportBuilder() {
                 )}
               </div>
 
-              {/* RAF 3: Filtreler */}
+              {/* RAF 3: Seri / Renk Kırılımı (Legend) */}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setActiveDropZone('series');
+                }}
+                onDragLeave={() => activeDropZone === 'series' && setActiveDropZone(null)}
+                onDrop={(e) => handleDropOnZone(e, 'series')}
+                className={`xl:col-span-2 p-3 rounded-xl border-2 transition ${
+                  !supportsMultiSeries
+                    ? 'border-slate-200 bg-slate-50/70 opacity-60'
+                    : activeDropZone === 'series'
+                    ? 'border-[#F37021] bg-orange-50/70 scale-[1.01]'
+                    : isDragging && draggingType !== 'number'
+                    ? 'border-dashed border-indigo-400 bg-indigo-50/40'
+                    : 'border-dashed border-slate-200 bg-[#F8FAFC]'
+                }`}
+              >
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-[11px] font-extrabold uppercase tracking-wide text-indigo-800 flex items-center gap-1">
+                    <Layers size={12} /> Seri / Renk (Legend)
+                  </span>
+                  <span className="text-[10px] text-slate-400">
+                    {supportsMultiSeries ? 'Opsiyonel' : 'Çubuk/Çizgi/Tablo'}
+                  </span>
+                </div>
+
+                {!supportsMultiSeries ? (
+                  <div className="text-[11px] text-slate-400 py-1.5 text-center">
+                    Çubuk, Çizgi veya Tablo seçildiğinde aktif olur
+                  </div>
+                ) : seriesCol ? (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-1.5 bg-indigo-600 text-white px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-xs">
+                      <span className="truncate" title={formatIdentifier(seriesCol)}>
+                        {formatIdentifier(seriesCol)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSeriesCol('')}
+                        title="Seri kırılımını temizle"
+                        className="text-indigo-200 hover:text-white"
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+                    <div className="text-[10px] text-indigo-700/80">
+                      Grafik bu alana göre renklendirilir (En yüksek 8 seri).
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-400 py-1.5 text-center">
+                    Alt kırılım için sütun bırakın (örn: Durum, Birim)
+                  </div>
+                )}
+              </div>
+
+              {/* RAF 4: Filtreler */}
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -1435,7 +1825,7 @@ export default function ReportBuilder() {
                 }}
                 onDragLeave={() => activeDropZone === 'filter' && setActiveDropZone(null)}
                 onDrop={(e) => handleDropOnZone(e, 'filter')}
-                className={`p-3 rounded-xl border-2 transition ${
+                className={`xl:col-span-3 p-3 rounded-xl border-2 transition ${
                   activeDropZone === 'filter'
                     ? 'border-[#F37021] bg-orange-50/70 scale-[1.01]'
                     : isDragging
@@ -1469,13 +1859,13 @@ export default function ReportBuilder() {
                     ))}
                   </div>
                 ) : (
-                  <div className="text-[11px] text-slate-400 py-1.5 text-center">
+                  <div className="text-[11px] text-slate-400 py-1 text-center">
                     Filtrelemek için sütun bırakın
                   </div>
                 )}
               </div>
 
-              {/* RAF 4: Panel Tarih Ekseni */}
+              {/* RAF 5: Panel Tarih Ekseni */}
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -1483,7 +1873,7 @@ export default function ReportBuilder() {
                 }}
                 onDragLeave={() => activeDropZone === 'date' && setActiveDropZone(null)}
                 onDrop={(e) => handleDropOnZone(e, 'date')}
-                className={`p-3 rounded-xl border-2 transition ${
+                className={`xl:col-span-3 p-3 rounded-xl border-2 transition ${
                   activeDropZone === 'date'
                     ? 'border-[#F37021] bg-orange-50/70 scale-[1.01]'
                     : isDragging && draggingType === 'date'
@@ -1493,7 +1883,7 @@ export default function ReportBuilder() {
               >
                 <div className="flex items-center justify-between mb-1.5">
                   <span className="text-[11px] font-extrabold uppercase tracking-wide text-purple-800 flex items-center gap-1">
-                    <Calendar size={12} /> Tarih Ekseni
+                    <Calendar size={12} /> Panel Tarih Ekseni
                   </span>
                   <span className="text-[10px] text-slate-400">Opsiyonel</span>
                 </div>
@@ -1511,14 +1901,14 @@ export default function ReportBuilder() {
                     </button>
                   </div>
                 ) : (
-                  <div className="text-[11px] text-slate-400 py-1.5 text-center">
+                  <div className="text-[11px] text-slate-400 py-1 text-center">
                     Tarih sütunu sürükleyin
                   </div>
                 )}
               </div>
             </div>
 
-            {/* Aktif Filtre Satırları (Akıllı Benzersiz Değer Önerileri ile) */}
+            {/* Aktif Filtre Satırları */}
             {filters.length > 0 && (
               <div className="pt-2 border-t border-slate-100 space-y-2">
                 {filters.map((f, idx) => {
@@ -1604,7 +1994,7 @@ export default function ReportBuilder() {
               </div>
             )}
 
-            {/* KPI Hedef & Kıyaslama Ayarları (Yalnızca KPI seçiliyken) */}
+            {/* KPI Hedef & Kıyaslama Ayarları */}
             {chartType === 'kpi' && (
               <div className="pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-4 gap-2.5 bg-sky-50/50 p-3 rounded-xl">
                 <div>
@@ -1637,7 +2027,7 @@ export default function ReportBuilder() {
                   <select
                     value={kpiDirection}
                     onChange={(e) => setKpiDirection(e.target.value)}
-                    className="w-full px-2 py-1.5 bg-white border border-slate-300 rounded-lg text-xs"
+                    className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs"
                   >
                     <option value="higher_is_better">Artış Olumlu</option>
                     <option value="lower_is_better">Azalış Olumlu</option>
@@ -1656,7 +2046,7 @@ export default function ReportBuilder() {
             )}
           </div>
 
-          {/* 2. CANLI GRAFİK TUVALİ (DOĞRUDAN SÜRÜKLE-BIRAK DESTEKLİ) */}
+          {/* 2. CANLI GRAFİK TUVALİ */}
           {workspaceView !== 'data' && (
             <div
               onDragOver={(e) => {
@@ -1695,6 +2085,16 @@ export default function ReportBuilder() {
                       <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-semibold">
                         {previewData.rows?.length || 0} Kayıt
                       </span>
+                      {previewData.series?.length > 1 && (
+                        <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">
+                          {previewData.series.length} Seri
+                        </span>
+                      )}
+                      {previewData.date_granularity && (
+                        <span className="px-2 py-0.5 rounded-full bg-purple-50 text-purple-700 border border-purple-200 font-semibold">
+                          {DATE_GRANULARITY_OPTIONS.find((g) => g.value === previewData.date_granularity)?.titleLabel}
+                        </span>
+                      )}
                       <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
                         {previewData.cached ? 'Önbellek' : 'Canlı'}
                       </span>
@@ -1726,7 +2126,7 @@ export default function ReportBuilder() {
             </div>
           )}
 
-          {/* 3. CANLI EXCEL / HAM VERİ TABLOSU (BAŞLIKTAN SÜRÜKLE-BIRAK DESTEKLİ) */}
+          {/* 3. CANLI EXCEL / HAM VERİ TABLOSU */}
           {workspaceView !== 'chart' && (
             <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
               <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
@@ -2008,7 +2408,9 @@ export default function ReportBuilder() {
                 filteredReports.map((rep) => {
                   const isScoped = rep.department_id !== null && rep.department_id !== undefined;
                   const canEditRow =
-                    isAdmin || user?.role === 'analyst' || rep.created_by === user?.id;
+                    isAdmin ||
+                    (user?.role === 'analyst' &&
+                      (rep.department_id !== null || rep.created_by === user?.id));
                   const isBeingEdited = editingReportId === rep.id;
 
                   return (

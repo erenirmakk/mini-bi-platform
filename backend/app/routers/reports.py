@@ -1,10 +1,13 @@
 import asyncio
 import io
-from typing import Literal, Optional
+import json
+from typing import Any, Literal, Optional
 
 import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -73,6 +76,137 @@ async def _get_authorized_report_and_datasource(
         )
 
     return report, ds, allowed_ids
+
+
+def _parse_cross_filters_param(raw: Optional[str]) -> list[dict[str, Any]]:
+    """Query string üzerinden JSON olarak gelen çapraz filtre listesini doğrular."""
+    if not raw or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail="Geçersiz cross_filters JSON formatı.")
+
+    if not isinstance(parsed, list):
+        raise HTTPException(status_code=400, detail="cross_filters bir liste olmalıdır.")
+
+    cleaned: list[dict[str, Any]] = []
+    for item in parsed:
+        if isinstance(item, dict) and item.get("column") is not None and "value" in item:
+            entry: dict[str, Any] = {
+                "column": str(item["column"]),
+                "value": item["value"],
+            }
+            if "source_widget_id" in item:
+                entry["source_widget_id"] = item["source_widget_id"]
+            cleaned.append(entry)
+    return cleaned
+
+
+def _build_export_dataframe(result: dict[str, Any]) -> pd.DataFrame:
+    """Tek ölçülü, çok ölçülü ve seri kırılımlı sonuçları insan okunur dışa aktarım tablosuna dönüştürür."""
+    rows: list[dict[str, Any]] = result.get("rows") or []
+    dim_label = result.get("dimension_label")
+    metric_label = result.get("metric_label")
+    series_list = result.get("series") or []
+
+    rename_map: dict[str, str] = {}
+    if dim_label:
+        rename_map["dimension_value"] = str(dim_label)
+    if metric_label:
+        rename_map["metric_value"] = str(metric_label)
+
+    series_keys: list[str] = []
+    for s in series_list:
+        if isinstance(s, dict) and s.get("key"):
+            s_key = str(s["key"])
+            series_keys.append(s_key)
+            if s.get("label"):
+                rename_map[s_key] = str(s["label"])
+
+    if not rows:
+        fallback_cols: list[str] = []
+        if dim_label:
+            fallback_cols.append("dimension_value")
+        fallback_cols.extend(series_keys or ["metric_value"])
+        return pd.DataFrame(columns=fallback_cols).rename(columns=rename_map)
+
+    df = pd.DataFrame(rows)
+
+    internal_cols = [c for c in df.columns if str(c).startswith("_")]
+    if internal_cols:
+        df = df.drop(columns=internal_cols)
+
+    # Çoklu seri / ölçü varsa sütun sırasını net belirle
+    if series_keys:
+        ordered_cols: list[str] = []
+        if "dimension_value" in df.columns:
+            ordered_cols.append("dimension_value")
+        ordered_cols.extend(k for k in series_keys if k in df.columns)
+        # Seri kırılımında genel toplam sütununu sona ekle
+        if result.get("series_column") and "metric_value" in df.columns and "metric_value" not in ordered_cols:
+            ordered_cols.append("metric_value")
+            rename_map["metric_value"] = f"Toplam ({metric_label})" if metric_label else "Toplam"
+        df = df[ordered_cols]
+    elif "dimension_value" in df.columns:
+        other_cols = [c for c in df.columns if c != "dimension_value"]
+        df = df[["dimension_value", *other_cols]]
+
+    return df.rename(columns=rename_map)
+
+
+def _dataframe_to_styled_excel(
+    df: pd.DataFrame,
+    sheet_name: str,
+    filter_rows: Optional[list[tuple[str, str]]] = None,
+) -> io.BytesIO:
+    """DataFrame'i kurumsal SBB biçimlendirmesiyle Excel (.xlsx) akışına dönüştürür."""
+    safe_sheet = (sheet_name or "Rapor Verisi")[:31]
+    excel_buffer = io.BytesIO()
+
+    with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name=safe_sheet)
+        ws = writer.sheets[safe_sheet]
+
+        header_fill = PatternFill(start_color="0B2E59", end_color="0B2E59", fill_type="solid")
+        header_font = Font(color="FFFFFF", bold=True, size=10)
+        header_align = Alignment(horizontal="left", vertical="center")
+
+        ws.freeze_panes = "A2"
+        ws.row_dimensions[1].height = 24
+
+        for col_idx, col_name in enumerate(df.columns, start=1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = header_align
+
+            is_numeric = pd.api.types.is_numeric_dtype(df[col_name])
+            max_len = len(str(col_name))
+
+            for row_idx in range(2, len(df) + 2):
+                val_cell = ws.cell(row=row_idx, column=col_idx)
+                val = val_cell.value
+                if val is not None:
+                    max_len = max(max_len, len(str(val)))
+                if is_numeric and isinstance(val, (int, float)):
+                    val_cell.number_format = "#,##0" if isinstance(val, int) else "#,##0.##"
+
+            ws.column_dimensions[get_column_letter(col_idx)].width = min(max(max_len + 4, 12), 48)
+
+        if filter_rows:
+            filter_df = pd.DataFrame(filter_rows, columns=["Filtre Türü", "Uygulanan Değer"])
+            filter_df.to_excel(writer, index=False, sheet_name="Uygulanan Filtreler")
+            f_ws = writer.sheets["Uygulanan Filtreler"]
+            f_ws.freeze_panes = "A2"
+            for col_idx, col_name in enumerate(filter_df.columns, start=1):
+                f_cell = f_ws.cell(row=1, column=col_idx)
+                f_cell.fill = header_fill
+                f_cell.font = header_font
+                f_ws.column_dimensions[get_column_letter(col_idx)].width = 36
+
+    excel_buffer.seek(0)
+    return excel_buffer
 
 
 @router.get("", response_model=list[ReportOut])
@@ -312,6 +446,7 @@ async def drilldown_saved_report(
             global_date_to=payload.global_date_to,
             limit=payload.limit,
             user=current_user,
+            cross_filters=[cf.model_dump() for cf in payload.cross_filters],
         )
         return {"report_id": report.id, "report_name": report.name, **result}
     except HTTPException:
@@ -342,6 +477,7 @@ async def export_drilldown_data(
             global_date_to=payload.global_date_to,
             limit=2000,
             user=current_user,
+            cross_filters=[cf.model_dump() for cf in payload.cross_filters],
         )
     except HTTPException:
         raise
@@ -378,14 +514,17 @@ async def export_drilldown_data(
             headers={"Content-Disposition": f'attachment; filename="{safe_filename}.csv"'},
         )
 
-    def _build_excel() -> io.BytesIO:
-        excel_buffer = io.BytesIO()
-        with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
-            df.to_excel(writer, index=False, sheet_name="Detay Kayitlar")
-        excel_buffer.seek(0)
-        return excel_buffer
+    filter_rows: list[tuple[str, str]] = [("Seçili Kategori", str(payload.dimension_value))]
+    if payload.global_date_from:
+        filter_rows.append(("Başlangıç Tarihi", payload.global_date_from))
+    if payload.global_date_to:
+        filter_rows.append(("Bitiş Tarihi", payload.global_date_to))
+    for cf in payload.cross_filters:
+        filter_rows.append((f"Çapraz Filtre ({cf.column})", str(cf.value)))
 
-    excel_stream = await asyncio.to_thread(_build_excel)
+    excel_stream = await asyncio.to_thread(
+        _dataframe_to_styled_excel, df, "Detay Kayitlar", filter_rows
+    )
     return StreamingResponse(
         excel_stream,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -400,20 +539,24 @@ async def export_report_data(
     format: Literal["csv", "xlsx"] = Query("csv"),
     global_date_from: Optional[str] = Query(None),
     global_date_to: Optional[str] = Query(None),
+    cross_filters: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     report, ds, _ = await _get_authorized_report_and_datasource(db, report_id, current_user)
+    parsed_cross_filters = _parse_cross_filters_param(cross_filters)
 
     try:
         config = QueryConfig(**report.query_config)
-        result = await execute_dynamic_query(
-            ds,
-            config,
-            global_date_from=global_date_from,
-            global_date_to=global_date_to,
-            user=current_user,
-        )
+        query_kwargs: dict[str, Any] = {
+            "global_date_from": global_date_from,
+            "global_date_to": global_date_to,
+            "user": current_user,
+        }
+        if parsed_cross_filters:
+            query_kwargs["cross_filters"] = parsed_cross_filters
+
+        result = await execute_dynamic_query(ds, config, **query_kwargs)
     except HTTPException:
         raise
     except Exception as exc:
@@ -425,20 +568,16 @@ async def export_report_data(
         user=current_user,
         resource_type="report",
         resource_id=report.id,
-        details={"name": report.name, "format": format},
+        details={
+            "name": report.name,
+            "format": format,
+            "cross_filters_count": len(parsed_cross_filters),
+        },
         request=request,
         commit=True,
     )
 
-    rows = result["rows"]
-    df = pd.DataFrame(rows) if rows else pd.DataFrame(columns=["dimension_value", "metric_value"])
-    rename_map = {}
-    if "dimension_value" in df.columns and result.get("dimension_label"):
-        rename_map["dimension_value"] = result["dimension_label"]
-    if "metric_value" in df.columns and result.get("metric_label"):
-        rename_map["metric_value"] = result["metric_label"]
-    df = df.rename(columns=rename_map)
-
+    df = _build_export_dataframe(result)
     safe_filename = f"rapor_{report.id}"
 
     if format == "csv":
@@ -451,14 +590,17 @@ async def export_report_data(
             headers={"Content-Disposition": f'attachment; filename="{safe_filename}.csv"'},
         )
 
-    def _build_excel() -> io.BytesIO:
-        excel_buffer = io.BytesIO()
-        with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
-            df.to_excel(writer, index=False, sheet_name="Rapor Verisi")
-        excel_buffer.seek(0)
-        return excel_buffer
+    filter_rows: list[tuple[str, str]] = []
+    if global_date_from:
+        filter_rows.append(("Başlangıç Tarihi", global_date_from))
+    if global_date_to:
+        filter_rows.append(("Bitiş Tarihi", global_date_to))
+    for cf in parsed_cross_filters:
+        filter_rows.append((f"Çapraz Filtre ({cf['column']})", str(cf["value"])))
 
-    excel_stream = await asyncio.to_thread(_build_excel)
+    excel_stream = await asyncio.to_thread(
+        _dataframe_to_styled_excel, df, "Rapor Verisi", filter_rows or None
+    )
     return StreamingResponse(
         excel_stream,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

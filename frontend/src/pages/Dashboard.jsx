@@ -12,12 +12,15 @@ import {
   ExternalLink,
   FileSpreadsheet,
   FileText,
+  Filter,
+  GripVertical,
   Hash,
   Info,
   LayoutDashboard,
   Layers,
   LineChart,
   Loader2,
+  MapPin,
   Maximize2,
   Minimize2,
   MonitorPlay,
@@ -32,8 +35,6 @@ import {
   Table2,
   Trash2,
   X,
-  MapPin,
-  GripVertical,
 } from 'lucide-react';
 import api from '../api/client';
 import { useAuth } from '../context/AuthContext';
@@ -99,12 +100,15 @@ export default function Dashboard() {
   const [kioskMode, setKioskMode] = useState(false);
   const [kioskRotateSec, setKioskRotateSec] = useState(0);
 
+  // Çapraz Filtreleme (Cross-Filter) ve Tıklama Modu
+  const [interactionMode, setInteractionMode] = useState('cross_filter');
+  const [crossFilters, setCrossFilters] = useState([]);
+
   // Düzenleme modu ve kart içi tablo görünümü
   const [editMode, setEditMode] = useState(false);
   const [tableViewWidgets, setTableViewWidgets] = useState({});
   const [draggedWidgetIdx, setDraggedWidgetIdx] = useState(null);
   const [dragOverWidgetIdx, setDragOverWidgetIdx] = useState(null);
-  
 
   // Tarih filtresi
   const [dateFrom, setDateFrom] = useState('');
@@ -134,10 +138,13 @@ export default function Dashboard() {
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [toast, setToast] = useState('');
 
+  // Backend yetki politikasıyla birebir uyumlu rol/kapsam kontrolü
+  const isEditorRole = user?.role === 'admin' || user?.role === 'analyst';
   const canManage =
     user?.role === 'admin' ||
-    user?.role === 'analyst' ||
-    (dashboardData && dashboardData.created_by === user?.id);
+    (user?.role === 'analyst' &&
+      dashboardData != null &&
+      (dashboardData.department_id !== null || dashboardData.created_by === user?.id));
 
   const triggerToast = (msg) => {
     setToast(msg);
@@ -150,6 +157,13 @@ export default function Dashboard() {
     }
   }, [dashboardId, dashboards, navigate]);
 
+  // Panel değiştiğinde düzenleme ve çapraz filtre durumunu sıfırla
+  useEffect(() => {
+    setEditMode(false);
+    setTableViewWidgets({});
+    setCrossFilters([]);
+  }, [activeId]);
+
   const loadDashboard = useCallback(
     async (id, forceRefresh = false, silent = false) => {
       if (!id) return;
@@ -159,6 +173,18 @@ export default function Dashboard() {
         if (dateFrom) params.append('global_date_from', dateFrom);
         if (dateTo) params.append('global_date_to', dateTo);
         if (forceRefresh) params.append('force_refresh', 'true');
+        if (crossFilters.length > 0) {
+          params.append(
+            'cross_filters',
+            JSON.stringify(
+              crossFilters.map(({ column, value, source_widget_id }) => ({
+                column,
+                value,
+                source_widget_id,
+              }))
+            )
+          );
+        }
 
         const { data } = await api.get(`/api/dashboards/${id}/load?${params.toString()}`);
         setDashboardData(data);
@@ -174,12 +200,10 @@ export default function Dashboard() {
         if (!silent) setLoading(false);
       }
     },
-    [dateFrom, dateTo]
+    [dateFrom, dateTo, crossFilters]
   );
 
   useEffect(() => {
-    setEditMode(false);
-    setTableViewWidgets({});
     if (activeId) loadDashboard(activeId);
     else setDashboardData(null);
   }, [activeId, loadDashboard]);
@@ -204,18 +228,6 @@ export default function Dashboard() {
     return () => clearInterval(timer);
   }, [kioskMode, kioskRotateSec, dashboards, activeId, navigate]);
 
-  // ESC ile Kiosk Modundan Çıkış
-  useEffect(() => {
-    if (!kioskMode) return;
-    const handleKeyDown = (e) => {
-      if (e.key === 'Escape') {
-        exitKioskMode();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [kioskMode]);
-
   const enterKioskMode = () => {
     setEditMode(false);
     setKioskMode(true);
@@ -225,12 +237,74 @@ export default function Dashboard() {
     }
   };
 
-  const exitKioskMode = () => {
+  const exitKioskMode = useCallback(() => {
     setKioskMode(false);
     setKioskRotateSec(0);
     if (document.fullscreenElement && document.exitFullscreen) {
       document.exitFullscreen().catch(() => {});
     }
+  }, []);
+
+  // ESC tuşu hiyerarşisi: Önce Detay Modalı -> Sonra Tam Ekran Brifing -> En son Kiosk Modu
+  useEffect(() => {
+    if (!drillDownTarget && !focusedWidget && !kioskMode) return;
+    const handleKeyDown = (e) => {
+      if (e.key !== 'Escape') return;
+      if (drillDownTarget) {
+        setDrillDownTarget(null);
+      } else if (focusedWidget) {
+        setFocusedWidget(null);
+      } else if (kioskMode) {
+        exitKioskMode();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [drillDownTarget, focusedWidget, kioskMode, exitKioskMode]);
+
+  // --- Çapraz Filtre (Cross-Filter) Yönetimi ---
+  const toggleCrossFilter = (widget, dimVal) => {
+    if (dimVal === null || dimVal === undefined || String(dimVal).trim() === '') return;
+    const column =
+      widget.data?.dimension_label ||
+      widget.report?.dimension_column ||
+      widget.report?.query_config?.dimension_column;
+    if (!column) return;
+
+    setCrossFilters((prev) => {
+      const existingIdx = prev.findIndex((cf) => cf.column === column);
+      if (existingIdx >= 0) {
+        const current = prev[existingIdx];
+        if (String(current.value) === String(dimVal)) {
+          return prev.filter((_, idx) => idx !== existingIdx);
+        }
+        const next = [...prev];
+        next[existingIdx] = {
+          column,
+          value: dimVal,
+          source_widget_id: widget.widget_id,
+          source_report_name: widget.report.name,
+        };
+        return next;
+      }
+      return [
+        ...prev,
+        {
+          column,
+          value: dimVal,
+          source_widget_id: widget.widget_id,
+          source_report_name: widget.report.name,
+        },
+      ];
+    });
+  };
+
+  const removeCrossFilter = (column) => {
+    setCrossFilters((prev) => prev.filter((cf) => cf.column !== column));
+  };
+
+  const clearCrossFilters = () => {
+    setCrossFilters([]);
   };
 
   // --- Grafik Üzerinden Detaya İnme (Drill-Down) ---
@@ -248,12 +322,26 @@ export default function Dashboard() {
         global_date_from: dateFrom || null,
         global_date_to: dateTo || null,
         limit: 250,
+        cross_filters: crossFilters.map(({ column, value, source_widget_id }) => ({
+          column,
+          value,
+          source_widget_id,
+        })),
       });
       setDrillDownData(data);
     } catch (err) {
       setDrillDownError(err.response?.data?.detail || 'Detay kayıtları yüklenemedi.');
     } finally {
       setDrillDownLoading(false);
+    }
+  };
+
+  const handleWidgetDataPointClick = (widget, dimVal) => {
+    if (editMode) return;
+    if (interactionMode === 'cross_filter') {
+      toggleCrossFilter(widget, dimVal);
+    } else {
+      handleDrillDown(widget.report, dimVal);
     }
   };
 
@@ -267,6 +355,11 @@ export default function Dashboard() {
           dimension_value: drillDownTarget.dimensionValue,
           global_date_from: dateFrom || null,
           global_date_to: dateTo || null,
+          cross_filters: crossFilters.map(({ column, value, source_widget_id }) => ({
+            column,
+            value,
+            source_widget_id,
+          })),
         },
         { responseType: 'blob' }
       );
@@ -375,24 +468,24 @@ export default function Dashboard() {
   };
 
   const handleDropWidget = async (fromIdx, toIdx) => {
-  setDraggedWidgetIdx(null);
-  setDragOverWidgetIdx(null);
-  if (fromIdx === null || toIdx === null || fromIdx === toIdx) return;
+    setDraggedWidgetIdx(null);
+    setDragOverWidgetIdx(null);
+    if (fromIdx === null || toIdx === null || fromIdx === toIdx) return;
 
-  const widgets = [...dashboardData.widgets];
-  const [moved] = widgets.splice(fromIdx, 1);
-  widgets.splice(toIdx, 0, moved);
+    const widgets = [...dashboardData.widgets];
+    const [moved] = widgets.splice(fromIdx, 1);
+    widgets.splice(toIdx, 0, moved);
 
-  const layoutPayload = widgets.map((w, idx) => ({
-    widget_id: w.widget_id,
-    position: { ...w.position, x: (idx % 2) * 6, y: idx * 4 },
-  }));
+    const layoutPayload = widgets.map((w, idx) => ({
+      widget_id: w.widget_id,
+      position: { ...w.position, x: (idx % 2) * 6, y: idx * 4 },
+    }));
 
-  setDashboardData((prev) => ({ ...prev, widgets }));
-  await api.put(`/api/dashboards/${activeId}/layout`, layoutPayload);
-  await loadDashboard(activeId);
-  triggerToast('Widget sırası sürükle-bırak ile güncellendi.');
-};
+    setDashboardData((prev) => ({ ...prev, widgets }));
+    await api.put(`/api/dashboards/${activeId}/layout`, layoutPayload);
+    await loadDashboard(activeId);
+    triggerToast('Widget sırası sürükle-bırak ile güncellendi.');
+  };
 
   const handleCycleWidth = async (widget) => {
     const currentW = widget.position?.w || 6;
@@ -475,15 +568,19 @@ export default function Dashboard() {
         </div>
         <h2 className="text-xl font-extrabold text-[#0B2E59]">Henüz Bir Dashboard Oluşturulmamış</h2>
         <p className="text-sm text-slate-500">
-          Kendi analiz panelinizi oluşturun ve kayıtlı raporlarınızdan istediğiniz grafikleri widget olarak ekleyin.
+          {isEditorRole
+            ? 'Kendi analiz panelinizi oluşturun ve kayıtlı raporlarınızdan istediğiniz grafikleri widget olarak ekleyin.'
+            : 'Birim kapsamınızda görüntülenebilecek bir gösterge paneli henüz tanımlanmamış.'}
         </p>
-        <button
-          type="button"
-          onClick={() => setCreateModalOpen(true)}
-          className="px-5 py-2.5 bg-[#0B2E59] hover:bg-[#0066B2] text-white rounded-xl text-sm font-semibold inline-flex items-center gap-2 shadow-sm transition"
-        >
-          <Plus size={16} /> İlk Dashboard&apos;ını Oluştur
-        </button>
+        {isEditorRole && (
+          <button
+            type="button"
+            onClick={() => setCreateModalOpen(true)}
+            className="px-5 py-2.5 bg-[#0B2E59] hover:bg-[#0066B2] text-white rounded-xl text-sm font-semibold inline-flex items-center gap-2 shadow-sm transition"
+          >
+            <Plus size={16} /> İlk Dashboard&apos;ını Oluştur
+          </button>
+        )}
       </div>
     );
   }
@@ -494,6 +591,11 @@ export default function Dashboard() {
   const wrapperClass = kioskMode
     ? 'fixed inset-0 z-40 bg-[#F1F5F9] overflow-y-auto p-5 sm:p-7 space-y-5'
     : 'space-y-5';
+
+  const chartHint =
+    interactionMode === 'cross_filter'
+      ? 'Paneli çapraz filtrelemek için tıklayın'
+      : 'Alt kayıtları incelemek için tıklayın';
 
   return (
     <div className={wrapperClass}>
@@ -518,7 +620,6 @@ export default function Dashboard() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            {/* Panolar Arası Hızlı Geçiş */}
             {dashboards.length > 1 && (
               <div className="hidden xl:flex items-center gap-1 bg-white/10 p-1 rounded-xl">
                 {dashboards.map((d) => (
@@ -538,7 +639,6 @@ export default function Dashboard() {
               </div>
             )}
 
-            {/* Slayt Otomatik Geçiş */}
             {dashboards.length > 1 && (
               <div className="flex items-center gap-1.5 bg-white/10 border border-white/15 rounded-xl px-2.5 py-1.5 text-xs">
                 <Play size={13} className="text-[#FFB380]" />
@@ -556,7 +656,6 @@ export default function Dashboard() {
               </div>
             )}
 
-            {/* Canlı Yenileme Periyodu */}
             <div className="flex items-center gap-1.5 bg-white/10 border border-white/15 rounded-xl px-2.5 py-1.5 text-xs">
               <Radio
                 size={13}
@@ -651,7 +750,6 @@ export default function Dashboard() {
                 </span>
               )}
 
-              {/* Canlı Otomatik Yenileme Seçici */}
               <div
                 className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition ${
                   autoRefreshSec > 0
@@ -677,7 +775,6 @@ export default function Dashboard() {
                 </select>
               </div>
 
-              {/* Tam Ekran / Kiosk Modu */}
               <button
                 type="button"
                 onClick={enterKioskMode}
@@ -742,7 +839,7 @@ export default function Dashboard() {
             </div>
           </div>
 
-          {/* Hızlı Dönem Seçiciler ve Tarih Aralığı */}
+          {/* Hızlı Dönem Seçiciler, Tıklama Modu ve Tarih Aralığı */}
           <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
               <span className="text-slate-500 font-semibold mr-1">Dönem:</span>
@@ -771,16 +868,89 @@ export default function Dashboard() {
               })}
             </div>
 
-            <DateRangePicker
-              dateFrom={dateFrom}
-              dateTo={dateTo}
-              onChange={(from, to) => {
-                setDateFrom(from);
-                setDateTo(to);
-                setActiveQuickRange(from || to ? '' : 'all');
-              }}
-            />
+            <div className="flex flex-wrap items-center gap-2.5">
+              {/* Grafik Tıklama Davranışı: Çapraz Filtre vs Detaya İn */}
+              <div
+                className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]"
+                title="Grafik dilimine veya çubuğuna tıkladığınızda uygulanacak davranış"
+              >
+                <button
+                  type="button"
+                  onClick={() => setInteractionMode('cross_filter')}
+                  className={`px-2.5 py-1 rounded-md font-semibold flex items-center gap-1 transition ${
+                    interactionMode === 'cross_filter'
+                      ? 'bg-[#F37021] text-white shadow-sm'
+                      : 'text-slate-600 hover:text-[#0B2E59]'
+                  }`}
+                >
+                  <Filter size={12} />
+                  <span>Çapraz Filtre</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInteractionMode('drill_down')}
+                  className={`px-2.5 py-1 rounded-md font-semibold flex items-center gap-1 transition ${
+                    interactionMode === 'drill_down'
+                      ? 'bg-[#0B2E59] text-white shadow-sm'
+                      : 'text-slate-600 hover:text-[#0B2E59]'
+                  }`}
+                >
+                  <Search size={12} />
+                  <span>Detaya İn</span>
+                </button>
+              </div>
+
+              <DateRangePicker
+                dateFrom={dateFrom}
+                dateTo={dateTo}
+                onChange={(from, to) => {
+                  setDateFrom(from);
+                  setDateTo(to);
+                  setActiveQuickRange(from || to ? '' : 'all');
+                }}
+              />
+            </div>
           </div>
+        </div>
+      )}
+
+      {/* AKTİF ÇAPRAZ FİLTRE ÇUBUĞU */}
+      {crossFilters.length > 0 && (
+        <div className="bg-orange-50/90 border border-orange-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="inline-flex items-center gap-1.5 font-bold text-[#C2410C]">
+              <Filter size={14} className="text-[#F37021]" />
+              Aktif Çapraz Filtreler:
+            </span>
+            {crossFilters.map((cf) => (
+              <span
+                key={cf.column}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white border border-orange-300 text-[#0B2E59] font-semibold shadow-xs"
+              >
+                <span className="text-slate-500 font-medium">{formatFieldLabel(cf.column)}:</span>
+                <span className="text-[#C2410C] font-bold">
+                  {formatDimensionValue(cf.value, true)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => removeCrossFilter(cf.column)}
+                  title="Bu filtreyi kaldır"
+                  className="ml-0.5 p-0.5 rounded-full text-slate-400 hover:bg-orange-100 hover:text-[#C8102E] transition"
+                >
+                  <X size={12} />
+                </button>
+              </span>
+            ))}
+            {loading && <Loader2 size={14} className="animate-spin text-[#F37021]" />}
+          </div>
+
+          <button
+            type="button"
+            onClick={clearCrossFilters}
+            className="px-3 py-1 rounded-lg bg-white hover:bg-[#C8102E] text-slate-700 hover:text-white border border-orange-200 text-xs font-semibold transition"
+          >
+            Tüm Filtreleri Temizle
+          </button>
         </div>
       )}
 
@@ -819,7 +989,7 @@ export default function Dashboard() {
               >
                 <Plus size={15} /> İlk Widget&apos;ı Ekle
               </button>
-              {(user?.role === 'admin' || user?.role === 'analyst') && (
+              {isEditorRole && (
                 <Link
                   to="/builder"
                   className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold transition"
@@ -837,6 +1007,9 @@ export default function Dashboard() {
             const widthLabel = wVal === 4 ? '1/3' : wVal === 12 ? 'Tam' : '1/2';
             const isTableView = Boolean(tableViewWidgets[w.widget_id]);
             const canToggleTable = w.report.chart_type !== 'table' && w.report.chart_type !== 'kpi';
+
+            const sourceFilter = crossFilters.find((cf) => cf.source_widget_id === w.widget_id);
+            const appliedCrossFilters = w.data?.applied_cross_filters || [];
 
             return (
               <div
@@ -864,11 +1037,13 @@ export default function Dashboard() {
                     ? dragOverWidgetIdx === idx
                       ? 'border-dashed border-[#F37021] ring-2 ring-[#F37021]/30 bg-orange-50/20'
                       : 'border-dashed border-[#0066B2] ring-2 ring-[#0066B2]/10 cursor-grab active:cursor-grabbing'
+                    : sourceFilter
+                    ? 'border-[#F37021]/60 ring-2 ring-[#F37021]/15 shadow-sm'
                     : 'border-slate-200/90 hover:border-slate-300 shadow-[0_1px_3px_rgba(15,23,42,0.04)] hover:shadow-[0_4px_12px_rgba(15,23,42,0.06)]'
                 } ${draggedWidgetIdx === idx ? 'opacity-50' : ''} transition-all flex flex-col justify-between`}
               >
                 <div className="flex items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-100">
-                  <div className="flex items-center gap-2 min-w-0">
+                  <div className="flex items-center gap-2 min-w-0 flex-wrap">
                     {canManage && editMode && (
                       <span
                         title="Sıralamak için sürükleyip başka bir kartın üzerine bırakın"
@@ -899,6 +1074,32 @@ export default function Dashboard() {
                       </div>
                     )}
 
+                    {sourceFilter && (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#F37021] text-white shrink-0">
+                        <span>Seçili: {formatDimensionValue(sourceFilter.value, true)}</span>
+                        <button
+                          type="button"
+                          onClick={() => removeCrossFilter(sourceFilter.column)}
+                          className="hover:bg-white/20 rounded-full p-0.5"
+                          title="Seçimi temizle"
+                        >
+                          <X size={10} />
+                        </button>
+                      </span>
+                    )}
+
+                    {appliedCrossFilters.length > 0 && (
+                      <span
+                        title={appliedCrossFilters
+                          .map((f) => `${formatFieldLabel(f.column)}: ${formatDimensionValue(f.value, true)}`)
+                          .join(' • ')}
+                        className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-orange-50 text-[#C2410C] border border-orange-200 shrink-0"
+                      >
+                        <Filter size={10} />
+                        Filtrelendi
+                      </span>
+                    )}
+
                     {isTableView && (
                       <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-sky-50 text-[#0066B2] shrink-0">
                         Tablo Görünümü
@@ -906,9 +1107,17 @@ export default function Dashboard() {
                     )}
                   </div>
 
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex items-center gap-1 shrink-0">
                     {!editMode && (
                       <>
+                        <button
+                          type="button"
+                          onClick={() => setFocusedWidget(w)}
+                          title="Tam Ekran Brifing Görünümü"
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-[#0B2E59] hover:bg-slate-100 transition"
+                        >
+                          <Maximize2 size={14} />
+                        </button>
                         {canManage && !kioskMode && (
                           <button
                             type="button"
@@ -925,7 +1134,7 @@ export default function Dashboard() {
                           data={w.data}
                           dateFrom={dateFrom}
                           dateTo={dateTo}
-                          onExpand={() => setFocusedWidget(w)}
+                          crossFilters={crossFilters}
                           canToggleTable={canToggleTable}
                           isTableView={isTableView}
                           onToggleTable={() => toggleWidgetTable(w.widget_id)}
@@ -991,169 +1200,16 @@ export default function Dashboard() {
                     chartType={w.report.chart_type}
                     data={w.data}
                     forceTable={isTableView}
+                    activeFilterValue={sourceFilter?.value ?? null}
+                    interactionHint={chartHint}
                     onDataPointClick={
-                      !editMode ? (dimVal) => handleDrillDown(w.report, dimVal) : null
+                      !editMode ? (dimVal) => handleWidgetDataPointClick(w, dimVal) : null
                     }
                   />
                 )}
               </div>
             );
           })}
-        </div>
-      )}
-
-      {/* DETAYA İNME (DRILL-DOWN) MODALI */}
-      {drillDownTarget && (
-        <div className="fixed inset-0 z-50 bg-slate-900/70 flex items-center justify-center p-4">
-          <div className="bg-white w-full max-w-6xl rounded-2xl shadow-2xl border border-slate-200 overflow-hidden max-h-[88vh] flex flex-col">
-            <div className="bg-[#0B2E59] text-white px-6 py-4 flex flex-wrap items-center justify-between gap-3 border-b-2 border-[#F37021] shrink-0">
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-[10px] uppercase tracking-widest text-[#FFB380] font-bold">
-                    Detay Kayıt İncelemesi (Drill-Down)
-                  </span>
-                  <span className="px-2.5 py-0.5 rounded-full bg-[#F37021] text-white text-xs font-bold">
-                    {formatDimensionValue(drillDownTarget.dimensionValue, true) || 'Boş Değer'}
-                  </span>
-                </div>
-                <h3 className="text-base sm:text-lg font-bold truncate mt-0.5">
-                  {drillDownTarget.report.name}
-                </h3>
-              </div>
-
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  disabled={!drillDownData?.rows?.length || Boolean(drillDownExporting)}
-                  onClick={() => handleExportDrillDown('xlsx')}
-                  className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 transition"
-                >
-                  {drillDownExporting === 'xlsx' ? (
-                    <Loader2 size={14} className="animate-spin" />
-                  ) : (
-                    <FileSpreadsheet size={14} className="text-emerald-300" />
-                  )}
-                  Excel
-                </button>
-                <button
-                  type="button"
-                  disabled={!drillDownData?.rows?.length || Boolean(drillDownExporting)}
-                  onClick={() => handleExportDrillDown('csv')}
-                  className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 transition"
-                >
-                  {drillDownExporting === 'csv' ? (
-                    <Loader2 size={14} className="animate-spin" />
-                  ) : (
-                    <FileText size={14} className="text-[#FFB380]" />
-                  )}
-                  CSV
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDrillDownTarget(null)}
-                  className="p-1.5 bg-white/10 hover:bg-[#C8102E] rounded-lg text-white transition"
-                >
-                  <X size={18} />
-                </button>
-              </div>
-            </div>
-
-            {/* Arama ve Özet Bilgi Çubuğu */}
-            {drillDownData && (
-              <div className="px-6 py-3 bg-[#F8FAFC] border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
-                <div className="relative flex-1 min-w-[220px] max-w-md">
-                  <Search size={14} className="absolute left-3 top-2.5 text-slate-400" />
-                  <input
-                    type="text"
-                    value={drillDownSearch}
-                    onChange={(e) => setDrillDownSearch(e.target.value)}
-                    placeholder="Detay kayıtları içinde ara..."
-                    className="w-full pl-9 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#0066B2]"
-                  />
-                </div>
-                <div className="text-xs text-slate-600 font-medium">
-                  Toplam <strong className="text-[#0B2E59]">{drillDownData.total_count}</strong> eşleşen kayıttan{' '}
-                  <strong className="text-[#0066B2]">{filteredDrillDownRows.length}</strong> satır gösteriliyor
-                </div>
-              </div>
-            )}
-
-            {/* Tablo İçeriği */}
-            <div className="overflow-auto flex-1">
-              {drillDownLoading ? (
-                <div className="p-12 flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
-                  <Loader2 size={24} className="animate-spin text-[#0066B2]" />
-                  <span>Seçilen kategoriye ait alt kayıtlar getiriliyor...</span>
-                </div>
-              ) : drillDownError ? (
-                <div className="p-6">
-                  <div className="p-4 rounded-xl bg-red-50 border border-red-200 text-xs text-[#C8102E]">
-                    {drillDownError}
-                  </div>
-                </div>
-              ) : filteredDrillDownRows.length === 0 ? (
-                <div className="p-12 text-center text-xs text-slate-400">
-                  Gösterilecek detay kaydı bulunamadı.
-                </div>
-              ) : (
-                <table className="w-full text-xs text-left border-collapse">
-                  <thead className="bg-slate-50 text-slate-700 border-b border-slate-200 sticky top-0 z-10">
-                    <tr>
-                      <th className="px-3.5 py-2.5 font-semibold text-slate-400 w-10">#</th>
-                      {drillDownData.columns.map((col) => (
-                        <th
-                          key={col.name}
-                          className="px-3.5 py-2.5 font-bold text-[#0B2E59] whitespace-nowrap"
-                        >
-                          {formatFieldLabel(col.name)}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {filteredDrillDownRows.map((row, rIdx) => (
-                      <tr key={rIdx} className="odd:bg-white even:bg-slate-50/50 hover:bg-sky-50/60">
-                        <td className="px-3.5 py-2 font-mono text-slate-400">{rIdx + 1}</td>
-                        {drillDownData.columns.map((col) => {
-                          const cellVal = row[col.name];
-                          const strVal = cellVal === null || cellVal === undefined ? '' : String(cellVal);
-                          const isUrl = /^https?:\/\//i.test(strVal);
-                          return (
-                            <td
-                              key={col.name}
-                              className={`px-3.5 py-2 ${
-                                col.normalized_type === 'number'
-                                  ? 'font-mono font-semibold text-[#0B2E59] whitespace-nowrap'
-                                  : 'text-slate-700 max-w-xs truncate'
-                              }`}
-                              title={strVal}
-                            >
-                              {cellVal === null || cellVal === undefined || strVal === '' ? (
-                                <span className="text-slate-300 italic">—</span>
-                              ) : isUrl ? (
-                                <a
-                                  href={strVal}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 text-[#0066B2] hover:text-[#F37021] font-semibold underline"
-                                >
-                                  Kaynağa Git <ExternalLink size={11} />
-                                </a>
-                              ) : col.normalized_type === 'number' && typeof cellVal === 'number' ? (
-                                cellVal.toLocaleString('tr-TR', { maximumFractionDigits: 2 })
-                              ) : (
-                                strVal
-                              )}
-                            </td>
-                          );
-                        })}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-          </div>
         </div>
       )}
 
@@ -1213,7 +1269,7 @@ export default function Dashboard() {
               {filteredReports.length === 0 ? (
                 <div className="py-10 text-center space-y-2">
                   <p className="text-sm text-slate-500">Uygun kayıtlı rapor bulunamadı.</p>
-                  {(user?.role === 'admin' || user?.role === 'analyst') && (
+                  {isEditorRole && (
                     <Link
                       to="/builder"
                       onClick={() => setShowWidgetPicker(false)}
@@ -1401,6 +1457,7 @@ export default function Dashboard() {
                   data={focusedWidget.data}
                   dateFrom={dateFrom}
                   dateTo={dateTo}
+                  crossFilters={crossFilters}
                   variant="modal"
                 />
                 <button
@@ -1417,6 +1474,7 @@ export default function Dashboard() {
                 <ChartRenderer
                   chartType={focusedWidget.report.chart_type}
                   data={focusedWidget.data}
+                  interactionHint="Alt kayıtları incelemek için tıklayın"
                   onDataPointClick={(dimVal) => handleDrillDown(focusedWidget.report, dimVal)}
                 />
               </div>
@@ -1425,9 +1483,162 @@ export default function Dashboard() {
         </div>
       )}
 
+      {/* DETAYA İNME (DRILL-DOWN) MODALI (Tam Ekran Brifing Modalının Üstünde: z-[60]) */}
+      {drillDownTarget && (
+        <div className="fixed inset-0 z-[60] bg-slate-900/70 flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-6xl rounded-2xl shadow-2xl border border-slate-200 overflow-hidden max-h-[88vh] flex flex-col">
+            <div className="bg-[#0B2E59] text-white px-6 py-4 flex flex-wrap items-center justify-between gap-3 border-b-2 border-[#F37021] shrink-0">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[10px] uppercase tracking-widest text-[#FFB380] font-bold">
+                    Detay Kayıt İncelemesi (Drill-Down)
+                  </span>
+                  <span className="px-2.5 py-0.5 rounded-full bg-[#F37021] text-white text-xs font-bold">
+                    {formatDimensionValue(drillDownTarget.dimensionValue, true) || 'Boş Değer'}
+                  </span>
+                </div>
+                <h3 className="text-base sm:text-lg font-bold truncate mt-0.5">
+                  {drillDownTarget.report.name}
+                </h3>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={!drillDownData?.rows?.length || Boolean(drillDownExporting)}
+                  onClick={() => handleExportDrillDown('xlsx')}
+                  className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 transition"
+                >
+                  {drillDownExporting === 'xlsx' ? (
+                    <Loader2 size={14} className="animate-spin" />
+                  ) : (
+                    <FileSpreadsheet size={14} className="text-emerald-300" />
+                  )}
+                  Excel
+                </button>
+                <button
+                  type="button"
+                  disabled={!drillDownData?.rows?.length || Boolean(drillDownExporting)}
+                  onClick={() => handleExportDrillDown('csv')}
+                  className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 transition"
+                >
+                  {drillDownExporting === 'csv' ? (
+                    <Loader2 size={14} className="animate-spin" />
+                  ) : (
+                    <FileText size={14} className="text-[#FFB380]" />
+                  )}
+                  CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDrillDownTarget(null)}
+                  className="p-1.5 bg-white/10 hover:bg-[#C8102E] rounded-lg text-white transition"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+            </div>
+
+            {drillDownData && (
+              <div className="px-6 py-3 bg-[#F8FAFC] border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
+                <div className="relative flex-1 min-w-[220px] max-w-md">
+                  <Search size={14} className="absolute left-3 top-2.5 text-slate-400" />
+                  <input
+                    type="text"
+                    value={drillDownSearch}
+                    onChange={(e) => setDrillDownSearch(e.target.value)}
+                    placeholder="Detay kayıtları içinde ara..."
+                    className="w-full pl-9 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#0066B2]"
+                  />
+                </div>
+                <div className="text-xs text-slate-600 font-medium">
+                  Toplam <strong className="text-[#0B2E59]">{drillDownData.total_count}</strong> eşleşen kayıttan{' '}
+                  <strong className="text-[#0066B2]">{filteredDrillDownRows.length}</strong> satır gösteriliyor
+                </div>
+              </div>
+            )}
+
+            <div className="overflow-auto flex-1">
+              {drillDownLoading ? (
+                <div className="p-12 flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
+                  <Loader2 size={24} className="animate-spin text-[#0066B2]" />
+                  <span>Seçilen kategoriye ait alt kayıtlar getiriliyor...</span>
+                </div>
+              ) : drillDownError ? (
+                <div className="p-6">
+                  <div className="p-4 rounded-xl bg-red-50 border border-red-200 text-xs text-[#C8102E]">
+                    {drillDownError}
+                  </div>
+                </div>
+              ) : filteredDrillDownRows.length === 0 ? (
+                <div className="p-12 text-center text-xs text-slate-400">
+                  Gösterilecek detay kaydı bulunamadı.
+                </div>
+              ) : (
+                <table className="w-full text-xs text-left border-collapse">
+                  <thead className="bg-slate-50 text-slate-700 border-b border-slate-200 sticky top-0 z-10">
+                    <tr>
+                      <th className="px-3.5 py-2.5 font-semibold text-slate-400 w-10">#</th>
+                      {drillDownData.columns.map((col) => (
+                        <th
+                          key={col.name}
+                          className="px-3.5 py-2.5 font-bold text-[#0B2E59] whitespace-nowrap"
+                        >
+                          {formatFieldLabel(col.name)}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredDrillDownRows.map((row, rIdx) => (
+                      <tr key={rIdx} className="odd:bg-white even:bg-slate-50/50 hover:bg-sky-50/60">
+                        <td className="px-3.5 py-2 font-mono text-slate-400">{rIdx + 1}</td>
+                        {drillDownData.columns.map((col) => {
+                          const cellVal = row[col.name];
+                          const strVal = cellVal === null || cellVal === undefined ? '' : String(cellVal);
+                          const isUrl = /^https?:\/\//i.test(strVal);
+                          return (
+                            <td
+                              key={col.name}
+                              className={`px-3.5 py-2 ${
+                                col.normalized_type === 'number'
+                                  ? 'font-mono font-semibold text-[#0B2E59] whitespace-nowrap'
+                                  : 'text-slate-700 max-w-xs truncate'
+                              }`}
+                              title={strVal}
+                            >
+                              {cellVal === null || cellVal === undefined || strVal === '' ? (
+                                <span className="text-slate-300 italic">—</span>
+                              ) : isUrl ? (
+                                <a
+                                  href={strVal}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-[#0066B2] hover:text-[#F37021] font-semibold underline"
+                                >
+                                  Kaynağa Git <ExternalLink size={11} />
+                                </a>
+                              ) : col.normalized_type === 'number' && typeof cellVal === 'number' ? (
+                                cellVal.toLocaleString('tr-TR', { maximumFractionDigits: 2 })
+                              ) : (
+                                strVal
+                              )}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Sağ Alt Toast Bildirimi */}
       {toast && (
-        <div className="fixed bottom-5 right-5 z-50 bg-[#0B2E59] text-white px-4 py-3 rounded-xl shadow-xl border border-white/15 flex items-center gap-2.5 text-xs font-medium">
+        <div className="fixed bottom-5 right-5 z-[70] bg-[#0B2E59] text-white px-4 py-3 rounded-xl shadow-xl border border-white/15 flex items-center gap-2.5 text-xs font-medium">
           <CheckCircle2 size={16} className="text-[#F37021]" />
           <span>{toast}</span>
         </div>

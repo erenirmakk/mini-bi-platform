@@ -15,12 +15,28 @@ class FilterCondition(BaseModel):
     value_end: Optional[Any] = None
 
 
+class CrossFilterItem(BaseModel):
+    column: str = Field(..., min_length=1, max_length=100)
+    value: Any = None
+    source_widget_id: Optional[int] = None
+
+
+class MetricSpec(BaseModel):
+    column: str = Field(..., min_length=1, max_length=100)
+    aggregation: Literal["SUM", "COUNT", "AVG", "MIN", "MAX"] = "SUM"
+    label: Optional[str] = Field(default=None, max_length=120)
+
+
 class QueryConfig(BaseModel):
     schema_name: str = "imported_data"
     table_name: str
     metric_column: str
     aggregation: Literal["SUM", "COUNT", "AVG", "MIN", "MAX"] = "SUM"
+    extra_metrics: list[MetricSpec] = Field(default_factory=list, max_length=4)
     dimension_column: Optional[str] = None
+    date_granularity: Optional[Literal["day", "week", "month", "quarter", "year"]] = None
+    series_column: Optional[str] = None
+    stacked: bool = False
     date_column: Optional[str] = None
     filters: list[FilterCondition] = Field(default_factory=list)
     sort_by: Optional[str] = None
@@ -78,6 +94,7 @@ class ReportExecuteRequest(BaseModel):
     global_date_from: Optional[str] = None
     global_date_to: Optional[str] = None
     force_refresh: bool = False
+    cross_filters: list[CrossFilterItem] = Field(default_factory=list)
 
 
 class ReportDrillDownRequest(BaseModel):
@@ -85,6 +102,7 @@ class ReportDrillDownRequest(BaseModel):
     global_date_from: Optional[str] = None
     global_date_to: Optional[str] = None
     limit: int = Field(default=250, ge=1, le=2000)
+    cross_filters: list[CrossFilterItem] = Field(default_factory=list)
 
 
 class WidgetAddRequest(BaseModel):

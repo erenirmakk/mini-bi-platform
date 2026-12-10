@@ -1,5 +1,6 @@
 import asyncio
-from typing import Optional
+import json
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
@@ -26,6 +27,36 @@ from app.security import (
 )
 
 router = APIRouter(prefix="/api/dashboards", tags=["Dashboards"])
+
+MAX_CROSS_FILTERS = 10
+
+
+def _parse_cross_filters(raw: Optional[str]) -> list[dict[str, Any]]:
+    if not raw or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail="Geçersiz çapraz filtre JSON formatı.") from exc
+
+    if not isinstance(parsed, list):
+        raise HTTPException(status_code=400, detail="Çapraz filtreler bir liste olmalıdır.")
+
+    cleaned: list[dict[str, Any]] = []
+    for item in parsed[:MAX_CROSS_FILTERS]:
+        if not isinstance(item, dict):
+            continue
+        col = str(item.get("column") or "").strip()
+        val = item.get("value")
+        if not col or val is None or (isinstance(val, str) and val.strip() == ""):
+            continue
+        raw_src = item.get("source_widget_id")
+        try:
+            src_id = int(raw_src) if raw_src is not None else None
+        except (ValueError, TypeError):
+            src_id = None
+        cleaned.append({"column": col, "value": val, "source_widget_id": src_id})
+    return cleaned
 
 
 @router.get("")
@@ -193,6 +224,7 @@ async def load_dashboard_with_widgets(
     global_date_from: Optional[str] = Query(None),
     global_date_to: Optional[str] = Query(None),
     force_refresh: bool = Query(False),
+    cross_filters: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -214,6 +246,8 @@ async def load_dashboard_with_widgets(
     if not can_access_scoped_resource(current_user, dashboard.department_id, allowed_ids):
         raise HTTPException(status_code=403, detail="Bu panele erişim yetkiniz yok.")
 
+    parsed_cross_filters = _parse_cross_filters(cross_filters)
+
     async def _fetch_single_widget(widget: DashboardWidget) -> dict:
         rep: Report = widget.report
         ds: Optional[DataSource] = rep.datasource if rep else None
@@ -226,6 +260,9 @@ async def load_dashboard_with_widgets(
                 raise HTTPException(status_code=403, detail="Bu raporun veri kaynağına erişim yetkiniz yok.")
 
             config = QueryConfig(**rep.query_config)
+            widget_cf = [
+                cf for cf in parsed_cross_filters if cf.get("source_widget_id") != widget.id
+            ]
             query_res = await execute_dynamic_query(
                 ds,
                 config,
@@ -233,6 +270,8 @@ async def load_dashboard_with_widgets(
                 global_date_to=global_date_to,
                 force_refresh=force_refresh,
                 user=current_user,
+                allowed_department_ids=allowed_ids,
+                cross_filters=widget_cf,
             )
             return {
                 "widget_id": widget.id,
@@ -243,6 +282,7 @@ async def load_dashboard_with_widgets(
                     "description": rep.description,
                     "chart_type": rep.chart_type,
                     "datasource_name": ds.name,
+                    "dimension_column": config.dimension_column,
                 },
                 "data": query_res,
                 "error": None,
@@ -257,6 +297,7 @@ async def load_dashboard_with_widgets(
                     "description": rep.description if rep else None,
                     "chart_type": rep.chart_type if rep else "table",
                     "datasource_name": ds.name if ds else "",
+                    "dimension_column": None,
                 },
                 "data": None,
                 "error": exc.detail,
@@ -271,6 +312,7 @@ async def load_dashboard_with_widgets(
                     "description": rep.description if rep else None,
                     "chart_type": rep.chart_type if rep else "table",
                     "datasource_name": ds.name if ds else "",
+                    "dimension_column": None,
                 },
                 "data": None,
                 "error": str(exc),

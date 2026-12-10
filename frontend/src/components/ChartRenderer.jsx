@@ -1,6 +1,6 @@
 import {
   ResponsiveContainer, BarChart, Bar, LineChart, Line,
-  PieChart, Pie, Cell, XAxis, YAxis, Tooltip, CartesianGrid
+  PieChart, Pie, Cell, XAxis, YAxis, Tooltip, CartesianGrid, Legend
 } from 'recharts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -24,14 +24,22 @@ import autoTable from 'jspdf-autotable';
 import api from '../api/client';
 import SamsunDistrictMap from './SamsunDistrictMap';
 
-// SBB Kurumsal Grafik Renk Dizisi (Lacivert, Mavi, Turuncu, Turkuaz, Kırmızı, Zümrüt, Arduvaz)
-const SBB_COLORS = ['#0B2E59', '#0066B2', '#F37021', '#00B4D8', '#C8102E', '#0D9488', '#6366F1'];
+// SBB Kurumsal Grafik Renk Dizisi (Lacivert, Mavi, Turuncu, Turkuaz, Kırmızı, Zümrüt, İndigo, Amber)
+const SBB_COLORS = ['#0B2E59', '#0066B2', '#F37021', '#00B4D8', '#C8102E', '#0D9488', '#6366F1', '#D97706'];
 
 const MONTHS_SHORT_TR = ['Oca', 'Şub', 'Mar', 'Nis', 'May', 'Haz', 'Tem', 'Ağu', 'Eyl', 'Eki', 'Kas', 'Ara'];
 const MONTHS_FULL_TR = [
   'Ocak', 'Şubat', 'Mart', 'Nisan', 'Mayıs', 'Haziran',
   'Temmuz', 'Ağustos', 'Eylül', 'Ekim', 'Kasım', 'Aralık',
 ];
+
+const GRANULARITY_LABELS_TR = {
+  day: 'Günlük',
+  week: 'Haftalık',
+  month: 'Aylık',
+  quarter: 'Çeyreklik',
+  year: 'Yıllık',
+};
 
 const TURKISH_WORD_MAP = {
   id: 'Kayıt No',
@@ -45,6 +53,7 @@ const TURKISH_WORD_MAP = {
   daire: 'Daire',
   baskanligi: 'Başkanlığı',
   tutar: 'Tutar',
+  tutari: 'Tutarı',
   miktar: 'Miktar',
   adet: 'Adet',
   sayi: 'Sayı',
@@ -65,6 +74,8 @@ const TURKISH_WORD_MAP = {
   gelir: 'Gelir',
   gider: 'Gider',
   butce: 'Bütçe',
+  harcanan: 'Harcanan',
+  ayrilan: 'Ayrılan',
   alo153: 'ALO 153',
   baslik: 'Başlık',
   ozet: 'Özet',
@@ -115,7 +126,20 @@ export const formatMetricLabel = (raw) => {
 
 export const formatDimensionValue = (val, fullMonth = false) => {
   if (val === null || val === undefined) return '';
-  const text = String(val);
+  const text = String(val).trim();
+
+  // Günlük / ISO tarih (YYYY-MM-DD veya YYYY-MM-DDTHH:mm...)
+  const ymdMatch = text.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s].*)?$/);
+  if (ymdMatch) {
+    const year = ymdMatch[1];
+    const mIdx = Number(ymdMatch[2]) - 1;
+    const day = Number(ymdMatch[3]);
+    if (mIdx >= 0 && mIdx < 12) {
+      return `${day} ${fullMonth ? MONTHS_FULL_TR[mIdx] : MONTHS_SHORT_TR[mIdx]} ${year}`;
+    }
+  }
+
+  // Aylık (YYYY-MM)
   const ymMatch = text.match(/^(\d{4})-(\d{2})$/);
   if (ymMatch) {
     const year = ymMatch[1];
@@ -124,7 +148,30 @@ export const formatDimensionValue = (val, fullMonth = false) => {
       return `${fullMonth ? MONTHS_FULL_TR[mIdx] : MONTHS_SHORT_TR[mIdx]} ${year}`;
     }
   }
+
+  // Haftalık (YYYY-W##)
+  const ywMatch = text.match(/^(\d{4})-W(\d{2})$/i);
+  if (ywMatch) {
+    const year = ywMatch[1];
+    const week = Number(ywMatch[2]);
+    return fullMonth ? `${year} - ${week}. Hafta` : `${year} H${week}`;
+  }
+
+  // Çeyreklik (YYYY-Q#)
+  const yqMatch = text.match(/^(\d{4})-Q([1-4])$/i);
+  if (yqMatch) {
+    const year = yqMatch[1];
+    const quarter = yqMatch[2];
+    return fullMonth ? `${year} ${quarter}. Çeyrek` : `${year} Ç${quarter}`;
+  }
+
   return text;
+};
+
+const formatSeriesLabel = (s) => {
+  if (!s) return '';
+  if (s.is_dimension_series) return formatDimensionValue(s.label, true);
+  return formatMetricLabel(s.label);
 };
 
 const formatXAxisTick = (val) => {
@@ -176,6 +223,13 @@ const formatTrNumber = (val) =>
     ? val.toLocaleString('tr-TR', { maximumFractionDigits: 2 })
     : val ?? '0';
 
+const isValueSelected = (val, activeFilterValue) =>
+  activeFilterValue !== null &&
+  activeFilterValue !== undefined &&
+  val !== null &&
+  val !== undefined &&
+  String(val) === String(activeFilterValue);
+
 const renderDonutPercentLabel = ({ cx, cy, midAngle, innerRadius, outerRadius, percent }) => {
   if (!percent || percent < 0.06) return null;
   const RADIAN = Math.PI / 180;
@@ -199,9 +253,18 @@ const renderDonutPercentLabel = ({ cx, cy, midAngle, innerRadius, outerRadius, p
   );
 };
 
-function SBBPieChart({ rows, metricTitle, isInteractive, onDataPointClick }) {
+function SBBPieChart({
+  rows,
+  metricTitle,
+  isInteractive,
+  onDataPointClick,
+  activeFilterValue = null,
+  interactionHint = null,
+}) {
   const [showAll, setShowAll] = useState(false);
   const [hoveredIdx, setHoveredIdx] = useState(null);
+
+  const hasActiveFilter = activeFilterValue !== null && activeFilterValue !== undefined;
 
   const { items, total, canCollapse, rawCount } = useMemo(() => {
     const normalized = rows
@@ -258,7 +321,6 @@ function SBBPieChart({ rows, metricTitle, isInteractive, onDataPointClick }) {
   return (
     <div className="space-y-2">
       <div className="grid grid-cols-1 md:grid-cols-[minmax(220px,1fr)_minmax(210px,260px)] items-center gap-4">
-        {/* Sol: Temiz Halka (Donut) Grafik */}
         <div className="relative h-72 w-full">
           <ResponsiveContainer width="100%" height="100%">
             <PieChart>
@@ -285,13 +347,20 @@ function SBBPieChart({ rows, metricTitle, isInteractive, onDataPointClick }) {
                 }}
               >
                 {items.map((entry, idx) => {
-                  const fill = entry.isOther ? '#94A3B8' : SBB_COLORS[idx % SBB_COLORS.length];
-                  const dimmed = hoveredIdx !== null && hoveredIdx !== idx;
+                  const selected = !entry.isOther && isValueSelected(entry.rawDimension, activeFilterValue);
+                  const fill = selected
+                    ? '#F37021'
+                    : entry.isOther
+                    ? '#94A3B8'
+                    : SBB_COLORS[idx % SBB_COLORS.length];
+                  const dimmed =
+                    (hasActiveFilter && !selected) ||
+                    (hoveredIdx !== null && hoveredIdx !== idx && !selected);
                   return (
                     <Cell
                       key={`slice-${idx}-${entry.label}`}
                       fill={fill}
-                      fillOpacity={dimmed ? 0.35 : 1}
+                      fillOpacity={dimmed ? 0.3 : 1}
                       className={isInteractive && !entry.isOther ? 'cursor-pointer transition-opacity' : 'transition-opacity'}
                     />
                   );
@@ -313,7 +382,6 @@ function SBBPieChart({ rows, metricTitle, isInteractive, onDataPointClick }) {
             </PieChart>
           </ResponsiveContainer>
 
-          {/* Halka Ortasındaki Genel Toplam */}
           <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6 text-center">
             <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
               Toplam
@@ -330,7 +398,6 @@ function SBBPieChart({ rows, metricTitle, isInteractive, onDataPointClick }) {
           </div>
         </div>
 
-        {/* Sağ: Sıfır Çakışmalı, Kaydırılabilir Dağılım Listesi */}
         <div className="flex flex-col max-h-72 border border-slate-100 rounded-xl bg-slate-50/50 overflow-hidden">
           <div className="px-3 py-2 border-b border-slate-100 bg-white flex items-center justify-between gap-2 text-[11px]">
             <span className="font-semibold text-slate-500">
@@ -350,7 +417,12 @@ function SBBPieChart({ rows, metricTitle, isInteractive, onDataPointClick }) {
           <div className="overflow-y-auto divide-y divide-slate-100/80 p-1.5 space-y-0.5">
             {items.map((item, idx) => {
               const pct = total > 0 ? (item.value / total) * 100 : 0;
-              const color = item.isOther ? '#94A3B8' : SBB_COLORS[idx % SBB_COLORS.length];
+              const selected = !item.isOther && isValueSelected(item.rawDimension, activeFilterValue);
+              const color = selected
+                ? '#F37021'
+                : item.isOther
+                ? '#94A3B8'
+                : SBB_COLORS[idx % SBB_COLORS.length];
               const clickable = isInteractive && !item.isOther;
               const isHighlighted = hoveredIdx === idx;
 
@@ -363,7 +435,11 @@ function SBBPieChart({ rows, metricTitle, isInteractive, onDataPointClick }) {
                     if (clickable) onDataPointClick(item.rawDimension);
                   }}
                   className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs transition ${
-                    isHighlighted ? 'bg-white shadow-sm' : 'hover:bg-white/80'
+                    selected
+                      ? 'bg-orange-50 ring-1 ring-[#F37021]/50 shadow-sm'
+                      : isHighlighted
+                      ? 'bg-white shadow-sm'
+                      : 'hover:bg-white/80'
                   } ${clickable ? 'cursor-pointer' : ''}`}
                 >
                   <div className="flex items-center gap-2 min-w-0">
@@ -373,7 +449,11 @@ function SBBPieChart({ rows, metricTitle, isInteractive, onDataPointClick }) {
                     />
                     <span
                       className={`truncate ${
-                        item.isOther ? 'text-slate-500 italic' : 'text-slate-700 font-medium'
+                        selected
+                          ? 'text-[#C2410C] font-bold'
+                          : item.isOther
+                          ? 'text-slate-500 italic'
+                          : 'text-slate-700 font-medium'
                       }`}
                       title={item.label}
                     >
@@ -397,7 +477,7 @@ function SBBPieChart({ rows, metricTitle, isInteractive, onDataPointClick }) {
       {isInteractive && (
         <div className="flex items-center justify-end gap-1 text-[10px] text-slate-400">
           <MousePointerClick size={11} className="text-[#F37021]" />
-          <span>Alt kayıtları incelemek için dilime veya satıra tıklayın</span>
+          <span>{interactionHint || 'Alt kayıtları incelemek için dilime veya satıra tıklayın'}</span>
         </div>
       )}
     </div>
@@ -410,6 +490,7 @@ export function ExportToolbar({
   data,
   dateFrom,
   dateTo,
+  crossFilters = [],
   onExpand,
   canToggleTable = false,
   isTableView = false,
@@ -441,6 +522,13 @@ export function ExportToolbar({
   const rows = data?.rows || [];
   const hasData = rows.length > 0;
 
+  const cleanCrossFilters = useMemo(() => {
+    const sourceList = Array.isArray(crossFilters) ? crossFilters : [];
+    return sourceList
+      .filter((cf) => cf && cf.column && cf.value !== undefined && cf.value !== null && String(cf.value).trim() !== '')
+      .map((cf) => ({ column: cf.column, value: cf.value }));
+  }, [crossFilters]);
+
   const handleExportExcel = async () => {
     if (!reportId || !hasData || exporting) return;
     setExporting('xlsx');
@@ -448,6 +536,9 @@ export function ExportToolbar({
       const params = new URLSearchParams({ format: 'xlsx' });
       if (dateFrom) params.append('global_date_from', dateFrom);
       if (dateTo) params.append('global_date_to', dateTo);
+      if (cleanCrossFilters.length > 0) {
+        params.append('cross_filters', JSON.stringify(cleanCrossFilters));
+      }
 
       const res = await api.get(`/api/reports/${reportId}/export?${params.toString()}`, {
         responseType: 'blob',
@@ -473,53 +564,134 @@ export function ExportToolbar({
     if (!hasData || exporting) return;
     setExporting('pdf');
     try {
-      const doc = new jsPDF();
+      const seriesList =
+        Array.isArray(data?.series) && data.series.length > 0 ? data.series : null;
+      const isWide = Boolean(seriesList && seriesList.length > 3);
+      const doc = new jsPDF({ orientation: isWide ? 'landscape' : 'portrait' });
+      const pageWidth = doc.internal.pageSize.getWidth();
+      const pageHeight = doc.internal.pageSize.getHeight();
+      const nowStr = new Date().toLocaleString('tr-TR', {
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+
       const title = toPdfSafeText(reportName || 'Kurumsal Rapor');
       const hasDim = rows[0]?.dimension_value !== undefined;
 
+      // Kurumsal Üst Bant
       doc.setFillColor(11, 46, 89);
-      doc.rect(0, 0, 210, 22, 'F');
+      doc.rect(0, 0, pageWidth, 22, 'F');
       doc.setFillColor(243, 112, 33);
-      doc.rect(0, 22, 210, 1.2, 'F');
+      doc.rect(0, 22, pageWidth, 1.2, 'F');
 
       doc.setTextColor(255, 255, 255);
       doc.setFontSize(13);
       doc.text(title, 14, 14);
 
+      // Meta Satırları (Tarih, Dönemleme, Aktif Çapraz Filtreler)
       doc.setTextColor(71, 85, 105);
       doc.setFontSize(9);
-      const dateRange =
-        dateFrom || dateTo
-          ? `Tarih Araligi: ${dateFrom || '...'} - ${dateTo || '...'}`
-          : `Olusturulma: ${new Date().toLocaleDateString('tr-TR')}`;
-      doc.text(toPdfSafeText(dateRange), 14, 30);
+
+      const metaParts = [];
+      if (dateFrom || dateTo) {
+        metaParts.push(`Tarih Araligi: ${dateFrom || '...'} - ${dateTo || '...'}`);
+      } else {
+        metaParts.push(`Rapor Tarihi: ${nowStr}`);
+      }
+      if (data?.date_granularity && GRANULARITY_LABELS_TR[data.date_granularity]) {
+        metaParts.push(`Donemleme: ${GRANULARITY_LABELS_TR[data.date_granularity]}`);
+      }
+      doc.text(toPdfSafeText(metaParts.join('  |  ')), 14, 30);
+
+      let tableStartY = 36;
+      const appliedFilters =
+        Array.isArray(data?.applied_cross_filters) && data.applied_cross_filters.length > 0
+          ? data.applied_cross_filters
+          : cleanCrossFilters;
+
+      if (appliedFilters.length > 0) {
+        const filterSummary = appliedFilters
+          .map((cf) => `${formatFieldLabel(cf.column)}: ${formatDimensionValue(cf.value, true)}`)
+          .join(' | ');
+        doc.setFontSize(8.5);
+        doc.setTextColor(194, 65, 12);
+        const filterLines = doc.splitTextToSize(
+          toPdfSafeText(`Uygulanan Filtreler: ${filterSummary}`),
+          pageWidth - 28
+        );
+        doc.text(filterLines, 14, 36);
+        tableStartY = 36 + filterLines.length * 4.5 + 3;
+      }
 
       const dimTitle = formatFieldLabel(data.dimension_label) || 'Kategori';
       const metricTitle = formatMetricLabel(data.metric_label);
 
-      const head = hasDim
-        ? [[toPdfSafeText(dimTitle), toPdfSafeText(metricTitle)]]
-        : [[toPdfSafeText(metricTitle)]];
+      let head;
+      let body;
 
-      const body = rows.map((r) => {
-        const formattedVal =
-          typeof r.metric_value === 'number'
-            ? r.metric_value.toLocaleString('tr-TR', { maximumFractionDigits: 2 })
-            : toPdfSafeText(r.metric_value);
-        return hasDim
-          ? [toPdfSafeText(formatDimensionValue(r.dimension_value, true)), formattedVal]
-          : [formattedVal];
-      });
+      if (seriesList) {
+        const seriesHeaders = seriesList.map((s) => toPdfSafeText(formatSeriesLabel(s)));
+        head = hasDim ? [[toPdfSafeText(dimTitle), ...seriesHeaders]] : [seriesHeaders];
+        body = rows.map((r) => {
+          const vals = seriesList.map((s) => {
+            const v = r[s.key];
+            return typeof v === 'number'
+              ? v.toLocaleString('tr-TR', { maximumFractionDigits: 2 })
+              : toPdfSafeText(v ?? '0');
+          });
+          return hasDim
+            ? [toPdfSafeText(formatDimensionValue(r.dimension_value, true)), ...vals]
+            : vals;
+        });
+      } else {
+        head = hasDim
+          ? [[toPdfSafeText(dimTitle), toPdfSafeText(metricTitle)]]
+          : [[toPdfSafeText(metricTitle)]];
+
+        body = rows.map((r) => {
+          const formattedVal =
+            typeof r.metric_value === 'number'
+              ? r.metric_value.toLocaleString('tr-TR', { maximumFractionDigits: 2 })
+              : toPdfSafeText(r.metric_value);
+          return hasDim
+            ? [toPdfSafeText(formatDimensionValue(r.dimension_value, true)), formattedVal]
+            : [formattedVal];
+        });
+      }
 
       autoTable(doc, {
-        startY: 36,
+        startY: tableStartY,
+        margin: { bottom: 18 },
         head,
         body,
         theme: 'grid',
         headStyles: { fillColor: [11, 46, 89], textColor: 255, fontStyle: 'bold' },
         alternateRowStyles: { fillColor: [248, 250, 252] },
-        styles: { fontSize: 9, cellPadding: 3 },
+        styles: { fontSize: isWide ? 8 : 9, cellPadding: 3 },
       });
+
+      // Kurumsal Altbilgi ve Sayfa Numaraları
+      const totalPages = doc.internal.getNumberOfPages();
+      for (let i = 1; i <= totalPages; i += 1) {
+        doc.setPage(i);
+        doc.setDrawColor(226, 232, 240);
+        doc.setLineWidth(0.3);
+        doc.line(14, pageHeight - 13, pageWidth - 14, pageHeight - 13);
+
+        doc.setFontSize(8);
+        doc.setTextColor(100, 116, 139);
+        doc.text(
+          toPdfSafeText(`Samsun Buyuksehir Belediyesi - Kurumsal BI  |  ${nowStr}`),
+          14,
+          pageHeight - 8
+        );
+        doc.text(`Sayfa ${i} / ${totalPages}`, pageWidth - 14, pageHeight - 8, {
+          align: 'right',
+        });
+      }
 
       doc.save(`${getSafeFileName(reportName)}.pdf`);
       setOpen(false);
@@ -669,6 +841,8 @@ export default function ChartRenderer({
   data,
   forceTable = false,
   onDataPointClick = null,
+  activeFilterValue = null,
+  interactionHint = null,
 }) {
   if (!data || !data.rows) {
     return (
@@ -691,6 +865,11 @@ export default function ChartRenderer({
   const metricTitle = formatMetricLabel(data.metric_label);
   const dimensionTitle = formatFieldLabel(data.dimension_label) || 'Kategori';
   const isInteractive = Boolean(onDataPointClick && data.dimension_label);
+  const hasActiveFilter = activeFilterValue !== null && activeFilterValue !== undefined;
+
+  const seriesList = Array.isArray(data.series) && data.series.length > 0 ? data.series : null;
+  const isMultiSeries = Boolean(seriesList);
+  const isStacked = Boolean(data.stacked);
 
   if (effectiveType === 'kpi') {
     const val = rows[0]?.metric_value ?? 0;
@@ -815,37 +994,65 @@ export default function ChartRenderer({
   if (effectiveType === 'table') {
     const hasDim = rows[0]?.dimension_value !== undefined;
     return (
-      <div className="max-h-64 overflow-auto border border-slate-200/80 rounded-lg">
+      <div className="max-h-72 overflow-auto border border-slate-200/80 rounded-lg">
         <table className="w-full text-sm text-left">
           <thead className="bg-[#0B2E59] text-white border-b-2 border-b-[#F37021] sticky top-0 text-xs uppercase tracking-wider">
             <tr>
-              {hasDim && <th className="px-3.5 py-2.5 font-semibold">{dimensionTitle}</th>}
-              <th className="px-3.5 py-2.5 text-right font-semibold">{metricTitle}</th>
+              {hasDim && <th className="px-3.5 py-2.5 font-semibold whitespace-nowrap">{dimensionTitle}</th>}
+              {isMultiSeries ? (
+                seriesList.map((s) => (
+                  <th key={s.key} className="px-3.5 py-2.5 text-right font-semibold whitespace-nowrap">
+                    {formatSeriesLabel(s)}
+                  </th>
+                ))
+              ) : (
+                <th className="px-3.5 py-2.5 text-right font-semibold whitespace-nowrap">{metricTitle}</th>
+              )}
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
-            {rows.map((r, i) => (
-              <tr
-                key={i}
-                onClick={
-                  isInteractive && hasDim
-                    ? () => onDataPointClick(r.dimension_value)
-                    : undefined
-                }
-                className={`odd:bg-white even:bg-slate-50/60 hover:bg-sky-50/80 transition ${
-                  isInteractive && hasDim ? 'cursor-pointer' : ''
-                }`}
-              >
-                {hasDim && (
-                  <td className="px-3.5 py-2 font-medium text-slate-800">
-                    {formatDimensionValue(r.dimension_value, true)}
-                  </td>
-                )}
-                <td className="px-3.5 py-2 text-right font-mono font-semibold text-[#0B2E59]">
-                  {formatTrNumber(r.metric_value)}
-                </td>
-              </tr>
-            ))}
+            {rows.map((r, i) => {
+              const selected = hasDim && isValueSelected(r.dimension_value, activeFilterValue);
+              return (
+                <tr
+                  key={i}
+                  onClick={
+                    isInteractive && hasDim
+                      ? () => onDataPointClick(r.dimension_value)
+                      : undefined
+                  }
+                  className={`transition ${
+                    selected
+                      ? 'bg-orange-50 ring-1 ring-inset ring-[#F37021]/50'
+                      : 'odd:bg-white even:bg-slate-50/60 hover:bg-sky-50/80'
+                  } ${isInteractive && hasDim ? 'cursor-pointer' : ''}`}
+                >
+                  {hasDim && (
+                    <td
+                      className={`px-3.5 py-2 whitespace-nowrap ${
+                        selected ? 'font-bold text-[#C2410C]' : 'font-medium text-slate-800'
+                      }`}
+                    >
+                      {formatDimensionValue(r.dimension_value, true)}
+                    </td>
+                  )}
+                  {isMultiSeries ? (
+                    seriesList.map((s) => (
+                      <td
+                        key={s.key}
+                        className="px-3.5 py-2 text-right font-mono font-semibold text-[#0B2E59] whitespace-nowrap"
+                      >
+                        {formatTrNumber(r[s.key] ?? 0)}
+                      </td>
+                    ))
+                  ) : (
+                    <td className="px-3.5 py-2 text-right font-mono font-semibold text-[#0B2E59] whitespace-nowrap">
+                      {formatTrNumber(r.metric_value)}
+                    </td>
+                  )}
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
@@ -887,24 +1094,81 @@ export default function ChartRenderer({
               <Tooltip
                 contentStyle={{ borderRadius: '8px', borderColor: '#CBD5E1', fontSize: '12px' }}
                 labelFormatter={(label) => formatDimensionValue(label, true)}
-                formatter={(v) => [Number(v).toLocaleString('tr-TR'), metricTitle]}
+                formatter={(v, name) => [
+                  Number(v).toLocaleString('tr-TR', { maximumFractionDigits: 2 }),
+                  isMultiSeries ? name : metricTitle,
+                ]}
               />
-              <Bar
-                dataKey="metric_value"
-                name={metricTitle}
-                fill="#0B2E59"
-                cursor={isInteractive ? 'pointer' : 'default'}
-                activeBar={{ fill: '#F37021' }}
-                radius={[4, 4, 0, 0]}
-                maxBarSize={48}
-              />
+              {isMultiSeries && (
+                <Legend
+                  wrapperStyle={{ fontSize: '11px', paddingTop: '4px' }}
+                  iconType="circle"
+                />
+              )}
+
+              {isMultiSeries ? (
+                seriesList.map((s, sIdx) => {
+                  const color = SBB_COLORS[sIdx % SBB_COLORS.length];
+                  const barRadius = isStacked
+                    ? sIdx === seriesList.length - 1
+                      ? [4, 4, 0, 0]
+                      : [0, 0, 0, 0]
+                    : [4, 4, 0, 0];
+
+                  return (
+                    <Bar
+                      key={s.key}
+                      dataKey={s.key}
+                      name={formatSeriesLabel(s)}
+                      fill={color}
+                      stackId={isStacked ? 'sbb_stack' : undefined}
+                      cursor={isInteractive ? 'pointer' : 'default'}
+                      radius={barRadius}
+                      maxBarSize={44}
+                    >
+                      {hasActiveFilter &&
+                        rows.map((entry, rIdx) => {
+                          const selected = isValueSelected(entry.dimension_value, activeFilterValue);
+                          return (
+                            <Cell
+                              key={`bar-${s.key}-${rIdx}`}
+                              fill={color}
+                              fillOpacity={selected ? 1 : 0.25}
+                            />
+                          );
+                        })}
+                    </Bar>
+                  );
+                })
+              ) : (
+                <Bar
+                  dataKey="metric_value"
+                  name={metricTitle}
+                  fill="#0B2E59"
+                  cursor={isInteractive ? 'pointer' : 'default'}
+                  activeBar={{ fill: '#F37021' }}
+                  radius={[4, 4, 0, 0]}
+                  maxBarSize={48}
+                >
+                  {rows.map((entry, idx) => {
+                    const selected = isValueSelected(entry.dimension_value, activeFilterValue);
+                    return (
+                      <Cell
+                        key={`bar-${idx}`}
+                        fill={selected ? '#F37021' : '#0B2E59'}
+                        fillOpacity={hasActiveFilter && !selected ? 0.3 : 1}
+                      />
+                    );
+                  })}
+                </Bar>
+              )}
             </BarChart>
           </ResponsiveContainer>
         </div>
         {isInteractive && (
           <div className="flex items-center justify-end gap-1 text-[10px] text-slate-400">
             <MousePointerClick size={11} className="text-[#F37021]" />
-            <span>Alt kayıtları incelemek için çubuğa tıklayın</span>
+            <span>{interactionHint || 'Alt kayıtları incelemek için çubuğa tıklayın'}</span>
           </div>
         )}
       </div>
@@ -912,6 +1176,23 @@ export default function ChartRenderer({
   }
 
   if (effectiveType === 'line') {
+    const renderLineDot = (dotProps) => {
+      const { cx, cy, payload, index } = dotProps;
+      if (cx === undefined || cy === undefined) return null;
+      const selected = isValueSelected(payload?.dimension_value, activeFilterValue);
+      return (
+        <circle
+          key={`dot-${index}`}
+          cx={cx}
+          cy={cy}
+          r={selected ? 6 : 4}
+          fill={selected ? '#F37021' : '#0B2E59'}
+          stroke="#ffffff"
+          strokeWidth={2}
+        />
+      );
+    };
+
     return (
       <div className="space-y-1">
         <div className="h-72 w-full">
@@ -935,30 +1216,64 @@ export default function ChartRenderer({
               <Tooltip
                 contentStyle={{ borderRadius: '8px', borderColor: '#CBD5E1', fontSize: '12px' }}
                 labelFormatter={(label) => formatDimensionValue(label, true)}
-                formatter={(v) => [Number(v).toLocaleString('tr-TR'), metricTitle]}
+                formatter={(v, name) => [
+                  Number(v).toLocaleString('tr-TR', { maximumFractionDigits: 2 }),
+                  isMultiSeries ? name : metricTitle,
+                ]}
               />
-              <Line
-                type="monotone"
-                dataKey="metric_value"
-                name={metricTitle}
-                stroke="#0066B2"
-                strokeWidth={3}
-                dot={{ r: 4, fill: '#0B2E59', strokeWidth: 2, stroke: '#fff' }}
-                activeDot={{
-                  r: 6,
-                  fill: '#F37021',
-                  stroke: '#fff',
-                  strokeWidth: 2,
-                  cursor: isInteractive ? 'pointer' : 'default',
-                }}
-              />
+              {isMultiSeries && (
+                <Legend
+                  wrapperStyle={{ fontSize: '11px', paddingTop: '4px' }}
+                  iconType="circle"
+                />
+              )}
+
+              {isMultiSeries ? (
+                seriesList.map((s, sIdx) => {
+                  const color = SBB_COLORS[sIdx % SBB_COLORS.length];
+                  return (
+                    <Line
+                      key={s.key}
+                      type="monotone"
+                      dataKey={s.key}
+                      name={formatSeriesLabel(s)}
+                      stroke={color}
+                      strokeWidth={2.5}
+                      dot={{ r: 3.5, fill: color, stroke: '#ffffff', strokeWidth: 1.5 }}
+                      activeDot={{
+                        r: 5.5,
+                        fill: '#F37021',
+                        stroke: '#ffffff',
+                        strokeWidth: 2,
+                        cursor: isInteractive ? 'pointer' : 'default',
+                      }}
+                    />
+                  );
+                })
+              ) : (
+                <Line
+                  type="monotone"
+                  dataKey="metric_value"
+                  name={metricTitle}
+                  stroke="#0066B2"
+                  strokeWidth={3}
+                  dot={renderLineDot}
+                  activeDot={{
+                    r: 6,
+                    fill: '#F37021',
+                    stroke: '#fff',
+                    strokeWidth: 2,
+                    cursor: isInteractive ? 'pointer' : 'default',
+                  }}
+                />
+              )}
             </LineChart>
           </ResponsiveContainer>
         </div>
         {isInteractive && (
           <div className="flex items-center justify-end gap-1 text-[10px] text-slate-400">
             <MousePointerClick size={11} className="text-[#F37021]" />
-            <span>Alt kayıtları incelemek için noktaya tıklayın</span>
+            <span>{interactionHint || 'Alt kayıtları incelemek için noktaya tıklayın'}</span>
           </div>
         )}
       </div>
@@ -972,6 +1287,8 @@ export default function ChartRenderer({
         metricTitle={metricTitle}
         isInteractive={isInteractive}
         onDataPointClick={onDataPointClick}
+        activeFilterValue={activeFilterValue}
+        interactionHint={interactionHint}
       />
     );
   }
@@ -984,6 +1301,7 @@ export default function ChartRenderer({
         rawMetricLabel={data.metric_label}
         isInteractive={isInteractive}
         onDistrictClick={onDataPointClick}
+        activeDistrict={activeFilterValue}
       />
     );
   }
