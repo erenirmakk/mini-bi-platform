@@ -79,16 +79,19 @@ export default function SidebarLayout({ children }) {
       // Sessiz geç
     }
   };
+
   // Yeni Panel Oluşturma Modal State
   const [selectedDeptId, setSelectedDeptId] = useState('');
   const [newTitle, setNewTitle] = useState('');
   const [newDesc, setNewDesc] = useState('');
+  const [newStatus, setNewStatus] = useState('draft');
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState('');
 
   if (!user) return <Navigate to="/login" replace />;
 
   const isAdmin = user.role === 'admin';
+  const canEdit = user.role === 'admin' || user.role === 'analyst';
   const selectableDepartments = isAdmin
     ? departments
     : departments.filter((d) => d.id === user.department_id);
@@ -109,6 +112,7 @@ export default function SidebarLayout({ children }) {
     setSelectedDeptId(user.department_id ? String(user.department_id) : '');
     setNewTitle('');
     setNewDesc('');
+    setNewStatus('draft');
     setCreateError('');
     setCreateModalOpen(true);
     setMobileOpen(false);
@@ -125,6 +129,7 @@ export default function SidebarLayout({ children }) {
         title: newTitle.trim(),
         description: newDesc.trim() || null,
         department_id: deptId,
+        status: newStatus,
       });
       setCreateModalOpen(false);
       navigate(`/dashboards/${created.id}`);
@@ -210,17 +215,19 @@ export default function SidebarLayout({ children }) {
                 Panellerim ({dashboards.length})
               </span>
             )}
-            <button
-              type="button"
-              onClick={openCreateModal}
-              title="Yeni Dashboard Oluştur"
-              className={`flex items-center gap-1 rounded-md bg-[#F37021]/90 hover:bg-[#F37021] text-white shadow-sm transition ${
-                collapsed ? 'p-2' : 'px-2 py-1 text-[11px] font-semibold'
-              }`}
-            >
-              <Plus size={14} />
-              {!collapsed && <span>Yeni</span>}
-            </button>
+            {canEdit && (
+              <button
+                type="button"
+                onClick={openCreateModal}
+                title="Yeni Dashboard Oluştur"
+                className={`flex items-center gap-1 rounded-md bg-[#F37021]/90 hover:bg-[#F37021] text-white shadow-sm transition ${
+                  collapsed ? 'p-2' : 'px-2 py-1 text-[11px] font-semibold'
+                }`}
+              >
+                <Plus size={14} />
+                {!collapsed && <span>Yeni</span>}
+              </button>
+            )}
           </div>
 
           {!collapsed && dashboards.length > 5 && (
@@ -238,7 +245,8 @@ export default function SidebarLayout({ children }) {
 
           <nav className="space-y-1">
             {filteredBoards.length === 0 ? (
-              !collapsed && (
+              !collapsed &&
+              (canEdit ? (
                 <button
                   type="button"
                   onClick={openCreateModal}
@@ -246,7 +254,11 @@ export default function SidebarLayout({ children }) {
                 >
                   + İlk Panelini Oluştur
                 </button>
-              )
+              ) : (
+                <div className="px-3 py-3 rounded-lg border border-dashed border-white/15 text-xs text-sky-200/70 text-center">
+                  Henüz yayında panel bulunmuyor.
+                </div>
+              ))
             ) : (
               filteredBoards.map((board) => {
                 const active = isBoardActive(board.id);
@@ -275,14 +287,26 @@ export default function SidebarLayout({ children }) {
                       {!collapsed && <span className="truncate">{board.title}</span>}
                     </span>
                     {!collapsed && (
-                      <span
-                        className={`text-[10px] px-1.5 py-0.5 rounded-full shrink-0 font-semibold ${
-                          active
-                            ? 'bg-[#F37021] text-white'
-                            : 'bg-white/10 text-sky-200'
-                        }`}
-                      >
-                        {board.widget_count ?? 0}
+                      <span className="flex items-center gap-1 shrink-0">
+                        {board.status === 'draft' && (
+                          <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-400/20 text-amber-200 font-semibold">
+                            Taslak
+                          </span>
+                        )}
+                        {board.status === 'archived' && (
+                          <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-400/20 text-slate-300 font-semibold">
+                            Arşiv
+                          </span>
+                        )}
+                        <span
+                          className={`text-[10px] px-1.5 py-0.5 rounded-full font-semibold ${
+                            active
+                              ? 'bg-[#F37021] text-white'
+                              : 'bg-white/10 text-sky-200'
+                          }`}
+                        >
+                          {board.widget_count ?? 0}
+                        </span>
                       </span>
                     )}
                   </button>
@@ -300,7 +324,7 @@ export default function SidebarLayout({ children }) {
             </div>
           )}
           <nav className="space-y-1">
-            {(user.role === 'admin' || user.role === 'analyst') && (
+            {canEdit && (
               <NavLink
                 to="/builder"
                 onClick={() => setMobileOpen(false)}
@@ -450,8 +474,6 @@ export default function SidebarLayout({ children }) {
 
       {/* Sağ Ana İçerik Alanı */}
       <div className="flex-1 min-w-0 flex flex-col min-h-screen">
-        {/* Mobil Üst Çubuk */}
-        <header className="lg:hidden sticky top-0 z-20 bg-[#0B2E59] text-white px-4 py-3 flex items-center justify-between shadow border-b-2 border-[#F37021]">
         {/* Masaüstü Üst Bilgi ve Bildirim Zili Çubuğu */}
         <header className="hidden lg:flex sticky top-0 z-20 bg-white/95 backdrop-blur border-b border-slate-200 px-6 py-2.5 items-center justify-between">
           <div className="flex items-center gap-2 text-xs text-slate-500">
@@ -518,7 +540,10 @@ export default function SidebarLayout({ children }) {
               </div>
             )}
           </div>
-        </header>  
+        </header>
+
+        {/* Mobil Üst Çubuk */}
+        <header className="lg:hidden sticky top-0 z-20 bg-[#0B2E59] text-white px-4 py-3 flex items-center justify-between shadow border-b-2 border-[#F37021]">
           <div className="flex items-center gap-3">
             <button
               type="button"
@@ -529,13 +554,15 @@ export default function SidebarLayout({ children }) {
             </button>
             <span className="font-bold text-sm">SBB • VARS</span>
           </div>
-          <button
-            type="button"
-            onClick={openCreateModal}
-            className="px-2.5 py-1.5 rounded-lg bg-[#F37021] text-xs font-semibold flex items-center gap-1"
-          >
-            <Plus size={14} /> Yeni Panel
-          </button>
+          {canEdit && (
+            <button
+              type="button"
+              onClick={openCreateModal}
+              className="px-2.5 py-1.5 rounded-lg bg-[#F37021] text-xs font-semibold flex items-center gap-1"
+            >
+              <Plus size={14} /> Yeni Panel
+            </button>
+          )}
         </header>
 
         <main className="flex-1 w-full max-w-[1600px] mx-auto px-4 sm:px-6 py-5">
@@ -556,7 +583,7 @@ export default function SidebarLayout({ children }) {
       </div>
 
       {/* YENİ DASHBOARD OLUŞTURMA MODALI */}
-      {createModalOpen && (
+      {createModalOpen && canEdit && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-lg rounded-2xl shadow-2xl border border-slate-200 overflow-hidden">
             <div className="bg-[#0B2E59] text-white px-6 py-4 flex items-center justify-between border-b-2 border-[#F37021]">
@@ -635,6 +662,20 @@ export default function SidebarLayout({ children }) {
                   onChange={(e) => setNewDesc(e.target.value)}
                   className="w-full px-3 py-2 text-sm bg-[#F8FAFC] border border-slate-300 rounded-lg focus:outline-none focus:border-[#0066B2]"
                 />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Yayın Durumu
+                </label>
+                <select
+                  value={newStatus}
+                  onChange={(e) => setNewStatus(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-[#F8FAFC] border border-slate-300 rounded-lg focus:outline-none focus:border-[#0066B2]"
+                >
+                  <option value="draft">Taslak (Sadece Analist ve Yöneticiler)</option>
+                  <option value="published">Yayında (Kurumsal İzleyiciler de Görür)</option>
+                </select>
               </div>
 
               <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">

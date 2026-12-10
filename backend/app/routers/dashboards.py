@@ -1,5 +1,6 @@
 import asyncio
 import json
+from datetime import datetime
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -14,7 +15,9 @@ from app.query_engine import execute_dynamic_query
 from app.report_schemas import (
     DashboardCreate,
     DashboardUpdate,
+    PublishStatus,
     QueryConfig,
+    StatusUpdateRequest,
     WidgetAddRequest,
     WidgetLayoutItem,
 )
@@ -61,6 +64,7 @@ def _parse_cross_filters(raw: Optional[str]) -> list[dict[str, Any]]:
 
 @router.get("")
 async def list_dashboards(
+    status_filter: Optional[PublishStatus] = Query(None, alias="status"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -70,6 +74,12 @@ async def list_dashboards(
         .options(selectinload(Dashboard.widgets))
         .order_by(Dashboard.id.asc())
     )
+
+    if current_user.role == "viewer":
+        stmt = stmt.where(Dashboard.status == "published")
+    elif status_filter:
+        stmt = stmt.where(Dashboard.status == status_filter)
+
     result = await db.execute(stmt)
     dashboards = [
         d
@@ -81,6 +91,8 @@ async def list_dashboards(
             "id": d.id,
             "title": d.title,
             "description": d.description,
+            "status": d.status or "published",
+            "published_at": d.published_at.isoformat() if d.published_at else None,
             "department_id": d.department_id,
             "created_by": d.created_by,
             "widget_count": len(d.widgets),
@@ -100,10 +112,13 @@ async def create_dashboard(
     target_dept_id = resolve_scoped_department_id(
         getattr(payload, "department_id", None), current_user, allowed_ids
     )
+    initial_status = payload.status or "draft"
 
     dashboard = Dashboard(
         title=payload.title.strip(),
         description=(payload.description or "").strip() or None,
+        status=initial_status,
+        published_at=datetime.utcnow() if initial_status == "published" else None,
         department_id=target_dept_id,
         created_by=current_user.id,
     )
@@ -116,7 +131,11 @@ async def create_dashboard(
         user=current_user,
         resource_type="dashboard",
         resource_id=dashboard.id,
-        details={"title": dashboard.title, "department_id": dashboard.department_id},
+        details={
+            "title": dashboard.title,
+            "status": dashboard.status,
+            "department_id": dashboard.department_id,
+        },
         request=request,
         commit=False,
     )
@@ -126,6 +145,8 @@ async def create_dashboard(
         "id": dashboard.id,
         "title": dashboard.title,
         "description": dashboard.description,
+        "status": dashboard.status,
+        "published_at": dashboard.published_at.isoformat() if dashboard.published_at else None,
         "department_id": dashboard.department_id,
         "created_by": dashboard.created_by,
         "widget_count": 0,
@@ -157,6 +178,10 @@ async def update_dashboard(
         dashboard.title = payload.title.strip()
     if payload.description is not None:
         dashboard.description = payload.description.strip() or None
+    if payload.status is not None and payload.status != dashboard.status:
+        dashboard.status = payload.status
+        if payload.status == "published":
+            dashboard.published_at = datetime.utcnow()
     if "department_id" in payload.model_fields_set:
         dashboard.department_id = resolve_scoped_department_id(
             getattr(payload, "department_id", None), current_user, allowed_ids
@@ -168,7 +193,11 @@ async def update_dashboard(
         user=current_user,
         resource_type="dashboard",
         resource_id=dashboard.id,
-        details={"title": dashboard.title, "department_id": dashboard.department_id},
+        details={
+            "title": dashboard.title,
+            "status": dashboard.status,
+            "department_id": dashboard.department_id,
+        },
         request=request,
         commit=False,
     )
@@ -178,6 +207,58 @@ async def update_dashboard(
         "id": dashboard.id,
         "title": dashboard.title,
         "description": dashboard.description,
+        "status": dashboard.status,
+        "published_at": dashboard.published_at.isoformat() if dashboard.published_at else None,
+        "department_id": dashboard.department_id,
+        "created_by": dashboard.created_by,
+    }
+
+
+@router.patch("/{dashboard_id}/status")
+async def update_dashboard_status(
+    dashboard_id: int,
+    payload: StatusUpdateRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
+):
+    """Panelin yayın durumunu (draft / published / archived) günceller."""
+    dashboard = await db.get(Dashboard, dashboard_id)
+    if not dashboard:
+        raise HTTPException(status_code=404, detail="Dashboard bulunamadı.")
+
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    ensure_can_manage_scoped_resource(
+        current_user,
+        dashboard.department_id,
+        dashboard.created_by,
+        allowed_ids,
+        resource_label="panel",
+    )
+
+    old_status = dashboard.status
+    dashboard.status = payload.status
+    if payload.status == "published":
+        dashboard.published_at = datetime.utcnow()
+
+    await write_audit_log(
+        db,
+        action="dashboard.status_change",
+        user=current_user,
+        resource_type="dashboard",
+        resource_id=dashboard.id,
+        details={"title": dashboard.title, "from_status": old_status, "to_status": payload.status},
+        request=request,
+        commit=False,
+    )
+    await db.commit()
+    await db.refresh(dashboard)
+    return {
+        "id": dashboard.id,
+        "title": dashboard.title,
+        "description": dashboard.description,
+        "status": dashboard.status,
+        "published_at": dashboard.published_at.isoformat() if dashboard.published_at else None,
         "department_id": dashboard.department_id,
         "created_by": dashboard.created_by,
     }
@@ -242,6 +323,9 @@ async def load_dashboard_with_widgets(
     if not dashboard:
         raise HTTPException(status_code=404, detail="Dashboard bulunamadı.")
 
+    if current_user.role == "viewer" and (dashboard.status or "published") != "published":
+        raise HTTPException(status_code=403, detail="Bu panel henüz yayında değil.")
+
     allowed_ids = await get_allowed_department_ids(db, current_user)
     if not can_access_scoped_resource(current_user, dashboard.department_id, allowed_ids):
         raise HTTPException(status_code=403, detail="Bu panele erişim yetkiniz yok.")
@@ -254,6 +338,8 @@ async def load_dashboard_with_widgets(
         try:
             if not rep or not ds:
                 raise HTTPException(status_code=404, detail="Bağlı rapor veya veri kaynağı bulunamadı.")
+            if current_user.role == "viewer" and (rep.status or "published") != "published":
+                raise HTTPException(status_code=403, detail="Bu widget'a bağlı rapor henüz yayında değil.")
             if not can_access_scoped_resource(current_user, rep.department_id, allowed_ids):
                 raise HTTPException(status_code=403, detail="Bu rapora erişim yetkiniz yok.")
             if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
@@ -281,6 +367,7 @@ async def load_dashboard_with_widgets(
                     "name": rep.name,
                     "description": rep.description,
                     "chart_type": rep.chart_type,
+                    "status": rep.status or "published",
                     "datasource_name": ds.name,
                     "dimension_column": config.dimension_column,
                 },
@@ -296,6 +383,7 @@ async def load_dashboard_with_widgets(
                     "name": rep.name if rep else "Silinmiş Rapor",
                     "description": rep.description if rep else None,
                     "chart_type": rep.chart_type if rep else "table",
+                    "status": rep.status if rep else "draft",
                     "datasource_name": ds.name if ds else "",
                     "dimension_column": None,
                 },
@@ -311,6 +399,7 @@ async def load_dashboard_with_widgets(
                     "name": rep.name if rep else "Hatalı Rapor",
                     "description": rep.description if rep else None,
                     "chart_type": rep.chart_type if rep else "table",
+                    "status": rep.status if rep else "draft",
                     "datasource_name": ds.name if ds else "",
                     "dimension_column": None,
                 },
@@ -328,6 +417,8 @@ async def load_dashboard_with_widgets(
         "id": dashboard.id,
         "title": dashboard.title,
         "description": dashboard.description,
+        "status": dashboard.status or "published",
+        "published_at": dashboard.published_at.isoformat() if dashboard.published_at else None,
         "department_id": dashboard.department_id,
         "created_by": dashboard.created_by,
         "widgets": widget_results,

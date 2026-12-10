@@ -7,6 +7,7 @@ import {
   ArrowUpNarrowWide,
   BarChart3,
   Building2,
+  Calculator,
   Calendar,
   CheckCircle2,
   ChevronDown,
@@ -22,6 +23,7 @@ import {
   Hash,
   Layers,
   LineChart,
+  Link2,
   Loader2,
   MapPin,
   PieChart,
@@ -30,6 +32,7 @@ import {
   Save,
   Search,
   Sparkles,
+  Star,
   Table2,
   Target,
   ToggleLeft,
@@ -69,6 +72,20 @@ const AGG_OPTIONS = [
   { value: 'MAX', label: 'En Yüksek', short: 'MAKS' },
 ];
 
+const JOIN_TYPE_OPTIONS = [
+  { value: 'LEFT', label: 'LEFT JOIN (Ana tablo korunur)' },
+  { value: 'INNER', label: 'INNER JOIN (Yalnızca eşleşenler)' },
+  { value: 'RIGHT', label: 'RIGHT JOIN (Sağ tablo korunur)' },
+];
+
+const CALC_OPERATOR_OPTIONS = [
+  { value: 'ratio_pct', label: 'Oran (%) — (A / B) × 100', symbol: '% /' },
+  { value: 'div', label: 'Bölüm (A / B)', symbol: '÷' },
+  { value: 'sub', label: 'Fark (A - B)', symbol: '-' },
+  { value: 'add', label: 'Toplam (A + B)', symbol: '+' },
+  { value: 'mul', label: 'Çarpım (A × B)', symbol: '×' },
+];
+
 const LIMIT_OPTIONS = [
   { value: 10, label: 'İlk 10' },
   { value: 20, label: 'İlk 20' },
@@ -86,6 +103,23 @@ const DATE_GRANULARITY_OPTIONS = [
 ];
 
 const MAX_EXTRA_METRICS = 4;
+const MAX_JOINS = 3;
+const MAX_CALCULATED_METRICS = 4;
+
+const PUBLISH_STATUS_META = {
+  draft: {
+    label: 'Taslak',
+    badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
+  },
+  published: {
+    label: 'Yayında',
+    badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  },
+  archived: {
+    label: 'Arşiv',
+    badgeClass: 'bg-slate-100 text-slate-600 border-slate-300',
+  },
+};
 
 const TURKISH_WORD_MAP = {
   id: 'Kayıt No',
@@ -162,7 +196,10 @@ const TYPE_META = {
   },
 };
 
-const isIdColumn = (name) => /(^id$|_id$|^no$|_no$)/i.test(name || '');
+const isIdColumn = (name) => {
+  const clean = String(name || '').includes('.') ? String(name).split('.').pop() : String(name || '');
+  return /(^id$|_id$|^no$|_no$)/i.test(clean);
+};
 const isDistrictColumn = (name) => /(ilce|district)/i.test(name || '');
 const isTimeLikeColumn = (col) =>
   col?.normalized_type === 'date' ||
@@ -180,6 +217,15 @@ const formatIdentifier = (raw) => {
       return part.charAt(0).toLocaleUpperCase('tr-TR') + part.slice(1);
     })
     .join(' ');
+};
+
+const formatColRefLabel = (ref) => {
+  if (!ref) return '';
+  if (String(ref).includes('.')) {
+    const [alias, col] = String(ref).split('.');
+    return `${formatIdentifier(col)} (${alias})`;
+  }
+  return formatIdentifier(ref);
 };
 
 const getTableDisplayName = (tbl) => {
@@ -218,7 +264,7 @@ export default function ReportBuilder() {
 
   // Sürükle-bırak durumları
   const [draggingField, setDraggingField] = useState(null); // { tableKey, column }
-  const [activeDropZone, setActiveDropZone] = useState(null); // 'metric' | 'extra_metric' | 'dimension' | 'series' | 'filter' | 'date' | 'canvas'
+  const [activeDropZone, setActiveDropZone] = useState(null);
   const [uxToast, setUxToast] = useState('');
 
   // Filtre benzersiz değer önerileri cache
@@ -228,17 +274,41 @@ export default function ReportBuilder() {
   const [editingReportId, setEditingReportId] = useState(null);
   const pendingEditConfigRef = useRef(null);
 
+  // Paket 3B: Tablo Birleştirme (Visual JOIN) & Hesaplanmış Metrikler
+  const [joins, setJoins] = useState([]); // [{ schema_name, table_name, join_type, left_column, right_column }]
+  const [showJoinPanel, setShowJoinPanel] = useState(false);
+  const [draftJoinTableKey, setDraftJoinTableKey] = useState('');
+  const [draftJoinType, setDraftJoinType] = useState('LEFT');
+  const [draftJoinLeftCol, setDraftJoinLeftCol] = useState('');
+  const [draftJoinRightCol, setDraftJoinRightCol] = useState('');
+
+  const [calculatedMetrics, setCalculatedMetrics] = useState([]);
+  const [showCalcPanel, setShowCalcPanel] = useState(false);
+  const [draftCalc, setDraftCalc] = useState({
+    label: '',
+    left_column: '',
+    left_agg: 'SUM',
+    operator: 'ratio_pct',
+    right_type: 'column',
+    right_column: '',
+    right_agg: 'SUM',
+    right_constant: '100',
+    use_as_primary: false,
+  });
+
   // Sorgu ve görsel ayarları
   const [reportName, setReportName] = useState('');
   const [description, setDescription] = useState('');
   const [departmentId, setDepartmentId] = useState(user?.department_id ?? null);
+  const [reportStatus, setReportStatus] = useState('draft');
+  const [statusChangingId, setStatusChangingId] = useState(null);
   const [targetDashboardId, setTargetDashboardId] = useState('');
   const [chartType, setChartType] = useState('bar');
   const [metricCol, setMetricCol] = useState('');
   const [aggregation, setAggregation] = useState('COUNT');
   const [extraMetrics, setExtraMetrics] = useState([]); // [{ column, aggregation }]
   const [dimensionCol, setDimensionCol] = useState('');
-  const [dateGranularity, setDateGranularity] = useState(''); // '' | 'day' | 'week' | 'month' | 'quarter' | 'year'
+  const [dateGranularity, setDateGranularity] = useState('');
   const [seriesCol, setSeriesCol] = useState('');
   const [stacked, setStacked] = useState(false);
   const [dateCol, setDateCol] = useState('');
@@ -281,24 +351,105 @@ export default function ReportBuilder() {
     () => tables.find((t) => t.full_name === selectedTableKey) || null,
     [tables, selectedTableKey]
   );
+
+  // JOIN ile bağlı tabloların alias eşleşmesi (full_name -> "j1", "j2", ...)
+  const joinedTableAliasMap = useMemo(() => {
+    const map = {};
+    joins.forEach((j, idx) => {
+      const key = `${j.schema_name}.${j.table_name}`;
+      if (!map[key]) {
+        map[key] = `j${idx + 1}`;
+      }
+    });
+    return map;
+  }, [joins]);
+
+  // Ana tablo + tüm bağlı (JOIN) tabloların birleşik sütun listesi
+  const allColumns = useMemo(() => {
+    const list = [];
+    if (currentTable?.columns) {
+      currentTable.columns.forEach((c) => {
+        list.push({
+          ...c,
+          ref: c.name,
+          tableRef: currentTable,
+          joinAlias: null,
+          displayLabel: formatIdentifier(c.name),
+        });
+      });
+    }
+    joins.forEach((j, idx) => {
+      const alias = `j${idx + 1}`;
+      const tbl = tables.find(
+        (t) => t.schema_name === j.schema_name && t.table_name === j.table_name
+      );
+      if (tbl?.columns) {
+        tbl.columns.forEach((c) => {
+          list.push({
+            ...c,
+            ref: `${alias}.${c.name}`,
+            tableRef: tbl,
+            joinAlias: alias,
+            displayLabel: `${formatIdentifier(c.name)} (${alias}: ${getTableDisplayName(tbl)})`,
+          });
+        });
+      }
+    });
+    return list;
+  }, [currentTable, joins, tables]);
+
   const columns = currentTable?.columns || [];
+
+  const getColumnMetaByRef = (ref) => allColumns.find((c) => c.ref === ref) || null;
 
   const isDateDimension = useMemo(() => {
     if (!dimensionCol) return false;
-    return columns.find((c) => c.name === dimensionCol)?.normalized_type === 'date';
-  }, [columns, dimensionCol]);
+    return getColumnMetaByRef(dimensionCol)?.normalized_type === 'date';
+  }, [allColumns, dimensionCol]);
 
-  // Sütunun benzersiz değerlerini filtre autocomplete için yükle
-  const ensureDistinctValues = async (tbl, colName) => {
-    if (!selectedDsId || !tbl || !colName) return;
-    const cacheKey = `${selectedDsId}::${tbl.full_name}::${colName}`;
+  const primaryCalcMetric = useMemo(
+    () => calculatedMetrics.find((c) => c.use_as_primary) || null,
+    [calculatedMetrics]
+  );
+
+  // JOIN oluşturma formu için mevcut tablo dışındaki aday tablolar
+  const joinCandidateTables = useMemo(
+    () => tables.filter((t) => t.full_name !== selectedTableKey),
+    [tables, selectedTableKey]
+  );
+
+  const selectedDraftJoinTable = useMemo(
+    () => tables.find((t) => t.full_name === draftJoinTableKey) || null,
+    [tables, draftJoinTableKey]
+  );
+
+  // Sütunun benzersiz değerlerini filtre autocomplete için yükle (JOIN tabloları dahil)
+  const ensureDistinctValues = async (tblOrNull, colRef) => {
+    if (!selectedDsId || !colRef) return;
+    let targetTbl = tblOrNull;
+    let rawColName = colRef;
+
+    if (String(colRef).includes('.')) {
+      const [alias, colName] = String(colRef).split('.');
+      rawColName = colName;
+      const idx = Number(alias.replace(/^j/, '')) - 1;
+      const jSpec = joins[idx];
+      if (jSpec) {
+        targetTbl = tables.find(
+          (t) => t.schema_name === jSpec.schema_name && t.table_name === jSpec.table_name
+        );
+      }
+    }
+    if (!targetTbl) return;
+
+    const cacheKey = `${selectedDsId}::${targetTbl.full_name}::${rawColName}`;
     if (distinctCache[cacheKey]) return;
     try {
       const { data } = await api.get(`/api/datasources/${selectedDsId}/distinct-values`, {
         params: {
-          schema_name: tbl.schema_name,
-          table_name: tbl.table_name,
-          column_name: colName,
+          schema_name: targetTbl.schema_name,
+          table_name: targetTbl.table_name,
+          column_name: rawColName,
           limit: 50,
         },
       });
@@ -346,6 +497,8 @@ export default function ReportBuilder() {
 
     const dtCol = cols.find((c) => c.normalized_type === 'date');
     setDateCol(dtCol?.name || '');
+    setJoins([]);
+    setCalculatedMetrics([]);
     setExtraMetrics([]);
     setSeriesCol('');
     setStacked(false);
@@ -359,7 +512,6 @@ export default function ReportBuilder() {
       (t) => t.schema_name === cfg.schema_name && t.table_name === cfg.table_name
     );
     const matchedTbl = exactTbl || loadedTables[0];
-    const colNames = new Set((matchedTbl?.columns || []).map((c) => c.name));
     const warnings = [];
 
     if (!exactTbl && cfg.table_name) {
@@ -368,10 +520,45 @@ export default function ReportBuilder() {
       );
     }
 
-    setSelectedTableKey(matchedTbl.full_name);
-    setExpandedTables({ [matchedTbl.full_name]: true });
+    // JOIN kayıtlarını doğrula ve yükle
+    const validJoins = [];
+    const expandedInit = { [matchedTbl.full_name]: true };
+    const validColRefs = new Set((matchedTbl?.columns || []).map((c) => c.name));
+    const colTypeByRef = {};
+    (matchedTbl?.columns || []).forEach((c) => {
+      colTypeByRef[c.name] = c.normalized_type;
+    });
 
-    if (cfg.metric_column && colNames.has(cfg.metric_column)) {
+    if (Array.isArray(cfg.joins)) {
+      cfg.joins.slice(0, MAX_JOINS).forEach((j) => {
+        const rightTbl = loadedTables.find(
+          (t) => t.schema_name === j.schema_name && t.table_name === j.table_name
+        );
+        if (rightTbl) {
+          const alias = `j${validJoins.length + 1}`;
+          validJoins.push({
+            schema_name: j.schema_name,
+            table_name: j.table_name,
+            join_type: j.join_type || 'LEFT',
+            left_column: j.left_column,
+            right_column: j.right_column,
+          });
+          expandedInit[rightTbl.full_name] = true;
+          rightTbl.columns.forEach((c) => {
+            const ref = `${alias}.${c.name}`;
+            validColRefs.add(ref);
+            colTypeByRef[ref] = c.normalized_type;
+          });
+        }
+      });
+    }
+
+    setSelectedTableKey(matchedTbl.full_name);
+    setExpandedTables(expandedInit);
+    setJoins(validJoins);
+    setShowJoinPanel(validJoins.length > 0);
+
+    if (cfg.metric_column && validColRefs.has(cfg.metric_column)) {
       setMetricCol(cfg.metric_column);
       setAggregation(cfg.aggregation || 'COUNT');
     } else {
@@ -384,21 +571,20 @@ export default function ReportBuilder() {
     }
 
     const resolvedDim =
-      cfg.dimension_column && colNames.has(cfg.dimension_column) ? cfg.dimension_column : '';
+      cfg.dimension_column && validColRefs.has(cfg.dimension_column) ? cfg.dimension_column : '';
     setDimensionCol(resolvedDim);
-    const dimObj = (matchedTbl?.columns || []).find((c) => c.name === resolvedDim);
     setDateGranularity(
-      dimObj?.normalized_type === 'date' && cfg.date_granularity ? cfg.date_granularity : ''
+      colTypeByRef[resolvedDim] === 'date' && cfg.date_granularity ? cfg.date_granularity : ''
     );
 
     setSeriesCol(
-      cfg.series_column && colNames.has(cfg.series_column) ? cfg.series_column : ''
+      cfg.series_column && validColRefs.has(cfg.series_column) ? cfg.series_column : ''
     );
     setStacked(Boolean(cfg.stacked));
 
     const loadedExtras = Array.isArray(cfg.extra_metrics)
       ? cfg.extra_metrics
-          .filter((em) => em?.column && colNames.has(em.column))
+          .filter((em) => em?.column && validColRefs.has(em.column))
           .slice(0, MAX_EXTRA_METRICS)
           .map((em) => ({
             column: em.column,
@@ -407,14 +593,26 @@ export default function ReportBuilder() {
       : [];
     setExtraMetrics(loadedExtras);
 
-    setDateCol(cfg.date_column && colNames.has(cfg.date_column) ? cfg.date_column : '');
+    const loadedCalcs = Array.isArray(cfg.calculated_metrics)
+      ? cfg.calculated_metrics
+          .filter(
+            (cm) =>
+              cm?.label &&
+              validColRefs.has(cm.left_column) &&
+              (cm.right_type === 'constant' || validColRefs.has(cm.right_column))
+          )
+          .slice(0, MAX_CALCULATED_METRICS)
+      : [];
+    setCalculatedMetrics(loadedCalcs);
+
+    setDateCol(cfg.date_column && validColRefs.has(cfg.date_column) ? cfg.date_column : '');
     setSortBy(cfg.sort_by || 'metric');
     setSortDir(cfg.sort_dir || 'DESC');
     setRowLimit(Number(cfg.limit) || 20);
 
     const loadedFilters = Array.isArray(cfg.filters)
       ? cfg.filters
-          .filter((f) => colNames.has(f.column))
+          .filter((f) => validColRefs.has(f.column))
           .map((f) => ({
             column: f.column,
             operator: f.operator,
@@ -457,6 +655,7 @@ export default function ReportBuilder() {
           setReportName(targetRep.name || '');
           setDescription(targetRep.description || '');
           setDepartmentId(targetRep.department_id ?? null);
+          setReportStatus(targetRep.status || 'draft');
           setChartType(targetRep.chart_type || 'bar');
           pendingEditConfigRef.current = targetRep.query_config;
           setSelectedDsId(String(targetRep.datasource_id));
@@ -530,6 +729,154 @@ export default function ReportBuilder() {
     };
   }, [selectedDsId, currentTable?.full_name]);
 
+  // JOIN oluşturma paneli açıldığında veya hedef tablo değiştiğinde ortak anahtar sütununu otomatik tahmin et
+  const prepareJoinDefaults = (targetFullName) => {
+    setDraftJoinTableKey(targetFullName);
+    const rightTbl = tables.find((t) => t.full_name === targetFullName);
+    if (!rightTbl || !allColumns.length) {
+      setDraftJoinLeftCol('');
+      setDraftJoinRightCol('');
+      return;
+    }
+    const rightColNames = new Set(rightTbl.columns.map((c) => c.name));
+    // Önce birebir aynı sütun adını ara (örn. ilce, birim_kodu, mudurluk)
+    const commonMatch = allColumns.find((lc) => rightColNames.has(lc.name));
+    if (commonMatch) {
+      setDraftJoinLeftCol(commonMatch.ref);
+      setDraftJoinRightCol(commonMatch.name);
+    } else {
+      setDraftJoinLeftCol(allColumns[0]?.ref || '');
+      setDraftJoinRightCol(rightTbl.columns[0]?.name || '');
+    }
+  };
+
+  const handleOpenJoinPanel = () => {
+    const nextOpen = !showJoinPanel;
+    setShowJoinPanel(nextOpen);
+    if (nextOpen && joinCandidateTables.length > 0 && !draftJoinTableKey) {
+      prepareJoinDefaults(joinCandidateTables[0].full_name);
+    }
+  };
+
+  const handleAddJoin = () => {
+    if (!selectedDraftJoinTable || !draftJoinLeftCol || !draftJoinRightCol) {
+      notifyUx('Lütfen birleştirilecek tablo ve eşleşme sütunlarını seçin.');
+      return;
+    }
+    if (joins.length >= MAX_JOINS) {
+      notifyUx(`En fazla ${MAX_JOINS} tablo birleştirilebilir.`);
+      return;
+    }
+    const nextJoin = {
+      schema_name: selectedDraftJoinTable.schema_name,
+      table_name: selectedDraftJoinTable.table_name,
+      join_type: draftJoinType,
+      left_column: draftJoinLeftCol,
+      right_column: draftJoinRightCol,
+    };
+    const nextAlias = `j${joins.length + 1}`;
+    setJoins((prev) => [...prev, nextJoin]);
+    setExpandedTables((prev) => ({ ...prev, [selectedDraftJoinTable.full_name]: true }));
+    notifyUx(`"${getTableDisplayName(selectedDraftJoinTable)}" (${nextAlias}) tabloya bağlandı.`);
+  };
+
+  const handleRemoveJoin = (idxToRemove) => {
+    // j{k} aliasları kayacağından bağlı referansları güvenli şekilde temizle
+    const isJoinedRef = (ref) => typeof ref === 'string' && /^j\d+\./.test(ref);
+    setJoins((prev) => prev.filter((_, i) => i !== idxToRemove));
+    if (isJoinedRef(metricCol) && currentTable?.columns?.[0]) {
+      setMetricCol(currentTable.columns[0].name);
+    }
+    if (isJoinedRef(dimensionCol)) setDimensionCol('');
+    if (isJoinedRef(seriesCol)) setSeriesCol('');
+    if (isJoinedRef(dateCol)) setDateCol('');
+    setExtraMetrics((prev) => prev.filter((em) => !isJoinedRef(em.column)));
+    setFilters((prev) => prev.filter((f) => !isJoinedRef(f.column)));
+    setCalculatedMetrics((prev) =>
+      prev.filter(
+        (cm) => !isJoinedRef(cm.left_column) && (cm.right_type === 'constant' || !isJoinedRef(cm.right_column))
+      )
+    );
+    notifyUx('Tablo bağlantısı kaldırıldı.');
+  };
+
+  // Hesaplanmış Metrik Paneli
+  const handleOpenCalcPanel = () => {
+    const nextOpen = !showCalcPanel;
+    setShowCalcPanel(nextOpen);
+    if (nextOpen && !draftCalc.left_column && allColumns.length > 0) {
+      const nums = allColumns.filter((c) => c.normalized_type === 'number' && !isIdColumn(c.name));
+      const firstNum = nums[0]?.ref || allColumns[0].ref;
+      const secondNum = nums[1]?.ref || firstNum;
+      setDraftCalc((prev) => ({
+        ...prev,
+        left_column: firstNum,
+        right_column: secondNum,
+        left_agg: nums[0] ? 'SUM' : 'COUNT',
+        right_agg: nums[1] || nums[0] ? 'SUM' : 'COUNT',
+      }));
+    }
+  };
+
+  const handleAddCalculatedMetric = () => {
+    if (calculatedMetrics.length >= MAX_CALCULATED_METRICS) {
+      notifyUx(`En fazla ${MAX_CALCULATED_METRICS} hesaplanmış metrik eklenebilir.`);
+      return;
+    }
+    const trimmedLabel = draftCalc.label.trim();
+    if (!trimmedLabel) {
+      notifyUx('Lütfen hesaplanmış metrik için bir ad yazın (örn: Gerçekleşme Oranı %).');
+      return;
+    }
+    if (!draftCalc.left_column) {
+      notifyUx('Lütfen sol ölçü sütununu seçin.');
+      return;
+    }
+    if (draftCalc.right_type === 'column' && !draftCalc.right_column) {
+      notifyUx('Lütfen sağ ölçü sütununu seçin.');
+      return;
+    }
+    if (draftCalc.right_type === 'constant' && (draftCalc.right_constant === '' || Number.isNaN(Number(draftCalc.right_constant)))) {
+      notifyUx('Lütfen geçerli bir sabit sayı girin.');
+      return;
+    }
+
+    const newItem = {
+      label: trimmedLabel,
+      left_column: draftCalc.left_column,
+      left_agg: draftCalc.left_agg,
+      operator: draftCalc.operator,
+      right_type: draftCalc.right_type,
+      right_column: draftCalc.right_type === 'column' ? draftCalc.right_column : null,
+      right_agg: draftCalc.right_agg,
+      right_constant:
+        draftCalc.right_type === 'constant' ? Number(draftCalc.right_constant) : null,
+      use_as_primary: Boolean(draftCalc.use_as_primary),
+    };
+
+    setCalculatedMetrics((prev) => {
+      const normalizedPrev = newItem.use_as_primary
+        ? prev.map((c) => ({ ...c, use_as_primary: false }))
+        : prev;
+      return [...normalizedPrev, newItem];
+    });
+    if (!newItem.use_as_primary && seriesCol) {
+      setSeriesCol('');
+    }
+    setDraftCalc((prev) => ({ ...prev, label: '', use_as_primary: false }));
+    setShowCalcPanel(false);
+    notifyUx(`"${trimmedLabel}" hesaplanmış metriği eklendi.`);
+  };
+
+  const handleToggleCalcPrimary = (idx) => {
+    setCalculatedMetrics((prev) =>
+      prev.map((c, i) => ({
+        ...c,
+        use_as_primary: i === idx ? !c.use_as_primary : false,
+      }))
+    );
+  };
+
   // Tablo değiştirme
   const switchToTable = (tbl, preserveRole, droppedCol) => {
     if (!tbl) return;
@@ -540,6 +887,8 @@ export default function ReportBuilder() {
     const cols = tbl.columns || [];
     const dtCol = cols.find((c) => c.normalized_type === 'date');
     setDateCol(preserveRole === 'date' ? droppedCol.name : dtCol?.name || '');
+    setJoins([]);
+    setCalculatedMetrics([]);
     setExtraMetrics([]);
     setSeriesCol('');
     setStacked(false);
@@ -604,8 +953,8 @@ export default function ReportBuilder() {
     setActiveDropZone(null);
   };
 
-  const appendExtraMetric = (col) => {
-    if (!col) return;
+  const appendExtraMetric = (colRef, colObj) => {
+    if (!colRef) return;
     if (!supportsMultiSeries) {
       setChartType('bar');
     }
@@ -613,26 +962,29 @@ export default function ReportBuilder() {
       notifyUx(`En fazla ${MAX_EXTRA_METRICS + 1} ölçü aynı anda karşılaştırılabilir.`);
       return;
     }
-    const isNum = col.normalized_type === 'number' && !isIdColumn(col.name);
+    const isNum = colObj?.normalized_type === 'number' && !isIdColumn(colRef);
     const defaultAgg = isNum ? 'SUM' : 'COUNT';
     if (
-      (metricCol === col.name && aggregation === defaultAgg) ||
-      extraMetrics.some((em) => em.column === col.name && em.aggregation === defaultAgg)
+      (metricCol === colRef && aggregation === defaultAgg) ||
+      extraMetrics.some((em) => em.column === colRef && em.aggregation === defaultAgg)
     ) {
-      notifyUx(`"${formatIdentifier(col.name)}" zaten ölçüler arasında.`);
+      notifyUx(`"${formatColRefLabel(colRef)}" zaten ölçüler arasında.`);
       return;
     }
     if (seriesCol) {
       setSeriesCol('');
     }
-    setExtraMetrics((prev) => [...prev, { column: col.name, aggregation: defaultAgg }]);
-    notifyUx(`"${formatIdentifier(col.name)}" karşılaştırma ölçüsü olarak eklendi.`);
+    setExtraMetrics((prev) => [...prev, { column: colRef, aggregation: defaultAgg }]);
+    notifyUx(`"${formatColRefLabel(colRef)}" karşılaştırma ölçüsü olarak eklendi.`);
   };
 
   const assignFieldToRole = (tbl, col, role) => {
     if (!tbl || !col) return;
 
-    if (tbl.full_name !== selectedTableKey) {
+    const joinAlias = joinedTableAliasMap[tbl.full_name];
+    const isBaseOrJoined = tbl.full_name === selectedTableKey || Boolean(joinAlias);
+
+    if (!isBaseOrJoined) {
       if (role === 'canvas') {
         const smartRole =
           col.normalized_type === 'number' && !isIdColumn(col.name) ? 'metric' : 'dimension';
@@ -643,6 +995,8 @@ export default function ReportBuilder() {
       return;
     }
 
+    const colRef = joinAlias ? `${joinAlias}.${col.name}` : col.name;
+
     let resolvedRole = role;
     if (role === 'canvas') {
       resolvedRole =
@@ -650,23 +1004,23 @@ export default function ReportBuilder() {
     }
 
     if (resolvedRole === 'metric') {
-      setMetricCol(col.name);
+      setMetricCol(colRef);
       if (col.normalized_type === 'number' && !isIdColumn(col.name)) {
         setAggregation((prev) => (prev === 'COUNT' ? 'SUM' : prev));
       } else {
         setAggregation('COUNT');
       }
-      notifyUx(`"${formatIdentifier(col.name)}" Ana Ölçü (Y) alanına eklendi.`);
+      notifyUx(`"${formatColRefLabel(colRef)}" Ana Ölçü (Y) alanına eklendi.`);
     } else if (resolvedRole === 'extra_metric') {
-      appendExtraMetric(col);
+      appendExtraMetric(colRef, col);
     } else if (resolvedRole === 'dimension') {
       if (chartType === 'kpi') {
         setChartType('bar');
       }
-      if (seriesCol === col.name) {
+      if (seriesCol === colRef) {
         setSeriesCol('');
       }
-      setDimensionCol(col.name);
+      setDimensionCol(colRef);
       if (col.normalized_type === 'date') {
         setDateGranularity((prev) => prev || 'month');
       } else {
@@ -679,9 +1033,9 @@ export default function ReportBuilder() {
         setSortBy('metric');
         setSortDir('DESC');
       }
-      notifyUx(`"${formatIdentifier(col.name)}" Kategori / Kırılım (X) alanına eklendi.`);
+      notifyUx(`"${formatColRefLabel(colRef)}" Kategori / Kırılım (X) alanına eklendi.`);
     } else if (resolvedRole === 'series') {
-      if (col.name === dimensionCol) {
+      if (colRef === dimensionCol) {
         notifyUx('Seri (Legend) alanı X ekseni ile aynı sütun olamaz.');
         return;
       }
@@ -691,22 +1045,22 @@ export default function ReportBuilder() {
       if (extraMetrics.length > 0) {
         setExtraMetrics([]);
       }
-      setSeriesCol(col.name);
-      notifyUx(`"${formatIdentifier(col.name)}" Seri / Renk Kırılımı (Legend) olarak eklendi.`);
+      setSeriesCol(colRef);
+      notifyUx(`"${formatColRefLabel(colRef)}" Seri / Renk Kırılımı (Legend) olarak eklendi.`);
     } else if (resolvedRole === 'filter') {
       setFilters((prev) => [
         ...prev,
-        { column: col.name, operator: 'eq', value: '', value_end: '' },
+        { column: colRef, operator: 'eq', value: '', value_end: '' },
       ]);
-      ensureDistinctValues(tbl, col.name);
-      notifyUx(`"${formatIdentifier(col.name)}" Filtre alanına eklendi.`);
+      ensureDistinctValues(tbl, colRef);
+      notifyUx(`"${formatColRefLabel(colRef)}" Filtre alanına eklendi.`);
     } else if (resolvedRole === 'date') {
       if (col.normalized_type !== 'date') {
         notifyUx('Panel tarih filtresi için yalnızca Tarih tipindeki sütunlar bağlanabilir.');
         return;
       }
-      setDateCol(col.name);
-      notifyUx(`"${formatIdentifier(col.name)}" Tarih eksenine bağlandı.`);
+      setDateCol(colRef);
+      notifyUx(`"${formatColRefLabel(colRef)}" Tarih eksenine bağlandı.`);
     }
   };
 
@@ -739,11 +1093,11 @@ export default function ReportBuilder() {
 
   const handleSelectChartType = (nextType) => {
     setChartType(nextType);
-    if (nextType === 'samsun_map' && columns.length > 0) {
+    if (nextType === 'samsun_map' && allColumns.length > 0) {
       if (!isDistrictColumn(dimensionCol)) {
-        const districtCol = columns.find((c) => isDistrictColumn(c.name));
+        const districtCol = allColumns.find((c) => isDistrictColumn(c.name));
         if (districtCol) {
-          setDimensionCol(districtCol.name);
+          setDimensionCol(districtCol.ref);
           setDateGranularity('');
           setSortBy('metric');
           setSortDir('DESC');
@@ -755,12 +1109,12 @@ export default function ReportBuilder() {
   const handleAggregationChange = (nextAgg) => {
     setAggregation(nextAgg);
     if (nextAgg !== 'COUNT') {
-      const currentCol = columns.find((c) => c.name === metricCol);
-      if (!currentCol || currentCol.normalized_type !== 'number' || isIdColumn(currentCol.name)) {
+      const currentCol = getColumnMetaByRef(metricCol);
+      if (!currentCol || currentCol.normalized_type !== 'number' || isIdColumn(currentCol.ref)) {
         const betterNum =
-          columns.find((c) => c.normalized_type === 'number' && !isIdColumn(c.name)) ||
-          columns.find((c) => c.normalized_type === 'number');
-        if (betterNum) setMetricCol(betterNum.name);
+          allColumns.find((c) => c.normalized_type === 'number' && !isIdColumn(c.name)) ||
+          allColumns.find((c) => c.normalized_type === 'number');
+        if (betterNum) setMetricCol(betterNum.ref);
       }
     }
   };
@@ -771,9 +1125,9 @@ export default function ReportBuilder() {
       const item = next[idx];
       if (!item) return prev;
       if (nextAgg !== 'COUNT') {
-        const colObj = columns.find((c) => c.name === item.column);
+        const colObj = getColumnMetaByRef(item.column);
         if (!colObj || colObj.normalized_type !== 'number') {
-          notifyUx(`"${formatIdentifier(item.column)}" metin sütunu olduğundan yalnızca SAYIM yapılabilir.`);
+          notifyUx(`"${formatColRefLabel(item.column)}" metin sütunu olduğundan yalnızca SAYIM yapılabilir.`);
           return prev;
         }
       }
@@ -785,22 +1139,25 @@ export default function ReportBuilder() {
   const handleAddNextAvailableMetric = () => {
     const used = new Set([metricCol, ...extraMetrics.map((em) => em.column)]);
     const nextNum =
-      columns.find((c) => c.normalized_type === 'number' && !isIdColumn(c.name) && !used.has(c.name)) ||
-      columns.find((c) => !used.has(c.name));
+      allColumns.find((c) => c.normalized_type === 'number' && !isIdColumn(c.name) && !used.has(c.ref)) ||
+      allColumns.find((c) => !used.has(c.ref));
     if (!nextNum) {
       notifyUx('Karşılaştırılabilecek başka sütun kalmadı.');
       return;
     }
-    appendExtraMetric(nextNum);
+    appendExtraMetric(nextNum.ref, nextNum);
   };
 
   // Akıllı kurumsal başlık önerisi
   const suggestedTitle = useMemo(() => {
-    if (!metricCol) return '';
-    const aggLabel = AGG_OPTIONS.find((a) => a.value === aggregation)?.label || aggregation;
-    const metricLabel = formatIdentifier(metricCol);
+    const metricTitle = primaryCalcMetric
+      ? primaryCalcMetric.label
+      : metricCol
+      ? `${AGG_OPTIONS.find((a) => a.value === aggregation)?.label || aggregation} ${formatIdentifier(metricCol)}`
+      : '';
+    if (!metricTitle) return '';
     if (chartType === 'kpi' || !dimensionCol) {
-      return `${aggLabel} ${metricLabel}`;
+      return metricTitle;
     }
     const granLabel =
       isDateDimension && dateGranularity
@@ -809,14 +1166,15 @@ export default function ReportBuilder() {
     const prefix = granLabel ? `${granLabel} ` : `${formatIdentifier(dimensionCol)} Bazlı `;
 
     if (supportsMultiSeries && seriesCol) {
-      return `${prefix}${formatIdentifier(seriesCol)} Kırılımlı ${aggLabel} ${metricLabel}`;
+      return `${prefix}${formatIdentifier(seriesCol)} Kırılımlı ${metricTitle}`;
     }
-    if (supportsMultiSeries && extraMetrics.length > 0) {
+    if (supportsMultiSeries && extraMetrics.length > 0 && !primaryCalcMetric) {
       const secondLabel = formatIdentifier(extraMetrics[0].column);
-      return `${prefix}${metricLabel} vs ${secondLabel}`;
+      return `${prefix}${formatIdentifier(metricCol)} vs ${secondLabel}`;
     }
-    return `${prefix}${aggLabel} ${metricLabel}`;
+    return `${prefix}${metricTitle}`;
   }, [
+    primaryCalcMetric,
     metricCol,
     aggregation,
     dimensionCol,
@@ -831,12 +1189,13 @@ export default function ReportBuilder() {
   // Akıllı görselleştirme önerisi
   const smartChartHint = useMemo(() => {
     if (!dimensionCol || chartType === 'kpi') return null;
-    const dimObj = columns.find((c) => c.name === dimensionCol);
+    const dimObj = getColumnMetaByRef(dimensionCol);
     if (
       isDistrictColumn(dimensionCol) &&
       chartType !== 'samsun_map' &&
       !seriesCol &&
-      extraMetrics.length === 0
+      extraMetrics.length === 0 &&
+      calculatedMetrics.filter((c) => !c.use_as_primary).length === 0
     ) {
       return {
         targetType: 'samsun_map',
@@ -850,7 +1209,7 @@ export default function ReportBuilder() {
       };
     }
     return null;
-  }, [dimensionCol, columns, chartType, seriesCol, extraMetrics]);
+  }, [dimensionCol, allColumns, chartType, seriesCol, extraMetrics, calculatedMetrics]);
 
   const buildQueryConfig = () => {
     const validFilters = filters.filter((f) => f.column && f.value !== '');
@@ -859,9 +1218,8 @@ export default function ReportBuilder() {
         ? Number(kpiTarget)
         : null;
 
-    const effectiveSeries = supportsMultiSeries && seriesCol && seriesCol !== dimensionCol
-      ? seriesCol
-      : null;
+    const effectiveSeries =
+      supportsMultiSeries && seriesCol && seriesCol !== dimensionCol ? seriesCol : null;
 
     const effectiveExtras =
       supportsMultiSeries && !effectiveSeries
@@ -871,16 +1229,26 @@ export default function ReportBuilder() {
           }))
         : [];
 
-    const hasMulti = Boolean(effectiveSeries || effectiveExtras.length > 0);
+    const effectiveCalcs = calculatedMetrics.filter((cm) =>
+      effectiveSeries ? cm.use_as_primary : true
+    );
+
+    const hasMulti = Boolean(
+      effectiveSeries ||
+        effectiveExtras.length > 0 ||
+        effectiveCalcs.some((c) => !c.use_as_primary)
+    );
     const effectiveGranularity =
       chartType !== 'kpi' && isDateDimension && dateGranularity ? dateGranularity : null;
 
     return {
       schema_name: currentTable.schema_name,
       table_name: currentTable.table_name,
+      joins: joins.slice(0, MAX_JOINS),
       metric_column: metricCol,
       aggregation,
       extra_metrics: effectiveExtras,
+      calculated_metrics: effectiveCalcs,
       dimension_column: chartType === 'kpi' ? null : dimensionCol || null,
       date_granularity: effectiveGranularity,
       series_column: effectiveSeries,
@@ -922,6 +1290,8 @@ export default function ReportBuilder() {
   }, [
     selectedDsId,
     selectedTableKey,
+    joins,
+    calculatedMetrics,
     chartType,
     metricCol,
     aggregation,
@@ -942,10 +1312,13 @@ export default function ReportBuilder() {
   ]);
 
   const addEmptyFilter = () => {
-    if (columns.length === 0) return;
-    const firstCol = columns[0].name;
-    setFilters((prev) => [...prev, { column: firstCol, operator: 'eq', value: '', value_end: '' }]);
-    ensureDistinctValues(currentTable, firstCol);
+    if (allColumns.length === 0) return;
+    const firstCol = allColumns[0];
+    setFilters((prev) => [
+      ...prev,
+      { column: firstCol.ref, operator: 'eq', value: '', value_end: '' },
+    ]);
+    ensureDistinctValues(firstCol.tableRef, firstCol.ref);
   };
 
   const updateFilter = (idx, field, val) => {
@@ -954,8 +1327,9 @@ export default function ReportBuilder() {
       next[idx] = { ...next[idx], [field]: val };
       return next;
     });
-    if (field === 'column' && currentTable) {
-      ensureDistinctValues(currentTable, val);
+    if (field === 'column') {
+      const meta = getColumnMetaByRef(val);
+      ensureDistinctValues(meta?.tableRef || currentTable, val);
     }
   };
 
@@ -964,8 +1338,13 @@ export default function ReportBuilder() {
     setReportName('');
     setDescription('');
     setDepartmentId(user?.department_id ?? null);
+    setReportStatus('draft');
     setTargetDashboardId('');
     setChartType('bar');
+    setJoins([]);
+    setShowJoinPanel(false);
+    setCalculatedMetrics([]);
+    setShowCalcPanel(false);
     setExtraMetrics([]);
     setDateGranularity('');
     setSeriesCol('');
@@ -993,6 +1372,7 @@ export default function ReportBuilder() {
     setReportName(rep.name || '');
     setDescription(rep.description || '');
     setDepartmentId(rep.department_id ?? null);
+    setReportStatus(rep.status || 'draft');
     setTargetDashboardId('');
     setChartType(rep.chart_type || 'bar');
 
@@ -1004,6 +1384,33 @@ export default function ReportBuilder() {
       setSelectedDsId(targetDsStr);
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleQuickStatusChange = async (rep, nextStatus) => {
+    if (!rep?.id || statusChangingId === rep.id) return;
+    setStatusChangingId(rep.id);
+    setSaveStatus({ type: '', text: '' });
+    try {
+      const { data } = await api.patch(`/api/reports/${rep.id}/status`, { status: nextStatus });
+      setSavedReports((prev) =>
+        prev.map((item) => (item.id === rep.id ? { ...item, ...data } : item))
+      );
+      if (editingReportId === rep.id) {
+        setReportStatus(data?.status || nextStatus);
+      }
+      const nextLabel = (PUBLISH_STATUS_META[nextStatus] || PUBLISH_STATUS_META.draft).label;
+      setSaveStatus({
+        type: 'success',
+        text: `"${rep.name}" raporunun yayın durumu "${nextLabel}" olarak güncellendi.`,
+      });
+    } catch (err) {
+      setSaveStatus({
+        type: 'error',
+        text: err.response?.data?.detail || 'Rapor yayın durumu güncellenemedi.',
+      });
+    } finally {
+      setStatusChangingId(null);
+    }
   };
 
   const handleDeleteReport = async (rep) => {
@@ -1040,6 +1447,7 @@ export default function ReportBuilder() {
         name: finalName,
         description: description.trim() || null,
         department_id: departmentId,
+        status: reportStatus,
         datasource_id: Number(selectedDsId),
         chart_type: chartType,
         query_config: buildQueryConfig(),
@@ -1092,7 +1500,7 @@ export default function ReportBuilder() {
     }
   };
 
-  const showIdWarning = aggregation !== 'COUNT' && isIdColumn(metricCol);
+  const showIdWarning = !primaryCalcMetric && aggregation !== 'COUNT' && isIdColumn(metricCol);
 
   const filteredReports = reportSearch.trim()
     ? savedReports.filter((r) =>
@@ -1104,29 +1512,40 @@ export default function ReportBuilder() {
 
   const isDragging = Boolean(draggingField);
   const draggingType = draggingField?.column?.normalized_type;
-  const hasMultiBarSeries = chartType === 'bar' && Boolean(seriesCol || extraMetrics.length > 0);
+  const hasMultiBarSeries =
+    chartType === 'bar' &&
+    Boolean(
+      seriesCol ||
+        extraMetrics.length > 0 ||
+        calculatedMetrics.some((c) => !c.use_as_primary)
+    );
 
   const getFieldRoles = (tblFullName, colName) => {
-    if (tblFullName !== selectedTableKey) return [];
+    const joinAlias = joinedTableAliasMap[tblFullName];
+    if (tblFullName !== selectedTableKey && !joinAlias) return [];
+    const colRef = joinAlias ? `${joinAlias}.${colName}` : colName;
+
     const roles = [];
-    if (metricCol === colName) roles.push({ label: 'Y', cls: 'bg-emerald-100 text-emerald-800' });
+    if (metricCol === colRef && !primaryCalcMetric) {
+      roles.push({ label: 'Y', cls: 'bg-emerald-100 text-emerald-800' });
+    }
     if (supportsMultiSeries) {
       extraMetrics.forEach((em, idx) => {
-        if (em.column === colName) {
+        if (em.column === colRef) {
           roles.push({ label: `Y${idx + 2}`, cls: 'bg-teal-100 text-teal-800' });
         }
       });
     }
-    if (chartType !== 'kpi' && dimensionCol === colName) {
+    if (chartType !== 'kpi' && dimensionCol === colRef) {
       roles.push({ label: 'X', cls: 'bg-sky-100 text-[#0066B2]' });
     }
-    if (supportsMultiSeries && seriesCol === colName) {
+    if (supportsMultiSeries && seriesCol === colRef) {
       roles.push({ label: 'S', cls: 'bg-indigo-100 text-indigo-800' });
     }
-    if (filters.some((f) => f.column === colName)) {
+    if (filters.some((f) => f.column === colRef)) {
       roles.push({ label: 'F', cls: 'bg-orange-100 text-[#C2410C]' });
     }
-    if (dateCol === colName) {
+    if (dateCol === colRef) {
       roles.push({ label: 'T', cls: 'bg-purple-100 text-purple-800' });
     }
     return roles;
@@ -1148,7 +1567,7 @@ export default function ReportBuilder() {
             )}
           </div>
           <p className="text-xs text-slate-500 mt-0.5">
-            Çoklu ölçü karşılaştırması, seri kırılımı (Legend) veya zaman dönemlemesi için sütunları ilgili raflara sürükleyip bırakın.
+            Tabloları görsel olarak birleştirin (JOIN), oran/yüzde formülleri oluşturun ve sütunları raflara sürükleyip bırakarak canlı raporlar tasarlayın.
           </p>
         </div>
 
@@ -1274,6 +1693,7 @@ export default function ReportBuilder() {
             ) : (
               tables.map((tbl) => {
                 const isSelectedTable = tbl.full_name === selectedTableKey;
+                const joinAlias = joinedTableAliasMap[tbl.full_name];
                 const q = fieldSearch.trim().toLocaleLowerCase('tr-TR');
                 const matchedCols = q
                   ? tbl.columns.filter((c) =>
@@ -1294,11 +1714,22 @@ export default function ReportBuilder() {
                 const isExpanded = q ? true : Boolean(expandedTables[tbl.full_name]);
 
                 return (
-                  <div key={tbl.full_name} className={isSelectedTable ? 'bg-sky-50/30' : ''}>
+                  <div
+                    key={tbl.full_name}
+                    className={
+                      isSelectedTable
+                        ? 'bg-sky-50/30'
+                        : joinAlias
+                        ? 'bg-violet-50/30'
+                        : ''
+                    }
+                  >
                     <div
                       className={`px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer transition ${
                         isSelectedTable
                           ? 'bg-[#0B2E59]/5 border-l-3 border-l-[#F37021]'
+                          : joinAlias
+                          ? 'bg-violet-50/70 border-l-3 border-l-violet-500'
                           : 'hover:bg-slate-50'
                       }`}
                       onClick={() => {
@@ -1306,7 +1737,8 @@ export default function ReportBuilder() {
                           ...prev,
                           [tbl.full_name]: !prev[tbl.full_name],
                         }));
-                        if (!isSelectedTable) {
+                        // Bağlı (JOIN) tabloya tıklayınca ana tabloyu sıfırlama, yalnızca alanlarını aç/kapa
+                        if (!isSelectedTable && !joinAlias) {
                           switchToTable(tbl);
                         }
                       }}
@@ -1317,22 +1749,37 @@ export default function ReportBuilder() {
                         ) : (
                           <ChevronRight size={14} className="text-slate-400 shrink-0" />
                         )}
-                        <Layers
-                          size={13}
-                          className={isSelectedTable ? 'text-[#F37021] shrink-0' : 'text-[#0066B2] shrink-0'}
-                        />
+                        {joinAlias ? (
+                          <Link2 size={13} className="text-violet-600 shrink-0" />
+                        ) : (
+                          <Layers
+                            size={13}
+                            className={isSelectedTable ? 'text-[#F37021] shrink-0' : 'text-[#0066B2] shrink-0'}
+                          />
+                        )}
                         <span
                           title={getTableDisplayName(tbl)}
                           className={`text-xs font-bold truncate ${
-                            isSelectedTable ? 'text-[#0B2E59]' : 'text-slate-700'
+                            isSelectedTable
+                              ? 'text-[#0B2E59]'
+                              : joinAlias
+                              ? 'text-violet-800'
+                              : 'text-slate-700'
                           }`}
                         >
                           {getTableDisplayName(tbl)}
                         </span>
                       </div>
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 font-semibold shrink-0">
-                        {tbl.columns.length}
-                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {joinAlias && (
+                          <span className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-violet-100 text-violet-800 border border-violet-200 uppercase">
+                            Bağlı • {joinAlias}
+                          </span>
+                        )}
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 font-semibold">
+                          {tbl.columns.length}
+                        </span>
+                      </div>
                     </div>
 
                     {isExpanded && (
@@ -1401,13 +1848,13 @@ export default function ReportBuilder() {
           </div>
 
           <div className="px-3 py-2 bg-slate-50 border-t border-slate-200 text-[10px] text-slate-500">
-            İpucu: Sütunları Y, X veya Seri (Legend) raflarına sürükleyip bırakın.
+            İpucu: Tabloları birleştirdikten sonra bağlı tabloların sütunlarını da raflara sürükleyebilirsiniz.
           </div>
         </aside>
 
         {/* SAĞ ÇALIŞMA ALANI */}
         <div className="lg:col-span-9 space-y-4">
-          {/* 1. Görselleştirme Tipi, Sıralama & Sürükle-Bırak Rafları */}
+          {/* 1. Görselleştirme Tipi, Veri Modelleme (JOIN + Formül) & Sürükle-Bırak Rafları */}
           <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -1432,102 +1879,445 @@ export default function ReportBuilder() {
                 })}
               </div>
 
-              {/* Sıralama, Yığılmış/Yan Yana ve Top-N Limit Kontrolleri */}
-              {chartType !== 'kpi' && (
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                  {hasMultiBarSeries && (
-                    <div
-                      className="inline-flex rounded-lg border border-indigo-200 bg-indigo-50/70 p-0.5"
-                      title="Çoklu serilerin çubuk grafikte yerleşim biçimi"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => setStacked(false)}
-                        className={`px-2 py-1 rounded font-semibold transition ${
-                          !stacked
-                            ? 'bg-[#0B2E59] text-white shadow-xs'
-                            : 'text-indigo-700 hover:text-[#0B2E59]'
-                        }`}
-                      >
-                        Yan Yana
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setStacked(true)}
-                        className={`px-2 py-1 rounded font-semibold transition ${
-                          stacked
-                            ? 'bg-[#F37021] text-white shadow-xs'
-                            : 'text-indigo-700 hover:text-[#0B2E59]'
-                        }`}
-                      >
-                        Yığılmış
-                      </button>
-                    </div>
-                  )}
+              {/* Paket 3B Hızlı Aksiyonlar: Tablo Birleştir & Hesaplanmış Metrik */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {joinCandidateTables.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleOpenJoinPanel}
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border flex items-center gap-1.5 transition ${
+                      showJoinPanel || joins.length > 0
+                        ? 'bg-violet-50 text-violet-800 border-violet-300'
+                        : 'bg-[#F8FAFC] text-slate-700 border-slate-200 hover:border-violet-400 hover:text-violet-700'
+                    }`}
+                  >
+                    <Link2 size={13} />
+                    <span>Tablo Birleştir (JOIN)</span>
+                    {joins.length > 0 && (
+                      <span className="px-1.5 py-0.2 rounded-full bg-violet-600 text-white text-[10px]">
+                        {joins.length}
+                      </span>
+                    )}
+                  </button>
+                )}
 
-                  <div className="inline-flex rounded-lg border border-slate-200 bg-[#F8FAFC] p-0.5">
+                <button
+                  type="button"
+                  onClick={handleOpenCalcPanel}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border flex items-center gap-1.5 transition ${
+                    showCalcPanel || calculatedMetrics.length > 0
+                      ? 'bg-amber-50 text-amber-900 border-amber-300'
+                      : 'bg-[#F8FAFC] text-slate-700 border-slate-200 hover:border-amber-400 hover:text-amber-800'
+                  }`}
+                >
+                  <Calculator size={13} />
+                  <span>Oran / Formül Ekle</span>
+                  {calculatedMetrics.length > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-[#F37021] text-white text-[10px]">
+                      {calculatedMetrics.length}
+                    </span>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* Sıralama, Yığılmış/Yan Yana ve Top-N Limit Kontrolleri */}
+            {chartType !== 'kpi' && (
+              <div className="flex flex-wrap items-center justify-end gap-1.5 text-[11px] pt-1 border-t border-slate-100">
+                {hasMultiBarSeries && (
+                  <div
+                    className="inline-flex rounded-lg border border-indigo-200 bg-indigo-50/70 p-0.5"
+                    title="Çoklu serilerin çubuk grafikte yerleşim biçimi"
+                  >
                     <button
                       type="button"
-                      onClick={() => {
-                        setSortBy('metric');
-                        setSortDir('DESC');
-                      }}
-                      title="Değere göre yüksekten düşüğe sırala"
-                      className={`px-2 py-1 rounded font-semibold flex items-center gap-1 ${
-                        sortBy === 'metric' && sortDir === 'DESC'
-                          ? 'bg-white text-[#0B2E59] shadow-xs'
-                          : 'text-slate-500 hover:text-slate-800'
+                      onClick={() => setStacked(false)}
+                      className={`px-2 py-1 rounded font-semibold transition ${
+                        !stacked
+                          ? 'bg-[#0B2E59] text-white shadow-xs'
+                          : 'text-indigo-700 hover:text-[#0B2E59]'
                       }`}
                     >
-                      <ArrowDownWideNarrow size={12} /> Azalan
+                      Yan Yana
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        setSortBy('metric');
-                        setSortDir('ASC');
-                      }}
-                      title="Değere göre düşükten yükseğe sırala"
-                      className={`px-2 py-1 rounded font-semibold flex items-center gap-1 ${
-                        sortBy === 'metric' && sortDir === 'ASC'
-                          ? 'bg-white text-[#0B2E59] shadow-xs'
-                          : 'text-slate-500 hover:text-slate-800'
+                      onClick={() => setStacked(true)}
+                      className={`px-2 py-1 rounded font-semibold transition ${
+                        stacked
+                          ? 'bg-[#F37021] text-white shadow-xs'
+                          : 'text-indigo-700 hover:text-[#0B2E59]'
                       }`}
                     >
-                      <ArrowUpNarrowWide size={12} /> Artan
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSortBy('dimension');
-                        setSortDir('ASC');
-                      }}
-                      title="Kategori veya tarihe göre sırala"
-                      className={`px-2 py-1 rounded font-semibold ${
-                        sortBy === 'dimension'
-                          ? 'bg-white text-[#0B2E59] shadow-xs'
-                          : 'text-slate-500 hover:text-slate-800'
-                      }`}
-                    >
-                      A-Z / Tarih
+                      Yığılmış
                     </button>
                   </div>
+                )}
 
-                  <select
-                    value={rowLimit}
-                    onChange={(e) => setRowLimit(Number(e.target.value))}
-                    title="Gösterilecek en fazla kayıt sayısı (Top-N)"
-                    className="px-2 py-1.5 rounded-lg border border-slate-200 bg-[#F8FAFC] font-semibold text-slate-700"
+                <div className="inline-flex rounded-lg border border-slate-200 bg-[#F8FAFC] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSortBy('metric');
+                      setSortDir('DESC');
+                    }}
+                    title="Değere göre yüksekten düşüğe sırala"
+                    className={`px-2 py-1 rounded font-semibold flex items-center gap-1 ${
+                      sortBy === 'metric' && sortDir === 'DESC'
+                        ? 'bg-white text-[#0B2E59] shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
                   >
-                    {LIMIT_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
+                    <ArrowDownWideNarrow size={12} /> Azalan
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSortBy('metric');
+                      setSortDir('ASC');
+                    }}
+                    title="Değere göre düşükten yükseğe sırala"
+                    className={`px-2 py-1 rounded font-semibold flex items-center gap-1 ${
+                      sortBy === 'metric' && sortDir === 'ASC'
+                        ? 'bg-white text-[#0B2E59] shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    <ArrowUpNarrowWide size={12} /> Artan
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSortBy('dimension');
+                      setSortDir('ASC');
+                    }}
+                    title="Kategori veya tarihe göre sırala"
+                    className={`px-2 py-1 rounded font-semibold ${
+                      sortBy === 'dimension'
+                        ? 'bg-white text-[#0B2E59] shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    A-Z / Tarih
+                  </button>
                 </div>
-              )}
-            </div>
+
+                <select
+                  value={rowLimit}
+                  onChange={(e) => setRowLimit(Number(e.target.value))}
+                  title="Gösterilecek en fazla kayıt sayısı (Top-N)"
+                  className="px-2 py-1.5 rounded-lg border border-slate-200 bg-[#F8FAFC] font-semibold text-slate-700"
+                >
+                  {LIMIT_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {/* PAKET 3B: GÖRSEL TABLO BİRLEŞTİRME (JOIN) PANELİ */}
+            {showJoinPanel && joinCandidateTables.length > 0 && (
+              <div className="p-3.5 rounded-xl bg-violet-50/60 border border-violet-200 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-violet-900">
+                    <Link2 size={14} className="text-violet-600" />
+                    <span>Tablo Birleştirme (Visual JOIN) — Ana Tablo: {getTableDisplayName(currentTable)}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowJoinPanel(false)}
+                    className="text-violet-400 hover:text-violet-700"
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+
+                {/* Mevcut Bağlantılar */}
+                {joins.length > 0 && (
+                  <div className="space-y-1.5">
+                    {joins.map((j, idx) => {
+                      const rightTbl = tables.find(
+                        (t) => t.schema_name === j.schema_name && t.table_name === j.table_name
+                      );
+                      return (
+                        <div
+                          key={`${j.table_name}-${idx}`}
+                          className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white border border-violet-200 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="px-1.5 py-0.5 rounded bg-violet-600 text-white font-bold text-[10px]">
+                              j{idx + 1}
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-violet-100 text-violet-800 font-bold text-[10px]">
+                              {j.join_type} JOIN
+                            </span>
+                            <span className="font-bold text-[#0B2E59]">
+                              {rightTbl ? getTableDisplayName(rightTbl) : j.table_name}
+                            </span>
+                            <span className="text-slate-500 font-mono text-[11px]">
+                              ({formatColRefLabel(j.left_column)} = {formatIdentifier(j.right_column)})
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveJoin(idx)}
+                            className="text-slate-400 hover:text-[#C8102E] p-0.5"
+                            title="Bağlantıyı kaldır"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Yeni JOIN Ekleme Formu */}
+                {joins.length < MAX_JOINS && (
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end bg-white p-2.5 rounded-lg border border-violet-200/70">
+                    <div className="sm:col-span-3">
+                      <label className="block text-[10px] font-bold text-slate-600 mb-1">
+                        Birleştirme Türü
+                      </label>
+                      <select
+                        value={draftJoinType}
+                        onChange={(e) => setDraftJoinType(e.target.value)}
+                        className="w-full px-2 py-1.5 text-xs bg-[#F8FAFC] border border-slate-300 rounded-lg font-semibold"
+                      >
+                        {JOIN_TYPE_OPTIONS.map((o) => (
+                          <option key={o.value} value={o.value}>
+                            {o.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="sm:col-span-3">
+                      <label className="block text-[10px] font-bold text-slate-600 mb-1">
+                        Bağlanacak Tablo / Sayfa
+                      </label>
+                      <select
+                        value={draftJoinTableKey}
+                        onChange={(e) => prepareJoinDefaults(e.target.value)}
+                        className="w-full px-2 py-1.5 text-xs bg-[#F8FAFC] border border-slate-300 rounded-lg font-semibold text-[#0B2E59]"
+                      >
+                        <option value="">Seçiniz...</option>
+                        {joinCandidateTables.map((t) => (
+                          <option key={t.full_name} value={t.full_name}>
+                            {getTableDisplayName(t)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-[10px] font-bold text-slate-600 mb-1">
+                        Sol Anahtar (Mevcut)
+                      </label>
+                      <select
+                        value={draftJoinLeftCol}
+                        onChange={(e) => setDraftJoinLeftCol(e.target.value)}
+                        className="w-full px-2 py-1.5 text-xs bg-[#F8FAFC] border border-slate-300 rounded-lg"
+                      >
+                        {allColumns.map((c) => (
+                          <option key={c.ref} value={c.ref}>
+                            {c.displayLabel}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-[10px] font-bold text-slate-600 mb-1">
+                        Sağ Anahtar (Hedef)
+                      </label>
+                      <select
+                        value={draftJoinRightCol}
+                        onChange={(e) => setDraftJoinRightCol(e.target.value)}
+                        disabled={!selectedDraftJoinTable}
+                        className="w-full px-2 py-1.5 text-xs bg-[#F8FAFC] border border-slate-300 rounded-lg disabled:opacity-50"
+                      >
+                        {(selectedDraftJoinTable?.columns || []).map((c) => (
+                          <option key={c.name} value={c.name}>
+                            {formatIdentifier(c.name)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <button
+                        type="button"
+                        onClick={handleAddJoin}
+                        className="w-full py-1.5 px-2.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold flex items-center justify-center gap-1 transition"
+                      >
+                        <Plus size={13} /> Bağla
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* PAKET 3B: HESAPLANMIŞ METRİK (ORAN / % / FARK) PANELİ */}
+            {showCalcPanel && (
+              <div className="p-3.5 rounded-xl bg-amber-50/70 border border-amber-200 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-amber-950">
+                    <Calculator size={14} className="text-[#F37021]" />
+                    <span>Hesaplanmış Metrik Oluştur (Oran %, Birim Maliyet, Fark)</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowCalcPanel(false)}
+                    className="text-amber-600 hover:text-amber-900"
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 bg-white p-3 rounded-lg border border-amber-200/80">
+                  <div className="sm:col-span-4">
+                    <label className="block text-[10px] font-bold text-slate-600 mb-1">
+                      Metrik Başlığı *
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Örn: Bütçe Gerçekleşme (%)"
+                      value={draftCalc.label}
+                      onChange={(e) => setDraftCalc({ ...draftCalc, label: e.target.value })}
+                      className="w-full px-2.5 py-1.5 text-xs bg-[#F8FAFC] border border-slate-300 rounded-lg"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-4">
+                    <label className="block text-[10px] font-bold text-slate-600 mb-1">
+                      Sol Ölçü (A)
+                    </label>
+                    <div className="flex gap-1">
+                      <select
+                        value={draftCalc.left_agg}
+                        onChange={(e) => setDraftCalc({ ...draftCalc, left_agg: e.target.value })}
+                        className="w-24 px-1.5 py-1.5 text-[11px] bg-[#F8FAFC] border border-slate-300 rounded-lg font-bold"
+                      >
+                        {AGG_OPTIONS.map((a) => (
+                          <option key={a.value} value={a.value}>
+                            {a.short}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={draftCalc.left_column}
+                        onChange={(e) => setDraftCalc({ ...draftCalc, left_column: e.target.value })}
+                        className="flex-1 min-w-0 px-2 py-1.5 text-xs bg-[#F8FAFC] border border-slate-300 rounded-lg"
+                      >
+                        {allColumns.map((c) => (
+                          <option key={c.ref} value={c.ref}>
+                            {c.displayLabel}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="sm:col-span-4">
+                    <label className="block text-[10px] font-bold text-slate-600 mb-1">
+                      İşlem
+                    </label>
+                    <select
+                      value={draftCalc.operator}
+                      onChange={(e) => setDraftCalc({ ...draftCalc, operator: e.target.value })}
+                      className="w-full px-2 py-1.5 text-xs bg-[#F8FAFC] border border-slate-300 rounded-lg font-semibold text-[#0B2E59]"
+                    >
+                      {CALC_OPERATOR_OPTIONS.map((op) => (
+                        <option key={op.value} value={op.value}>
+                          {op.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="sm:col-span-3">
+                    <label className="block text-[10px] font-bold text-slate-600 mb-1">
+                      Sağ Taraf (B) Tipi
+                    </label>
+                    <select
+                      value={draftCalc.right_type}
+                      onChange={(e) => setDraftCalc({ ...draftCalc, right_type: e.target.value })}
+                      className="w-full px-2 py-1.5 text-xs bg-[#F8FAFC] border border-slate-300 rounded-lg"
+                    >
+                      <option value="column">Sütun Ölçüsü</option>
+                      <option value="constant">Sabit Sayı</option>
+                    </select>
+                  </div>
+
+                  <div className="sm:col-span-5">
+                    <label className="block text-[10px] font-bold text-slate-600 mb-1">
+                      {draftCalc.right_type === 'constant' ? 'Sabit Sayı Değeri' : 'Sağ Ölçü (B)'}
+                    </label>
+                    {draftCalc.right_type === 'constant' ? (
+                      <input
+                        type="number"
+                        step="any"
+                        value={draftCalc.right_constant}
+                        onChange={(e) =>
+                          setDraftCalc({ ...draftCalc, right_constant: e.target.value })
+                        }
+                        className="w-full px-2.5 py-1.5 text-xs bg-[#F8FAFC] border border-slate-300 rounded-lg"
+                      />
+                    ) : (
+                      <div className="flex gap-1">
+                        <select
+                          value={draftCalc.right_agg}
+                          onChange={(e) =>
+                            setDraftCalc({ ...draftCalc, right_agg: e.target.value })
+                          }
+                          className="w-24 px-1.5 py-1.5 text-[11px] bg-[#F8FAFC] border border-slate-300 rounded-lg font-bold"
+                        >
+                          {AGG_OPTIONS.map((a) => (
+                            <option key={a.value} value={a.value}>
+                              {a.short}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          value={draftCalc.right_column}
+                          onChange={(e) =>
+                            setDraftCalc({ ...draftCalc, right_column: e.target.value })
+                          }
+                          className="flex-1 min-w-0 px-2 py-1.5 text-xs bg-[#F8FAFC] border border-slate-300 rounded-lg"
+                        >
+                          {allColumns.map((c) => (
+                            <option key={c.ref} value={c.ref}>
+                              {c.displayLabel}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="sm:col-span-4 flex flex-col justify-end gap-1.5">
+                    <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-amber-950 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={draftCalc.use_as_primary}
+                        onChange={(e) =>
+                          setDraftCalc({ ...draftCalc, use_as_primary: e.target.checked })
+                        }
+                        className="rounded border-slate-300 text-[#F37021]"
+                      />
+                      <span>Ana Ölçü yap (KPI/Harita/Pasta)</span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleAddCalculatedMetric}
+                      className="w-full py-1.5 px-3 rounded-lg bg-[#F37021] hover:bg-[#d95f16] text-white text-xs font-bold flex items-center justify-center gap-1 transition"
+                    >
+                      <Plus size={13} /> Formülü Ekle
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Akıllı Grafik Önerisi Çubuğu */}
             {smartChartHint && (
@@ -1548,7 +2338,7 @@ export default function ReportBuilder() {
 
             {/* SÜRÜKLE-BIRAK RAFLARI (Üst 3 Eksen Rafı + Alt 2 Kapsam Rafı) */}
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-6 gap-3 pt-1">
-              {/* RAF 1: Değer / Ölçü (Y Ekseni — Çoklu Ölçü Destekli) */}
+              {/* RAF 1: Değer / Ölçü (Y Ekseni — Çoklu Ölçü & Hesaplanmış Metrik Destekli) */}
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -1584,22 +2374,66 @@ export default function ReportBuilder() {
 
                 {metricCol ? (
                   <div className="space-y-1.5">
-                    <div className="flex items-center gap-1.5 bg-emerald-600 text-white px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-xs">
-                      <select
-                        value={aggregation}
-                        onChange={(e) => handleAggregationChange(e.target.value)}
-                        className="bg-emerald-700/90 text-white text-[10px] font-bold rounded px-1.5 py-0.5 border border-emerald-500 outline-none cursor-pointer"
+                    {/* Standart Ana Ölçü (Eğer bir formül Ana Ölçü seçilmediyse) */}
+                    {!primaryCalcMetric && (
+                      <div className="flex items-center gap-1.5 bg-emerald-600 text-white px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-xs">
+                        <select
+                          value={aggregation}
+                          onChange={(e) => handleAggregationChange(e.target.value)}
+                          className="bg-emerald-700/90 text-white text-[10px] font-bold rounded px-1.5 py-0.5 border border-emerald-500 outline-none cursor-pointer"
+                        >
+                          {AGG_OPTIONS.map((a) => (
+                            <option key={a.value} value={a.value} className="text-slate-900 bg-white">
+                              {a.short}
+                            </option>
+                          ))}
+                        </select>
+                        <span className="truncate flex-1" title={formatColRefLabel(metricCol)}>
+                          {formatColRefLabel(metricCol)}
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Hesaplanmış Metrikler */}
+                    {calculatedMetrics.map((cm, idx) => (
+                      <div
+                        key={`${cm.label}-${idx}`}
+                        className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-xs ${
+                          cm.use_as_primary
+                            ? 'bg-[#F37021] text-white'
+                            : 'bg-amber-600 text-white'
+                        }`}
                       >
-                        {AGG_OPTIONS.map((a) => (
-                          <option key={a.value} value={a.value} className="text-slate-900 bg-white">
-                            {a.short}
-                          </option>
-                        ))}
-                      </select>
-                      <span className="truncate flex-1" title={formatIdentifier(metricCol)}>
-                        {formatIdentifier(metricCol)}
-                      </span>
-                    </div>
+                        <Calculator size={12} className="shrink-0" />
+                        <span className="truncate flex-1" title={cm.label}>
+                          {cm.label}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleCalcPrimary(idx)}
+                          title={
+                            cm.use_as_primary
+                              ? 'Ana ölçü olarak aktif (kaldırmak için tıkla)'
+                              : 'Ana ölçü yap'
+                          }
+                          className={`p-0.5 rounded ${
+                            cm.use_as_primary ? 'text-yellow-200' : 'text-amber-100 hover:text-white'
+                          }`}
+                        >
+                          <Star size={12} fill={cm.use_as_primary ? 'currentColor' : 'none'} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCalculatedMetrics((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          title="Formülü kaldır"
+                          className="text-white/80 hover:text-white"
+                        >
+                          <X size={13} />
+                        </button>
+                      </div>
+                    ))}
 
                     {/* Ek Karşılaştırma Ölçüleri */}
                     {supportsMultiSeries &&
@@ -1620,8 +2454,8 @@ export default function ReportBuilder() {
                               </option>
                             ))}
                           </select>
-                          <span className="truncate flex-1" title={formatIdentifier(em.column)}>
-                            {formatIdentifier(em.column)}
+                          <span className="truncate flex-1" title={formatColRefLabel(em.column)}>
+                            {formatColRefLabel(em.column)}
                           </span>
                           <button
                             type="button"
@@ -1706,8 +2540,8 @@ export default function ReportBuilder() {
                 ) : dimensionCol ? (
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-1.5 bg-[#0B2E59] text-white px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-xs">
-                      <span className="truncate" title={formatIdentifier(dimensionCol)}>
-                        {formatIdentifier(dimensionCol)}
+                      <span className="truncate" title={formatColRefLabel(dimensionCol)}>
+                        {formatColRefLabel(dimensionCol)}
                       </span>
                       <button
                         type="button"
@@ -1794,8 +2628,8 @@ export default function ReportBuilder() {
                 ) : seriesCol ? (
                   <div className="space-y-1">
                     <div className="flex items-center justify-between gap-1.5 bg-indigo-600 text-white px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-xs">
-                      <span className="truncate" title={formatIdentifier(seriesCol)}>
-                        {formatIdentifier(seriesCol)}
+                      <span className="truncate" title={formatColRefLabel(seriesCol)}>
+                        {formatColRefLabel(seriesCol)}
                       </span>
                       <button
                         type="button"
@@ -1853,7 +2687,7 @@ export default function ReportBuilder() {
                         key={idx}
                         className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-orange-100 text-[#C2410C] text-[10px] font-bold"
                       >
-                        {formatIdentifier(f.column)}
+                        {formatColRefLabel(f.column)}
                         {f.value !== '' ? `: ${f.value}` : ''}
                       </span>
                     ))}
@@ -1890,7 +2724,7 @@ export default function ReportBuilder() {
 
                 {dateCol ? (
                   <div className="flex items-center justify-between gap-1.5 bg-purple-700 text-white px-2.5 py-1.5 rounded-lg text-xs font-semibold shadow-xs">
-                    <span className="truncate">{formatIdentifier(dateCol)}</span>
+                    <span className="truncate">{formatColRefLabel(dateCol)}</span>
                     <button
                       type="button"
                       onClick={() => setDateCol('')}
@@ -1912,8 +2746,11 @@ export default function ReportBuilder() {
             {filters.length > 0 && (
               <div className="pt-2 border-t border-slate-100 space-y-2">
                 {filters.map((f, idx) => {
-                  const listId = `filter-vals-${idx}-${f.column}`;
-                  const cacheKey = `${selectedDsId}::${currentTable?.full_name}::${f.column}`;
+                  const colMeta = getColumnMetaByRef(f.column);
+                  const targetTblFull = colMeta?.tableRef?.full_name || currentTable?.full_name;
+                  const rawCol = colMeta?.name || f.column;
+                  const listId = `filter-vals-${idx}-${rawCol}`;
+                  const cacheKey = `${selectedDsId}::${targetTblFull}::${rawCol}`;
                   const suggestions = distinctCache[cacheKey] || [];
 
                   return (
@@ -1929,9 +2766,9 @@ export default function ReportBuilder() {
                         onChange={(e) => updateFilter(idx, 'column', e.target.value)}
                         className="px-2 py-1 bg-white border border-slate-300 rounded text-xs font-semibold text-[#0B2E59]"
                       >
-                        {columns.map((c) => (
-                          <option key={c.name} value={c.name}>
-                            {formatIdentifier(c.name)}
+                        {allColumns.map((c) => (
+                          <option key={c.ref} value={c.ref}>
+                            {c.displayLabel}
                           </option>
                         ))}
                       </select>
@@ -1959,7 +2796,7 @@ export default function ReportBuilder() {
                             : 'Değer girin...'
                         }
                         value={f.value}
-                        onFocus={() => currentTable && ensureDistinctValues(currentTable, f.column)}
+                        onFocus={() => ensureDistinctValues(colMeta?.tableRef || currentTable, f.column)}
                         onChange={(e) => updateFilter(idx, 'value', e.target.value)}
                         className="min-w-[170px] flex-1 max-w-xs px-2.5 py-1 bg-white border border-slate-300 rounded text-xs"
                       />
@@ -2070,6 +2907,11 @@ export default function ReportBuilder() {
                   {currentTable && (
                     <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-600 shrink-0">
                       Sayfa: {getTableDisplayName(currentTable)}
+                    </span>
+                  )}
+                  {joins.length > 0 && (
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200 shrink-0">
+                      +{joins.length} JOIN
                     </span>
                   )}
                 </div>
@@ -2310,6 +3152,21 @@ export default function ReportBuilder() {
               </div>
             </div>
 
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Yayın Durumu
+              </label>
+              <select
+                value={reportStatus}
+                onChange={(e) => setReportStatus(e.target.value)}
+                className="w-full md:w-1/2 px-3 py-2 text-sm bg-[#F8FAFC] border border-slate-300 rounded-lg text-slate-700"
+              >
+                <option value="draft">Taslak (Sadece Analist ve Yöneticiler)</option>
+                <option value="published">Yayında (Kurumsal İzleyiciler de Görür)</option>
+                <option value="archived">Arşiv (Gizli / Arşivlenmiş)</option>
+              </select>
+            </div>
+
             {saveStatus.text && (
               <div
                 className={`p-3 rounded-lg text-xs font-medium flex items-center gap-2 border ${
@@ -2391,6 +3248,7 @@ export default function ReportBuilder() {
             <thead className="bg-slate-50 text-slate-600 uppercase border-b border-slate-200">
               <tr>
                 <th className="px-5 py-3 font-semibold">Rapor Adı</th>
+                <th className="px-4 py-3 font-semibold">Yayın Durumu</th>
                 <th className="px-4 py-3 font-semibold">Görsel Tipi</th>
                 <th className="px-4 py-3 font-semibold">Birim Kapsamı</th>
                 <th className="px-4 py-3 font-semibold">Veri Kaynağı</th>
@@ -2400,7 +3258,7 @@ export default function ReportBuilder() {
             <tbody className="divide-y divide-slate-100">
               {filteredReports.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="px-5 py-8 text-center text-slate-400">
+                  <td colSpan={6} className="px-5 py-8 text-center text-slate-400">
                     Kayıtlı rapor bulunamadı. Yukarıdaki stüdyodan ilk raporunuzu oluşturun.
                   </td>
                 </tr>
@@ -2412,6 +3270,10 @@ export default function ReportBuilder() {
                     (user?.role === 'analyst' &&
                       (rep.department_id !== null || rep.created_by === user?.id));
                   const isBeingEdited = editingReportId === rep.id;
+                  const statusKey = rep.status || 'published';
+                  const statusMeta = PUBLISH_STATUS_META[statusKey] || PUBLISH_STATUS_META.draft;
+                  const isPublished = statusKey === 'published';
+                  const isStatusBusy = statusChangingId === rep.id;
 
                   return (
                     <tr
@@ -2427,6 +3289,13 @@ export default function ReportBuilder() {
                             {rep.description}
                           </div>
                         )}
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <span
+                          className={`inline-flex items-center px-2.5 py-0.5 rounded-full border font-semibold text-[11px] ${statusMeta.badgeClass}`}
+                        >
+                          {statusMeta.label}
+                        </span>
                       </td>
                       <td className="px-4 py-3">
                         <span className="px-2 py-0.5 rounded bg-sky-50 text-[#0066B2] border border-sky-200 font-semibold">
@@ -2455,6 +3324,25 @@ export default function ReportBuilder() {
                       <td className="px-5 py-3 text-right space-x-2 whitespace-nowrap">
                         {canEditRow && (
                           <>
+                            <button
+                              type="button"
+                              disabled={isStatusBusy}
+                              onClick={() =>
+                                handleQuickStatusChange(rep, isPublished ? 'draft' : 'published')
+                              }
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border font-semibold transition disabled:opacity-50 ${
+                                isPublished
+                                  ? 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+                                  : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-200'
+                              }`}
+                            >
+                              {isStatusBusy ? (
+                                <Loader2 size={12} className="animate-spin" />
+                              ) : (
+                                <CheckCircle2 size={12} />
+                              )}
+                              {isPublished ? 'Taslağa Çek' : 'Yayına Al'}
+                            </button>
                             <button
                               type="button"
                               onClick={() => handleEditReport(rep)}

@@ -38,6 +38,9 @@ class DataSource(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(150), nullable=False)
+    description = Column(Text, nullable=True)
+    # Veri sorumlusu (Kişi / Şube / Daire Başkanlığı)
+    data_steward = Column(String(150), nullable=True)
     # Türler: "postgresql", "file", "rest_api", "news_web"
     source_type = Column(String(50), nullable=False)
     connection_meta = Column(JSON, nullable=False, default=dict)
@@ -50,6 +53,38 @@ class DataSource(Base):
     department = relationship("Department")
     # Sessiz cascade silme kapatıldı; silme akışı datasources router'ında bağımlılık kontrolüyle yönetilir
     reports = relationship("Report", back_populates="datasource", passive_deletes=True)
+    ingestion_runs = relationship(
+        "IngestionRun",
+        back_populates="datasource",
+        cascade="all, delete-orphan",
+        order_by="IngestionRun.started_at.desc()",
+    )
+
+
+class IngestionRun(Base):
+    __tablename__ = "ingestion_runs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    datasource_id = Column(Integer, ForeignKey("data_sources.id", ondelete="CASCADE"), nullable=False, index=True)
+    # Tetikleme türleri: "upload", "reupload_append", "reupload_replace", "sync", "scheduled_sync", "transform"
+    trigger_type = Column(String(50), nullable=False)
+    # Durumlar: "success", "failed"
+    status = Column(String(20), nullable=False, default="success", index=True)
+    target_table = Column(String(120), nullable=True)
+    sheet_name = Column(String(150), nullable=True)
+    source_filename = Column(String(255), nullable=True)
+    raw_row_count = Column(Integer, nullable=True)
+    loaded_row_count = Column(Integer, nullable=True)
+    applied_steps_count = Column(Integer, nullable=False, default=0)
+    duration_ms = Column(Integer, nullable=True)
+    error_message = Column(Text, nullable=True)
+    details = Column(JSON, nullable=True)
+    triggered_by = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    started_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    finished_at = Column(DateTime, nullable=True)
+
+    datasource = relationship("DataSource", back_populates="ingestion_runs")
+    user = relationship("User")
 
 
 class Report(Base):
@@ -61,6 +96,9 @@ class Report(Base):
     datasource_id = Column(Integer, ForeignKey("data_sources.id", ondelete="RESTRICT"), nullable=False)
     chart_type = Column(String(50), nullable=False)
     query_config = Column(JSON, nullable=False)
+    # Yayın durumu: "draft", "published", "archived"
+    status = Column(String(20), nullable=False, default="published", index=True)
+    published_at = Column(DateTime, nullable=True)
     department_id = Column(Integer, ForeignKey("departments.id", ondelete="SET NULL"), nullable=True)
     created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -75,6 +113,9 @@ class Dashboard(Base):
     id = Column(Integer, primary_key=True, index=True)
     title = Column(String(150), nullable=False)
     description = Column(Text, nullable=True)
+    # Yayın durumu: "draft", "published", "archived"
+    status = Column(String(20), nullable=False, default="published", index=True)
+    published_at = Column(DateTime, nullable=True)
     department_id = Column(Integer, ForeignKey("departments.id", ondelete="SET NULL"), nullable=True)
     created_by = Column(Integer, ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -101,8 +142,8 @@ class AuditLog(Base):
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     user_email = Column(String(255), nullable=True)
-    action = Column(String(100), nullable=False, index=True)       # Örn: "auth.login", "report.export"
-    resource_type = Column(String(50), nullable=True)              # Örn: "report", "dashboard", "datasource"
+    action = Column(String(100), nullable=False, index=True)
+    resource_type = Column(String(50), nullable=True)
     resource_id = Column(Integer, nullable=True)
     details = Column(JSON, nullable=True)
     ip_address = Column(String(64), nullable=True)
@@ -116,12 +157,9 @@ class AlertRule(Base):
     name = Column(String(150), nullable=False)
     description = Column(Text, nullable=True)
     report_id = Column(Integer, ForeignKey("reports.id", ondelete="CASCADE"), nullable=False)
-    # Koşullar: "gt" (>), "gte" (>=), "lt" (<), "lte" (<=)
     condition = Column(String(10), nullable=False, default="gt")
     threshold = Column(Float, nullable=False)
-    # Önem derecesi: "info", "warning", "critical"
     severity = Column(String(20), nullable=False, default="warning")
-    # Aynı alarmın tekrar üretilmesi için minimum bekleme süresi (dakika)
     cooldown_minutes = Column(Integer, nullable=False, default=60)
     is_active = Column(Boolean, nullable=False, default=True)
     department_id = Column(Integer, ForeignKey("departments.id", ondelete="SET NULL"), nullable=True)

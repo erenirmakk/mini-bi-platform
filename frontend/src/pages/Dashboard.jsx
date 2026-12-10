@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
+  Archive,
   ArrowLeft,
   ArrowRight,
   BarChart3,
@@ -75,6 +76,21 @@ const KIOSK_ROTATE_OPTIONS = [
   { value: 60, label: '60 Sn Slayt' },
 ];
 
+const PUBLISH_STATUS_META = {
+  draft: {
+    label: 'Taslak',
+    badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
+  },
+  published: {
+    label: 'Yayında',
+    badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  },
+  archived: {
+    label: 'Arşiv',
+    badgeClass: 'bg-slate-100 text-slate-600 border-slate-200',
+  },
+};
+
 export default function Dashboard() {
   const { dashboardId } = useParams();
   const navigate = useNavigate();
@@ -84,6 +100,7 @@ export default function Dashboard() {
     loadingDashboards,
     refreshDashboards,
     updateDashboard,
+    updateDashboardStatus,
     deleteDashboard,
     setCreateModalOpen,
   } = useDashboards();
@@ -134,6 +151,9 @@ export default function Dashboard() {
   const [editTitle, setEditTitle] = useState('');
   const [editDesc, setEditDesc] = useState('');
   const [editDeptId, setEditDeptId] = useState(null);
+  const [editStatus, setEditStatus] = useState('draft');
+  const [statusUpdating, setStatusUpdating] = useState(false);
+  const [publishingReportId, setPublishingReportId] = useState(null);
 
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [toast, setToast] = useState('');
@@ -308,9 +328,9 @@ export default function Dashboard() {
   };
 
   // --- Grafik Üzerinden Detaya İnme (Drill-Down) ---
-  const handleDrillDown = async (report, dimensionValue) => {
+  const handleDrillDown = async (report, dimensionValue, widgetId = null) => {
     if (editMode) return;
-    setDrillDownTarget({ report, dimensionValue });
+    setDrillDownTarget({ report, dimensionValue, widgetId });
     setDrillDownData(null);
     setDrillDownError('');
     setDrillDownSearch('');
@@ -322,11 +342,13 @@ export default function Dashboard() {
         global_date_from: dateFrom || null,
         global_date_to: dateTo || null,
         limit: 250,
-        cross_filters: crossFilters.map(({ column, value, source_widget_id }) => ({
-          column,
-          value,
-          source_widget_id,
-        })),
+        cross_filters: crossFilters
+          .filter((cf) => !widgetId || cf.source_widget_id !== widgetId)
+          .map(({ column, value, source_widget_id }) => ({
+            column,
+            value,
+            source_widget_id,
+          })),
       });
       setDrillDownData(data);
     } catch (err) {
@@ -341,7 +363,7 @@ export default function Dashboard() {
     if (interactionMode === 'cross_filter') {
       toggleCrossFilter(widget, dimVal);
     } else {
-      handleDrillDown(widget.report, dimVal);
+      handleDrillDown(widget.report, dimVal, widget.widget_id);
     }
   };
 
@@ -355,11 +377,13 @@ export default function Dashboard() {
           dimension_value: drillDownTarget.dimensionValue,
           global_date_from: dateFrom || null,
           global_date_to: dateTo || null,
-          cross_filters: crossFilters.map(({ column, value, source_widget_id }) => ({
-            column,
-            value,
-            source_widget_id,
-          })),
+          cross_filters: crossFilters
+            .filter((cf) => cf.source_widget_id !== drillDownTarget?.widgetId)
+            .map(({ column, value, source_widget_id }) => ({
+              column,
+              value,
+              source_widget_id,
+            })),
         },
         { responseType: 'blob' }
       );
@@ -502,6 +526,7 @@ export default function Dashboard() {
     setEditTitle(dashboardData?.title || '');
     setEditDesc(dashboardData?.description || '');
     setEditDeptId(dashboardData?.department_id ?? null);
+    setEditStatus(dashboardData?.status || 'draft');
     setShowEditBoardModal(true);
   };
 
@@ -512,10 +537,40 @@ export default function Dashboard() {
       title: editTitle.trim(),
       description: editDesc.trim(),
       department_id: editDeptId,
+      status: editStatus,
     });
     setShowEditBoardModal(false);
     await loadDashboard(activeId);
-    triggerToast('Panel bilgileri güncellendi.');
+    triggerToast('Panel bilgileri ve yayın durumu güncellendi.');
+  };
+
+  const handleQuickStatusChange = async (nextStatus) => {
+    if (!activeId || statusUpdating || dashboardData?.status === nextStatus) return;
+    setStatusUpdating(true);
+    try {
+      await updateDashboardStatus(activeId, nextStatus);
+      await loadDashboard(activeId);
+      const label = PUBLISH_STATUS_META[nextStatus]?.label || nextStatus;
+      triggerToast(`Panel durumu "${label}" olarak güncellendi.`);
+    } catch (err) {
+      triggerToast(err.response?.data?.detail || 'Panel durumu güncellenemedi.');
+    } finally {
+      setStatusUpdating(false);
+    }
+  };
+
+  const handlePublishReport = async (reportId, reportName) => {
+    if (!reportId || publishingReportId) return;
+    setPublishingReportId(reportId);
+    try {
+      await api.patch(`/api/reports/${reportId}/status`, { status: 'published' });
+      await loadDashboard(activeId);
+      triggerToast(`"${reportName}" raporu yayına alındı.`);
+    } catch (err) {
+      triggerToast(err.response?.data?.detail || 'Rapor yayınlanamadı.');
+    } finally {
+      setPublishingReportId(null);
+    }
   };
 
   const handleDeleteBoard = async () => {
@@ -596,6 +651,13 @@ export default function Dashboard() {
     interactionMode === 'cross_filter'
       ? 'Paneli çapraz filtrelemek için tıklayın'
       : 'Alt kayıtları incelemek için tıklayın';
+
+  const unpublishedWidgets =
+    canManage && dashboardData?.status === 'published'
+      ? (dashboardData?.widgets || []).filter(
+          (w) => w.report?.status && w.report.status !== 'published'
+        )
+      : [];
 
   return (
     <div className={wrapperClass}>
@@ -704,20 +766,30 @@ export default function Dashboard() {
                 </h1>
 
                 {dashboardData && (
-                  <span
-                    title={getDepartmentPath(dashboardData.department_id)}
-                    className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border inline-flex items-center gap-1 ${
-                      isScopedBoard
-                        ? 'bg-orange-50 text-[#C2410C] border-orange-200'
-                        : 'bg-slate-100 text-slate-600 border-slate-200'
-                    }`}
-                  >
-                    <Building2
-                      size={11}
-                      className={isScopedBoard ? 'text-[#F37021]' : 'text-slate-500'}
-                    />
-                    {getDepartmentName(dashboardData.department_id)}
-                  </span>
+                  <>
+                    <span
+                      className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border inline-flex items-center gap-1 ${
+                        (PUBLISH_STATUS_META[dashboardData.status] || PUBLISH_STATUS_META.published).badgeClass
+                      }`}
+                    >
+                      {(PUBLISH_STATUS_META[dashboardData.status] || PUBLISH_STATUS_META.published).label}
+                    </span>
+
+                    <span
+                      title={getDepartmentPath(dashboardData.department_id)}
+                      className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border inline-flex items-center gap-1 ${
+                        isScopedBoard
+                          ? 'bg-orange-50 text-[#C2410C] border-orange-200'
+                          : 'bg-slate-100 text-slate-600 border-slate-200'
+                      }`}
+                    >
+                      <Building2
+                        size={11}
+                        className={isScopedBoard ? 'text-[#F37021]' : 'text-slate-500'}
+                      />
+                      {getDepartmentName(dashboardData.department_id)}
+                    </span>
+                  </>
                 )}
 
                 {autoRefreshSec > 0 && (
@@ -784,6 +856,30 @@ export default function Dashboard() {
                 <Maximize2 size={13} className="text-[#F37021]" />
                 <span className="hidden md:inline">Kiosk Modu</span>
               </button>
+
+              {canManage && dashboardData && (
+                <button
+                  type="button"
+                  disabled={statusUpdating}
+                  onClick={() =>
+                    handleQuickStatusChange(
+                      dashboardData.status === 'published' ? 'draft' : 'published'
+                    )
+                  }
+                  title={
+                    dashboardData.status === 'published'
+                      ? 'Paneli Taslağa Al (İzleyicilerden gizle)'
+                      : 'Paneli Yayına Al (İzleyicilere aç)'
+                  }
+                  className={`px-3 py-2 rounded-lg text-xs font-semibold border flex items-center gap-1.5 transition disabled:opacity-50 ${
+                    dashboardData.status === 'published'
+                      ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200'
+                      : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
+                  }`}
+                >
+                  {dashboardData.status === 'published' ? 'Taslağa Al' : 'Yayınla'}
+                </button>
+              )}
 
               {canManage && (
                 <>
@@ -911,6 +1007,46 @@ export default function Dashboard() {
               />
             </div>
           </div>
+        </div>
+      )}
+
+      {/* YAYINDAKİ PANELDE TASLAK/ARŞİV RAPOR UYARISI */}
+      {!kioskMode && unpublishedWidgets.length > 0 && (
+        <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900">
+          <div className="flex items-center gap-2">
+            <span className="px-2 py-0.5 rounded-full bg-amber-200/80 text-amber-950 font-bold text-[10px]">
+              Dikkat
+            </span>
+            <span>
+              Bu panel <strong>Yayında</strong> ancak içindeki{' '}
+              <strong>{unpublishedWidgets.length}</strong> rapor henüz yayınlanmamış (
+              {unpublishedWidgets
+                .map(
+                  (uw) =>
+                    `${uw.report.name} (${
+                      (PUBLISH_STATUS_META[uw.report.status] || PUBLISH_STATUS_META.draft).label
+                    })`
+                )
+                .join(', ')}
+              ). Kurumsal izleyiciler bu kartları göremez.
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={Boolean(publishingReportId)}
+            onClick={async () => {
+              for (const uw of unpublishedWidgets) {
+                if (uw.report?.id) {
+                  await api.patch(`/api/reports/${uw.report.id}/status`, { status: 'published' });
+                }
+              }
+              await loadDashboard(activeId);
+              triggerToast('Taslak raporlar yayına alındı.');
+            }}
+            className="px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white font-semibold transition disabled:opacity-50"
+          >
+            Tümünü Yayınla
+          </button>
         </div>
       )}
 
@@ -1056,6 +1192,24 @@ export default function Dashboard() {
                       {w.report.name}
                     </h3>
 
+                    {canManage && w.report?.status && w.report.status !== 'published' && (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 shrink-0">
+                        <span>
+                          {(PUBLISH_STATUS_META[w.report.status] || PUBLISH_STATUS_META.draft).label}
+                        </span>
+                        {w.report.id && (
+                          <button
+                            type="button"
+                            disabled={publishingReportId === w.report.id}
+                            onClick={() => handlePublishReport(w.report.id, w.report.name)}
+                            className="underline hover:text-emerald-700 font-semibold ml-0.5 disabled:opacity-50"
+                          >
+                            {publishingReportId === w.report.id ? '...' : 'Yayınla'}
+                          </button>
+                        )}
+                      </span>
+                    )}
+
                     {w.report.datasource_name && (
                       <div className="relative group shrink-0">
                         <Info
@@ -1134,7 +1288,9 @@ export default function Dashboard() {
                           data={w.data}
                           dateFrom={dateFrom}
                           dateTo={dateTo}
-                          crossFilters={crossFilters}
+                          crossFilters={crossFilters.filter(
+                            (cf) => cf.source_widget_id !== w.widget_id
+                          )}
                           canToggleTable={canToggleTable}
                           isTableView={isTableView}
                           onToggleTable={() => toggleWidgetTable(w.widget_id)}
@@ -1300,6 +1456,15 @@ export default function Dashboard() {
                             <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-semibold">
                               {meta.label}
                             </span>
+                            {rep.status && rep.status !== 'published' && (
+                              <span
+                                className={`px-1.5 py-0.5 rounded border font-semibold ${
+                                  (PUBLISH_STATUS_META[rep.status] || PUBLISH_STATUS_META.draft).badgeClass
+                                }`}
+                              >
+                                {(PUBLISH_STATUS_META[rep.status] || PUBLISH_STATUS_META.draft).label}
+                              </span>
+                            )}
                             <span
                               className={`px-1.5 py-0.5 rounded font-semibold ${
                                 isScopedRep
@@ -1377,6 +1542,21 @@ export default function Dashboard() {
                   onChange={(e) => setEditDesc(e.target.value)}
                   className="w-full px-3 py-2 text-sm bg-[#F8FAFC] border border-slate-300 rounded-lg focus:outline-none focus:border-[#0066B2]"
                 />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Yayın Durumu
+                </label>
+                <select
+                  value={editStatus}
+                  onChange={(e) => setEditStatus(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-[#F8FAFC] border border-slate-300 rounded-lg focus:outline-none focus:border-[#0066B2]"
+                >
+                  <option value="draft">Taslak (Sadece Analist ve Yöneticiler)</option>
+                  <option value="published">Yayında (Kurumsal İzleyiciler de Görür)</option>
+                  <option value="archived">Arşiv (Gizli / Arşivlenmiş)</option>
+                </select>
               </div>
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
                 <button
@@ -1457,7 +1637,9 @@ export default function Dashboard() {
                   data={focusedWidget.data}
                   dateFrom={dateFrom}
                   dateTo={dateTo}
-                  crossFilters={crossFilters}
+                  crossFilters={crossFilters.filter(
+                    (cf) => cf.source_widget_id !== focusedWidget.widget_id
+                  )}
                   variant="modal"
                 />
                 <button
@@ -1475,7 +1657,7 @@ export default function Dashboard() {
                   chartType={focusedWidget.report.chart_type}
                   data={focusedWidget.data}
                   interactionHint="Alt kayıtları incelemek için tıklayın"
-                  onDataPointClick={(dimVal) => handleDrillDown(focusedWidget.report, dimVal)}
+                  onDataPointClick={(dimVal) => handleDrillDown(focusedWidget.report, dimVal, focusedWidget.widget_id)}
                 />
               </div>
             </div>

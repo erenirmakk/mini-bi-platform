@@ -45,6 +45,13 @@ export const enterpriseApi = {
 
   // Denetim İzi (Audit Logs - Admin)
   listAuditLogs: (params = {}) => api.get('/api/auth/audit-logs', { params }).then((r) => r.data),
+
+  // Paket 4A: Yayın Akışı & Hafif Veri Kataloğu
+  getDatasourceUsage: (dsId) => api.get(`/api/datasources/${dsId}/usage`).then((r) => r.data),
+  updateReportStatus: (reportId, status) =>
+    api.patch(`/api/reports/${reportId}/status`, { status }).then((r) => r.data),
+  updateDashboardStatus: (dashboardId, status) =>
+    api.patch(`/api/dashboards/${dashboardId}/status`, { status }).then((r) => r.data),
 };
 
 export default api;

@@ -35,6 +35,7 @@ class UserCreate(BaseModel):
     role: Literal["admin", "analyst", "viewer"] = "viewer"
     department_id: Optional[int] = None
 
+
 UserRegister = UserCreate
 
 
@@ -86,7 +87,7 @@ class AuditLogOut(BaseModel):
         from_attributes = True
 
 
-# --- Veri Kaynağı Şemaları ---
+# --- Veri Kaynağı & Hafif Veri Kataloğu Şemaları ---
 class DataSourceTestRequest(BaseModel):
     source_type: Literal["postgresql", "rest_api", "news_web"]
     connection_meta: dict[str, Any]
@@ -95,6 +96,8 @@ class DataSourceTestRequest(BaseModel):
 
 class DataSourceCreate(BaseModel):
     name: str = Field(..., min_length=2, max_length=150)
+    description: Optional[str] = Field(None, max_length=1000)
+    data_steward: Optional[str] = Field(None, max_length=150)
     source_type: Literal["postgresql", "rest_api", "news_web"]
     connection_meta: dict[str, Any]
     secret: Optional[str] = None
@@ -103,6 +106,8 @@ class DataSourceCreate(BaseModel):
 
 class DataSourceUpdate(BaseModel):
     name: Optional[str] = Field(None, min_length=2, max_length=150)
+    description: Optional[str] = Field(None, max_length=1000)
+    data_steward: Optional[str] = Field(None, max_length=150)
     connection_meta: Optional[dict[str, Any]] = None
     secret: Optional[str] = None
     department_id: Optional[int] = None
@@ -111,10 +116,13 @@ class DataSourceUpdate(BaseModel):
 class DataSourceOut(BaseModel):
     id: int
     name: str
+    description: Optional[str] = None
+    data_steward: Optional[str] = None
     source_type: str
     connection_meta: dict[str, Any]
     has_secret: bool
     department_id: Optional[int] = None
+    report_count: int = 0
     created_at: datetime
 
     class Config:

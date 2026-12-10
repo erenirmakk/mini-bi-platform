@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+from datetime import datetime
 from typing import Any, Literal, Optional
 
 import pandas as pd
@@ -15,8 +16,9 @@ from sqlalchemy.orm import selectinload
 from app.audit import can_access_scoped_resource, get_allowed_department_ids, log_audit
 from app.database import get_db
 from app.models import DataSource, Report, User
-from app.query_engine import execute_drilldown_query, execute_dynamic_query
+from app.query_engine import _strip_column_prefix, execute_drilldown_query, execute_dynamic_query
 from app.report_schemas import (
+    PublishStatus,
     QueryConfig,
     ReportCreate,
     ReportDrillDownRequest,
@@ -24,6 +26,7 @@ from app.report_schemas import (
     ReportOut,
     ReportPreviewRequest,
     ReportUpdate,
+    StatusUpdateRequest,
 )
 from app.security import (
     ensure_can_manage_scoped_resource,
@@ -44,6 +47,8 @@ def _report_to_out(rep: Report) -> ReportOut:
         datasource_name=rep.datasource.name if rep.datasource else None,
         chart_type=rep.chart_type,
         query_config=rep.query_config,
+        status=rep.status or "published",
+        published_at=rep.published_at,
         department_id=rep.department_id,
         created_by=rep.created_by,
         created_at=rep.created_at,
@@ -55,11 +60,14 @@ async def _get_authorized_report_and_datasource(
     report_id: int,
     current_user: User,
 ) -> tuple[Report, DataSource, Optional[set[int]]]:
-    """Raporu ve bağlı veri kaynağını birlikte yükleyip her ikisinin de birim yetkisini doğrular."""
+    """Raporu ve bağlı veri kaynağını birlikte yükleyip birim ve yayın durumu yetkisini doğrular."""
     stmt = select(Report).options(selectinload(Report.datasource)).where(Report.id == report_id)
     report = (await db.execute(stmt)).scalar_one_or_none()
     if not report:
         raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
+
+    if current_user.role == "viewer" and (report.status or "published") != "published":
+        raise HTTPException(status_code=403, detail="Bu rapor henüz yayında değil.")
 
     allowed_ids = await get_allowed_department_ids(db, current_user)
     if not can_access_scoped_resource(current_user, report.department_id, allowed_ids):
@@ -79,7 +87,6 @@ async def _get_authorized_report_and_datasource(
 
 
 def _parse_cross_filters_param(raw: Optional[str]) -> list[dict[str, Any]]:
-    """Query string üzerinden JSON olarak gelen çapraz filtre listesini doğrular."""
     if not raw or not raw.strip():
         return []
     try:
@@ -104,7 +111,6 @@ def _parse_cross_filters_param(raw: Optional[str]) -> list[dict[str, Any]]:
 
 
 def _build_export_dataframe(result: dict[str, Any]) -> pd.DataFrame:
-    """Tek ölçülü, çok ölçülü ve seri kırılımlı sonuçları insan okunur dışa aktarım tablosuna dönüştürür."""
     rows: list[dict[str, Any]] = result.get("rows") or []
     dim_label = result.get("dimension_label")
     metric_label = result.get("metric_label")
@@ -112,9 +118,9 @@ def _build_export_dataframe(result: dict[str, Any]) -> pd.DataFrame:
 
     rename_map: dict[str, str] = {}
     if dim_label:
-        rename_map["dimension_value"] = str(dim_label)
+        rename_map["dimension_value"] = _strip_column_prefix(dim_label)
     if metric_label:
-        rename_map["metric_value"] = str(metric_label)
+        rename_map["metric_value"] = _strip_column_prefix(metric_label)
 
     series_keys: list[str] = []
     for s in series_list:
@@ -122,7 +128,7 @@ def _build_export_dataframe(result: dict[str, Any]) -> pd.DataFrame:
             s_key = str(s["key"])
             series_keys.append(s_key)
             if s.get("label"):
-                rename_map[s_key] = str(s["label"])
+                rename_map[s_key] = _strip_column_prefix(s["label"])
 
     if not rows:
         fallback_cols: list[str] = []
@@ -137,13 +143,11 @@ def _build_export_dataframe(result: dict[str, Any]) -> pd.DataFrame:
     if internal_cols:
         df = df.drop(columns=internal_cols)
 
-    # Çoklu seri / ölçü varsa sütun sırasını net belirle
     if series_keys:
         ordered_cols: list[str] = []
         if "dimension_value" in df.columns:
             ordered_cols.append("dimension_value")
         ordered_cols.extend(k for k in series_keys if k in df.columns)
-        # Seri kırılımında genel toplam sütununu sona ekle
         if result.get("series_column") and "metric_value" in df.columns and "metric_value" not in ordered_cols:
             ordered_cols.append("metric_value")
             rename_map["metric_value"] = f"Toplam ({metric_label})" if metric_label else "Toplam"
@@ -160,7 +164,6 @@ def _dataframe_to_styled_excel(
     sheet_name: str,
     filter_rows: Optional[list[tuple[str, str]]] = None,
 ) -> io.BytesIO:
-    """DataFrame'i kurumsal SBB biçimlendirmesiyle Excel (.xlsx) akışına dönüştürür."""
     safe_sheet = (sheet_name or "Rapor Verisi")[:31]
     excel_buffer = io.BytesIO()
 
@@ -211,11 +214,18 @@ def _dataframe_to_styled_excel(
 
 @router.get("", response_model=list[ReportOut])
 async def list_reports(
+    status_filter: Optional[PublishStatus] = Query(None, alias="status"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     allowed_ids = await get_allowed_department_ids(db, current_user)
     stmt = select(Report).options(selectinload(Report.datasource)).order_by(Report.created_at.desc())
+
+    if current_user.role == "viewer":
+        stmt = stmt.where(Report.status == "published")
+    elif status_filter:
+        stmt = stmt.where(Report.status == status_filter)
+
     result = await db.execute(stmt)
     return [
         _report_to_out(r)
@@ -258,6 +268,7 @@ async def preview_report(
             payload.query_config,
             force_refresh=payload.force_refresh,
             user=current_user,
+            allowed_department_ids=allowed_ids,
         )
         return {"chart_type": payload.chart_type, **data}
     except HTTPException:
@@ -282,6 +293,7 @@ async def create_report(
         raise HTTPException(status_code=403, detail="Bu veri kaynağına erişim yetkiniz yok.")
 
     target_dept_id = resolve_scoped_department_id(payload.department_id, current_user, allowed_ids)
+    initial_status = payload.status or "draft"
 
     report = Report(
         name=payload.name,
@@ -289,6 +301,8 @@ async def create_report(
         datasource_id=payload.datasource_id,
         chart_type=payload.chart_type,
         query_config=payload.query_config.model_dump(),
+        status=initial_status,
+        published_at=datetime.utcnow() if initial_status == "published" else None,
         department_id=target_dept_id,
         created_by=current_user.id,
     )
@@ -300,7 +314,12 @@ async def create_report(
         user=current_user,
         resource_type="report",
         resource_id=report.id,
-        details={"name": report.name, "chart_type": report.chart_type, "department_id": report.department_id},
+        details={
+            "name": report.name,
+            "chart_type": report.chart_type,
+            "status": report.status,
+            "department_id": report.department_id,
+        },
         request=request,
     )
     await db.commit()
@@ -347,6 +366,10 @@ async def update_report(
         report.chart_type = payload.chart_type
     if payload.query_config is not None:
         report.query_config = payload.query_config.model_dump()
+    if payload.status is not None and payload.status != report.status:
+        report.status = payload.status
+        if payload.status == "published":
+            report.published_at = datetime.utcnow()
     if "department_id" in payload.model_fields_set:
         report.department_id = resolve_scoped_department_id(
             payload.department_id, current_user, allowed_ids
@@ -358,7 +381,49 @@ async def update_report(
         user=current_user,
         resource_type="report",
         resource_id=report.id,
-        details={"name": report.name, "department_id": report.department_id},
+        details={"name": report.name, "status": report.status, "department_id": report.department_id},
+        request=request,
+    )
+    await db.commit()
+    await db.refresh(report)
+    return _report_to_out(report)
+
+
+@router.patch("/{report_id}/status", response_model=ReportOut)
+async def update_report_status(
+    report_id: int,
+    payload: StatusUpdateRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
+):
+    """Raporun yayın durumunu (draft / published / archived) günceller."""
+    stmt = select(Report).options(selectinload(Report.datasource)).where(Report.id == report_id)
+    report = (await db.execute(stmt)).scalar_one_or_none()
+    if not report:
+        raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
+
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    ensure_can_manage_scoped_resource(
+        current_user,
+        report.department_id,
+        report.created_by,
+        allowed_ids,
+        resource_label="rapor",
+    )
+
+    old_status = report.status
+    report.status = payload.status
+    if payload.status == "published":
+        report.published_at = datetime.utcnow()
+
+    await log_audit(
+        db,
+        action="report.status_change",
+        user=current_user,
+        resource_type="report",
+        resource_id=report.id,
+        details={"name": report.name, "from_status": old_status, "to_status": payload.status},
         request=request,
     )
     await db.commit()
@@ -407,7 +472,7 @@ async def execute_saved_report(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    report, ds, _ = await _get_authorized_report_and_datasource(db, report_id, current_user)
+    report, ds, allowed_ids = await _get_authorized_report_and_datasource(db, report_id, current_user)
 
     try:
         config = QueryConfig(**report.query_config)
@@ -418,8 +483,16 @@ async def execute_saved_report(
             global_date_to=payload.global_date_to,
             force_refresh=payload.force_refresh,
             user=current_user,
+            allowed_department_ids=allowed_ids,
+            cross_filters=[cf.model_dump() for cf in payload.cross_filters] if payload.cross_filters else None,
         )
-        return {"report_id": report.id, "name": report.name, "chart_type": report.chart_type, **data}
+        return {
+            "report_id": report.id,
+            "name": report.name,
+            "chart_type": report.chart_type,
+            "status": report.status,
+            **data,
+        }
     except HTTPException:
         raise
     except Exception as exc:
@@ -434,7 +507,7 @@ async def drilldown_saved_report(
     current_user: User = Depends(get_current_user),
 ):
     """Grafikteki seçili kategoriye (boyut değerine) ait ham tablo kayıtlarını getirir."""
-    report, ds, _ = await _get_authorized_report_and_datasource(db, report_id, current_user)
+    report, ds, allowed_ids = await _get_authorized_report_and_datasource(db, report_id, current_user)
 
     try:
         config = QueryConfig(**report.query_config)
@@ -446,6 +519,7 @@ async def drilldown_saved_report(
             global_date_to=payload.global_date_to,
             limit=payload.limit,
             user=current_user,
+            allowed_department_ids=allowed_ids,
             cross_filters=[cf.model_dump() for cf in payload.cross_filters],
         )
         return {"report_id": report.id, "report_name": report.name, **result}
@@ -465,7 +539,7 @@ async def export_drilldown_data(
     current_user: User = Depends(get_current_user),
 ):
     """Detaya inilen alt kayıtları CSV veya Excel (.xlsx) dosyası olarak indirir."""
-    report, ds, _ = await _get_authorized_report_and_datasource(db, report_id, current_user)
+    report, ds, allowed_ids = await _get_authorized_report_and_datasource(db, report_id, current_user)
 
     try:
         config = QueryConfig(**report.query_config)
@@ -477,6 +551,7 @@ async def export_drilldown_data(
             global_date_to=payload.global_date_to,
             limit=2000,
             user=current_user,
+            allowed_department_ids=allowed_ids,
             cross_filters=[cf.model_dump() for cf in payload.cross_filters],
         )
     except HTTPException:
@@ -520,7 +595,7 @@ async def export_drilldown_data(
     if payload.global_date_to:
         filter_rows.append(("Bitiş Tarihi", payload.global_date_to))
     for cf in payload.cross_filters:
-        filter_rows.append((f"Çapraz Filtre ({cf.column})", str(cf.value)))
+        filter_rows.append((f"Çapraz Filtre ({_strip_column_prefix(cf.column)})", str(cf.value)))
 
     excel_stream = await asyncio.to_thread(
         _dataframe_to_styled_excel, df, "Detay Kayitlar", filter_rows
@@ -543,7 +618,7 @@ async def export_report_data(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    report, ds, _ = await _get_authorized_report_and_datasource(db, report_id, current_user)
+    report, ds, allowed_ids = await _get_authorized_report_and_datasource(db, report_id, current_user)
     parsed_cross_filters = _parse_cross_filters_param(cross_filters)
 
     try:
@@ -552,6 +627,7 @@ async def export_report_data(
             "global_date_from": global_date_from,
             "global_date_to": global_date_to,
             "user": current_user,
+            "allowed_department_ids": allowed_ids,
         }
         if parsed_cross_filters:
             query_kwargs["cross_filters"] = parsed_cross_filters
@@ -596,7 +672,7 @@ async def export_report_data(
     if global_date_to:
         filter_rows.append(("Bitiş Tarihi", global_date_to))
     for cf in parsed_cross_filters:
-        filter_rows.append((f"Çapraz Filtre ({cf['column']})", str(cf["value"])))
+        filter_rows.append((f"Çapraz Filtre ({_strip_column_prefix(cf['column'])})", str(cf["value"])))
 
     excel_stream = await asyncio.to_thread(
         _dataframe_to_styled_excel, df, "Rapor Verisi", filter_rows or None

@@ -2,10 +2,16 @@ from datetime import datetime
 from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
 
+PublishStatus = Literal["draft", "published", "archived"]
+
 
 class LoginRequest(BaseModel):
     email: str
     password: str
+
+
+class StatusUpdateRequest(BaseModel):
+    status: PublishStatus
 
 
 class FilterCondition(BaseModel):
@@ -22,17 +28,40 @@ class CrossFilterItem(BaseModel):
 
 
 class MetricSpec(BaseModel):
-    column: str = Field(..., min_length=1, max_length=100)
+    column: str = Field(..., min_length=1, max_length=160)
     aggregation: Literal["SUM", "COUNT", "AVG", "MIN", "MAX"] = "SUM"
     label: Optional[str] = Field(default=None, max_length=120)
+
+
+class JoinSpec(BaseModel):
+    schema_name: str = "imported_data"
+    table_name: str = Field(..., min_length=1, max_length=120)
+    join_type: Literal["LEFT", "INNER", "RIGHT"] = "LEFT"
+    left_column: str = Field(..., min_length=1, max_length=160)
+    right_column: str = Field(..., min_length=1, max_length=120)
+    alias: Optional[str] = Field(default=None, max_length=40)
+
+
+class CalculatedMetricSpec(BaseModel):
+    label: str = Field(..., min_length=1, max_length=120)
+    left_column: str = Field(..., min_length=1, max_length=160)
+    left_agg: Literal["SUM", "COUNT", "AVG", "MIN", "MAX"] = "SUM"
+    operator: Literal["ratio_pct", "div", "sub", "add", "mul"] = "ratio_pct"
+    right_type: Literal["column", "constant"] = "column"
+    right_column: Optional[str] = Field(default=None, max_length=160)
+    right_agg: Literal["SUM", "COUNT", "AVG", "MIN", "MAX"] = "SUM"
+    right_constant: Optional[float] = None
+    use_as_primary: bool = False
 
 
 class QueryConfig(BaseModel):
     schema_name: str = "imported_data"
     table_name: str
+    joins: list[JoinSpec] = Field(default_factory=list, max_length=3)
     metric_column: str
     aggregation: Literal["SUM", "COUNT", "AVG", "MIN", "MAX"] = "SUM"
     extra_metrics: list[MetricSpec] = Field(default_factory=list, max_length=4)
+    calculated_metrics: list[CalculatedMetricSpec] = Field(default_factory=list, max_length=4)
     dimension_column: Optional[str] = None
     date_granularity: Optional[Literal["day", "week", "month", "quarter", "year"]] = None
     series_column: Optional[str] = None
@@ -63,6 +92,7 @@ class ReportCreate(BaseModel):
     chart_type: Literal["bar", "line", "pie", "table", "kpi", "samsun_map"]
     query_config: QueryConfig
     department_id: Optional[int] = None
+    status: PublishStatus = "draft"
 
 
 class ReportUpdate(BaseModel):
@@ -72,6 +102,7 @@ class ReportUpdate(BaseModel):
     chart_type: Optional[Literal["bar", "line", "pie", "table", "kpi", "samsun_map"]] = None
     query_config: Optional[QueryConfig] = None
     department_id: Optional[int] = None
+    status: Optional[PublishStatus] = None
 
 
 class ReportOut(BaseModel):
@@ -82,6 +113,8 @@ class ReportOut(BaseModel):
     datasource_name: Optional[str] = None
     chart_type: str
     query_config: dict[str, Any]
+    status: str = "published"
+    published_at: Optional[datetime] = None
     department_id: Optional[int] = None
     created_by: Optional[int] = None
     created_at: datetime
@@ -119,9 +152,11 @@ class DashboardCreate(BaseModel):
     title: str = Field(..., min_length=2, max_length=150)
     description: Optional[str] = None
     department_id: Optional[int] = None
+    status: PublishStatus = "draft"
 
 
 class DashboardUpdate(BaseModel):
     title: Optional[str] = Field(None, min_length=2, max_length=150)
     description: Optional[str] = None
     department_id: Optional[int] = None
+    status: Optional[PublishStatus] = None

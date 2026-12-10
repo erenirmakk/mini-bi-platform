@@ -98,7 +98,17 @@ const AGG_LABELS_TR = {
 
 export const formatFieldLabel = (raw) => {
   if (!raw) return '';
-  return String(raw)
+  let cleaned = String(raw).trim();
+  if (cleaned.includes('.')) {
+    const parts = cleaned.split('.');
+    const tail = parts.slice(1).join('.').trim();
+    if (tail) cleaned = tail;
+  }
+  const dunderMatch = cleaned.match(/^(?:base|j\d+)__(.+)$/i);
+  if (dunderMatch && dunderMatch[1]?.trim()) {
+    cleaned = dunderMatch[1].trim();
+  }
+  return cleaned
     .split('_')
     .filter(Boolean)
     .map((part) => {
@@ -1231,6 +1241,35 @@ export default function ChartRenderer({
               {isMultiSeries ? (
                 seriesList.map((s, sIdx) => {
                   const color = SBB_COLORS[sIdx % SBB_COLORS.length];
+                  const renderMultiSeriesDot = (dotProps) => {
+                    const { cx, cy, payload, index } = dotProps;
+                    if (cx === undefined || cy === undefined) return null;
+                    const selected = isValueSelected(payload?.dimension_value, activeFilterValue);
+                    if (!selected) {
+                      return (
+                        <circle
+                          key={`dot-${s.key}-${index}`}
+                          cx={cx}
+                          cy={cy}
+                          r={3.5}
+                          fill={color}
+                          stroke="#ffffff"
+                          strokeWidth={1.5}
+                        />
+                      );
+                    }
+                    return (
+                      <circle
+                        key={`dot-${s.key}-${index}`}
+                        cx={cx}
+                        cy={cy}
+                        r={6}
+                        fill="#F37021"
+                        stroke="#ffffff"
+                        strokeWidth={2}
+                      />
+                    );
+                  };
                   return (
                     <Line
                       key={s.key}
@@ -1239,7 +1278,7 @@ export default function ChartRenderer({
                       name={formatSeriesLabel(s)}
                       stroke={color}
                       strokeWidth={2.5}
-                      dot={{ r: 3.5, fill: color, stroke: '#ffffff', strokeWidth: 1.5 }}
+                      dot={renderMultiSeriesDot}
                       activeDot={{
                         r: 5.5,
                         fill: '#F37021',
@@ -1302,6 +1341,7 @@ export default function ChartRenderer({
         isInteractive={isInteractive}
         onDistrictClick={onDataPointClick}
         activeDistrict={activeFilterValue}
+        interactionHint={interactionHint}
       />
     );
   }

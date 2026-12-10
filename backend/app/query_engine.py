@@ -1,6 +1,7 @@
 import datetime as dt
 import hashlib
 import json
+import math
 import re
 import time
 from decimal import Decimal
@@ -11,9 +12,11 @@ import asyncpg
 from app.connectors import get_connector
 from app.database import redis_client
 from app.models import DataSource, User
-from app.report_schemas import FilterCondition, QueryConfig
+from app.report_schemas import CalculatedMetricSpec, FilterCondition, QueryConfig
 
 ALLOWED_AGGS = {"SUM", "COUNT", "AVG", "MIN", "MAX"}
+ALLOWED_JOIN_TYPES = {"LEFT", "INNER", "RIGHT"}
+ALLOWED_CALC_OPS = {"ratio_pct", "div", "sub", "add", "mul"}
 ALLOWED_DATE_GRANULARITIES = {"day", "week", "month", "quarter", "year"}
 ALLOWED_OPS = {
     "eq": "=",
@@ -26,6 +29,8 @@ ALLOWED_OPS = {
 CACHE_TTL_SECONDS = 300  # 5 dakika
 QUERY_TIMEOUT_SECONDS = 15.0
 MAX_EXTRA_METRICS = 4
+MAX_CALCULATED_METRICS = 4
+MAX_JOINS = 3
 MAX_SERIES_BUCKETS = 8
 
 _RE_YEAR = re.compile(r"^(\d{4})$")
@@ -99,20 +104,19 @@ def _parse_iso_date(raw_val: Any) -> Optional[dt.date]:
         return None
 
 
-def _build_date_dimension_expr(col_name: str, granularity: Optional[str]) -> str:
+def _build_date_dimension_expr(safe_col_sql: str, granularity: Optional[str]) -> str:
     """Tarih boyut sütunu için güvenli PostgreSQL DATE_TRUNC/TO_CHAR ifadesi üretir."""
-    safe_col = f'"{col_name}"'
     if granularity == "day":
-        return f"TO_CHAR(DATE_TRUNC('day', {safe_col}), 'YYYY-MM-DD')"
+        return f"TO_CHAR(DATE_TRUNC('day', {safe_col_sql}), 'YYYY-MM-DD')"
     if granularity == "week":
-        return f"TO_CHAR(DATE_TRUNC('week', {safe_col}), 'IYYY-\"W\"IW')"
+        return f"TO_CHAR(DATE_TRUNC('week', {safe_col_sql}), 'IYYY-\"W\"IW')"
     if granularity == "month":
-        return f"TO_CHAR(DATE_TRUNC('month', {safe_col}), 'YYYY-MM')"
+        return f"TO_CHAR(DATE_TRUNC('month', {safe_col_sql}), 'YYYY-MM')"
     if granularity == "quarter":
-        return f"TO_CHAR(DATE_TRUNC('quarter', {safe_col}), 'YYYY-\"Q\"Q')"
+        return f"TO_CHAR(DATE_TRUNC('quarter', {safe_col_sql}), 'YYYY-\"Q\"Q')"
     if granularity == "year":
-        return f"TO_CHAR(DATE_TRUNC('year', {safe_col}), 'YYYY')"
-    return safe_col
+        return f"TO_CHAR(DATE_TRUNC('year', {safe_col_sql}), 'YYYY')"
+    return safe_col_sql
 
 
 def _resolve_date_bucket_bounds(
@@ -169,6 +173,173 @@ def _resolve_date_bucket_bounds(
     return None
 
 
+def _ensure_table_allowed(
+    table_name: str,
+    restricted_tables: Optional[set[str] | list[str]],
+    restricted_tbl: Optional[str],
+) -> None:
+    if restricted_tables is not None:
+        if table_name not in restricted_tables:
+            raise ValueError("Bu veri kaynağı yalnızca kendi tablolarını sorgulayabilir.")
+    elif restricted_tbl and table_name != restricted_tbl:
+        raise ValueError("Bu veri kaynağı yalnızca kendi tablosunu sorgulayabilir.")
+
+
+def _build_from_and_registry(
+    config: QueryConfig,
+    discovered_tables: list[dict[str, Any]],
+    target_info: dict[str, Any],
+) -> tuple[str, dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """
+    Ana tablo ve tanımlı JOIN'leri şema keşfi üzerinden doğrular.
+    Dönüş:
+      - from_sql: FROM "schema"."table" AS "base" LEFT JOIN ...
+      - col_registry: {"col": {"sql": '"base"."col"', "type": ..., "alias": "base", "name": ...},
+                       "j1.col": {"sql": '"j1"."col"', "type": ..., "alias": "j1", "name": ...}}
+      - drilldown_columns: Drill-down çıktısında gösterilecek sütun tanımları listesi
+    """
+    restricted_tables = target_info.get("restricted_tables")
+    restricted_tbl = target_info.get("restricted_table")
+
+    table_lookup = {
+        (t["schema_name"], t["table_name"]): t
+        for t in discovered_tables
+    }
+
+    base_meta = table_lookup.get((config.schema_name, config.table_name))
+    if not base_meta:
+        raise ValueError(f"Tablo bulunamadı veya erişim izni yok: {config.schema_name}.{config.table_name}")
+    _ensure_table_allowed(config.table_name, restricted_tables, restricted_tbl)
+
+    col_registry: dict[str, dict[str, Any]] = {}
+    drilldown_columns: list[dict[str, Any]] = []
+
+    for c in base_meta["columns"]:
+        entry = {
+            "sql": f'"base"."{c["name"]}"',
+            "type": c["normalized_type"],
+            "alias": "base",
+            "name": c["name"],
+            "ref": c["name"],
+        }
+        col_registry[c["name"]] = entry
+        col_registry[f"base.{c['name']}"] = entry
+        drilldown_columns.append(
+            {
+                "sql": entry["sql"],
+                "output_name": c["name"],
+                "normalized_type": c["normalized_type"],
+            }
+        )
+
+    from_parts: list[str] = [f'FROM "{config.schema_name}"."{config.table_name}" AS "base"']
+
+    joins_list = (config.joins or [])[:MAX_JOINS]
+    for idx, jspec in enumerate(joins_list, start=1):
+        j_type = (jspec.join_type or "LEFT").upper()
+        if j_type not in ALLOWED_JOIN_TYPES:
+            raise ValueError(f"Geçersiz birleştirme (JOIN) türü: {jspec.join_type}")
+
+        j_meta = table_lookup.get((jspec.schema_name, jspec.table_name))
+        if not j_meta:
+            raise ValueError(
+                f"Birleştirilecek tablo bulunamadı veya erişim izni yok: {jspec.schema_name}.{jspec.table_name}"
+            )
+        _ensure_table_allowed(jspec.table_name, restricted_tables, restricted_tbl)
+
+        j_alias = f"j{idx}"
+
+        left_entry = col_registry.get(jspec.left_column)
+        if not left_entry:
+            raise ValueError(f"Geçersiz sol birleştirme (JOIN) sütunu: {jspec.left_column}")
+
+        right_col_meta = next((c for c in j_meta["columns"] if c["name"] == jspec.right_column), None)
+        if not right_col_meta:
+            raise ValueError(
+                f"Birleştirilecek '{jspec.table_name}' tablosunda '{jspec.right_column}' sütunu bulunamadı."
+            )
+
+        right_sql = f'"{j_alias}"."{jspec.right_column}"'
+        if left_entry["type"] == right_col_meta["normalized_type"]:
+            on_expr = f"{left_entry['sql']} = {right_sql}"
+        else:
+            on_expr = f"CAST({left_entry['sql']} AS TEXT) = CAST({right_sql} AS TEXT)"
+
+        from_parts.append(
+            f'{j_type} JOIN "{jspec.schema_name}"."{jspec.table_name}" AS "{j_alias}" ON {on_expr}'
+        )
+
+        # Bağlı tablo sütunlarını j1.col_name biçiminde kaydet
+        for c in j_meta["columns"]:
+            ref_key = f"{j_alias}.{c['name']}"
+            entry = {
+                "sql": f'"{j_alias}"."{c["name"]}"',
+                "type": c["normalized_type"],
+                "alias": j_alias,
+                "name": c["name"],
+                "ref": ref_key,
+            }
+            col_registry[ref_key] = entry
+            drilldown_columns.append(
+                {
+                    "sql": entry["sql"],
+                    "output_name": f"{j_alias}__{c['name']}",
+                    "normalized_type": c["normalized_type"],
+                }
+            )
+
+    return " ".join(from_parts), col_registry, drilldown_columns
+
+
+def _resolve_col(col_ref: str, col_registry: dict[str, dict[str, Any]], label: str = "sütun") -> dict[str, Any]:
+    entry = col_registry.get(col_ref)
+    if not entry:
+        raise ValueError(f"Geçersiz {label}: {col_ref}")
+    return entry
+
+
+def _build_agg_sql(col_ref: str, agg: str, col_registry: dict[str, dict[str, Any]]) -> str:
+    if agg not in ALLOWED_AGGS:
+        raise ValueError(f"Geçersiz toplama fonksiyonu: {agg}")
+    entry = _resolve_col(col_ref, col_registry, label="ölçü sütunu")
+    if agg != "COUNT" and entry["type"] != "number":
+        raise ValueError(f"'{col_ref}' sayısal olmadığı için {agg} uygulanamaz.")
+    return f"{agg}({entry['sql']})"
+
+
+def _build_calculated_metric_sql(
+    spec: CalculatedMetricSpec,
+    col_registry: dict[str, dict[str, Any]],
+) -> str:
+    """Toplulaştırılmış alanlar üzerinde güvenli hesaplanmış metrik SQL ifadesi üretir."""
+    if spec.operator not in ALLOWED_CALC_OPS:
+        raise ValueError(f"Geçersiz hesaplama operatörü: {spec.operator}")
+
+    left_agg_sql = _build_agg_sql(spec.left_column, spec.left_agg, col_registry)
+    left_expr = f"CAST({left_agg_sql} AS DOUBLE PRECISION)"
+
+    if spec.right_type == "constant":
+        if spec.right_constant is None or not math.isfinite(float(spec.right_constant)):
+            raise ValueError(f"'{spec.label}' formülü için geçerli bir sabit sayı girilmelidir.")
+        right_val = float(spec.right_constant)
+        right_expr = f"CAST({right_val!r} AS DOUBLE PRECISION)"
+    else:
+        if not spec.right_column:
+            raise ValueError(f"'{spec.label}' formülü için sağ taraf sütunu seçilmelidir.")
+        right_agg_sql = _build_agg_sql(spec.right_column, spec.right_agg, col_registry)
+        right_expr = f"CAST({right_agg_sql} AS DOUBLE PRECISION)"
+
+    if spec.operator == "ratio_pct":
+        return f"ROUND(CAST((({left_expr}) / NULLIF(({right_expr}), 0)) * 100.0 AS NUMERIC), 2)"
+    if spec.operator == "div":
+        return f"ROUND(CAST(({left_expr}) / NULLIF(({right_expr}), 0) AS NUMERIC), 4)"
+    if spec.operator == "sub":
+        return f"ROUND(CAST(({left_expr}) - ({right_expr}) AS NUMERIC), 4)"
+    if spec.operator == "add":
+        return f"ROUND(CAST(({left_expr}) + ({right_expr}) AS NUMERIC), 4)"
+    return f"ROUND(CAST(({left_expr}) * ({right_expr}) AS NUMERIC), 4)"
+
+
 def _normalize_cross_filters(
     cross_filters: Optional[list[dict[str, Any]]],
 ) -> list[dict[str, Any]]:
@@ -193,34 +364,75 @@ def _normalize_cross_filters(
     return normalized
 
 
+def _strip_column_prefix(col_name: str) -> str:
+    """Tablo/JOIN önekini (ör. j1.ilce, base.ilce veya j1__ilce) temizleyerek sade sütun adını döndürür."""
+    raw = str(col_name or "").strip()
+    if "." in raw:
+        _, tail = raw.split(".", 1)
+        if tail.strip():
+            return tail.strip()
+    m_dunder = re.match(r"^(?:base|j\d+)__(.+)$", raw)
+    if m_dunder and m_dunder.group(1).strip():
+        return m_dunder.group(1).strip()
+    return raw
+
+
+def _same_column_ref(col_a: Optional[str], col_b: Optional[str]) -> bool:
+    """İki sütun referansının (önekli veya öneksiz) aynı sütuna işaret edip etmediğini kontrol eder."""
+    if not col_a or not col_b:
+        return False
+    if col_a == col_b:
+        return True
+    return _strip_column_prefix(col_a) == _strip_column_prefix(col_b)
+
+
+def _find_registry_entry(
+    col: str,
+    col_registry: dict[str, dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    """Doğrudan eşleşme bulunamazsa önek temizleme veya base./j1..jN JOIN öneki yedekleriyle eşleştirir."""
+    if col in col_registry:
+        return col_registry[col]
+    stripped = _strip_column_prefix(col)
+    if stripped in col_registry:
+        return col_registry[stripped]
+    candidates = [f"base.{stripped}"] + [f"j{i}.{stripped}" for i in range(1, MAX_JOINS + 1)]
+    for candidate in candidates:
+        if candidate in col_registry:
+            return col_registry[candidate]
+    return None
+
+
 def _resolve_applicable_cross_filters(
     cross_filters: Optional[list[dict[str, Any]]],
-    col_types: dict[str, str],
+    col_registry: dict[str, dict[str, Any]],
 ) -> tuple[list[FilterCondition], list[dict[str, Any]]]:
-    """Sorgulanan tabloda gerçekten var olan ve veri tipi uyumlu çapraz filtreleri ayıklar."""
+    """Sorgulanan tabloda (veya JOIN tablolarında) var olan, veri tipi uyumlu çapraz filtreleri ayıklar."""
     conditions: list[FilterCondition] = []
     applied_meta: list[dict[str, Any]] = []
 
     for cf in _normalize_cross_filters(cross_filters):
         col = cf["column"]
         val = cf["value"]
-        if col not in col_types:
+        entry = _find_registry_entry(col, col_registry)
+        if not entry:
             continue
 
-        if col_types[col] == "date":
+        resolved_col_key = entry.get("ref") or col
+        if entry["type"] == "date":
             bounds = _resolve_date_bucket_bounds(val)
             if bounds is not None:
                 start_d, end_excl_d = bounds
-                conditions.append(FilterCondition(column=col, operator="gte", value=start_d.isoformat()))
-                conditions.append(FilterCondition(column=col, operator="lt", value=end_excl_d.isoformat()))
+                conditions.append(FilterCondition(column=resolved_col_key, operator="gte", value=start_d.isoformat()))
+                conditions.append(FilterCondition(column=resolved_col_key, operator="lt", value=end_excl_d.isoformat()))
                 applied_meta.append({"column": col, "value": val})
                 continue
 
         try:
-            _coerce_param_value(val, col_types[col])
+            _coerce_param_value(val, entry["type"])
         except (ValueError, TypeError):
             continue
-        conditions.append(FilterCondition(column=col, operator="eq", value=val))
+        conditions.append(FilterCondition(column=resolved_col_key, operator="eq", value=val))
         applied_meta.append({"column": col, "value": val})
 
     return conditions, applied_meta
@@ -228,16 +440,17 @@ def _resolve_applicable_cross_filters(
 
 def _build_where_clause(
     filters: list[FilterCondition],
-    col_types: dict[str, str],
+    col_registry: dict[str, dict[str, Any]],
 ) -> tuple[str, list[Any]]:
     where_clauses: list[str] = []
     params: list[Any] = []
 
     for flt in filters:
-        if flt.column not in col_types:
+        entry = col_registry.get(flt.column)
+        if not entry:
             raise ValueError(f"Geçersiz filtre sütunu: {flt.column}")
-        col_type = col_types[flt.column]
-        safe_col = f'"{flt.column}"'
+        col_type = entry["type"]
+        safe_col = entry["sql"]
 
         if flt.operator == "between":
             if flt.value is None or flt.value_end is None:
@@ -269,7 +482,7 @@ def _resolve_previous_period_filters(
     base_filters = list(config.filters)
     if extra_cross_filters:
         base_filters.extend(
-            cf for cf in extra_cross_filters if cf.column != config.date_column
+            cf for cf in extra_cross_filters if not _same_column_ref(cf.column, config.date_column)
         )
 
     d_start: Optional[dt.date] = None
@@ -320,6 +533,7 @@ def _pivot_series_records(
     raw_rows: list[dict[str, Any]],
     config: QueryConfig,
     safe_limit: int,
+    is_calculated_primary: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
     (dimension_value, series_value, metric_value) üçlülerini Recharts uyumlu
@@ -343,7 +557,7 @@ def _pivot_series_records(
         bucket[sv] = mv
 
     sorted_series = sorted(series_totals.keys(), key=lambda k: series_totals[k], reverse=True)
-    can_collapse_other = config.aggregation in ("SUM", "COUNT")
+    can_collapse_other = (not is_calculated_primary) and config.aggregation in ("SUM", "COUNT")
     has_other = len(sorted_series) > MAX_SERIES_BUCKETS and can_collapse_other
 
     if has_other:
@@ -377,7 +591,7 @@ def _pivot_series_records(
 
         if not active_vals:
             dim_totals[dv] = 0.0
-        elif config.aggregation == "AVG":
+        elif is_calculated_primary or config.aggregation == "AVG":
             dim_totals[dv] = sum(active_vals) / len(active_vals)
         elif config.aggregation == "MIN":
             dim_totals[dv] = min(active_vals)
@@ -503,79 +717,63 @@ async def execute_dynamic_query(
 
     connector = get_connector(datasource)
     target_info = connector.get_query_target()
-
     discovered_tables = await connector.discover_schema()
-    target_table_meta = next(
-        (
-            t
-            for t in discovered_tables
-            if t["table_name"] == config.table_name and t["schema_name"] == config.schema_name
-        ),
-        None,
-    )
-    if not target_table_meta:
-        raise ValueError(f"Tablo bulunamadı veya erişim izni yok: {config.schema_name}.{config.table_name}")
 
-    restricted_tables = target_info.get("restricted_tables")
-    restricted_tbl = target_info.get("restricted_table")
-    if restricted_tables is not None:
-        if config.table_name not in restricted_tables:
-            raise ValueError("Bu veri kaynağı yalnızca kendi tablolarını sorgulayabilir.")
-    elif restricted_tbl and config.table_name != restricted_tbl:
-        raise ValueError("Bu veri kaynağı yalnızca kendi tablosunu sorgulayabilir.")
+    from_sql, col_registry, _ = _build_from_and_registry(config, discovered_tables, target_info)
 
-    col_types: dict[str, str] = {c["name"]: c["normalized_type"] for c in target_table_meta["columns"]}
+    # Hesaplanmış metrikleri ayır (use_as_primary=True olan ilk kural ana ölçü olur)
+    calc_specs = (config.calculated_metrics or [])[:MAX_CALCULATED_METRICS]
+    primary_calc: Optional[CalculatedMetricSpec] = None
+    extra_calcs: list[CalculatedMetricSpec] = []
+    for cs in calc_specs:
+        if cs.use_as_primary and primary_calc is None:
+            primary_calc = cs
+        else:
+            extra_calcs.append(cs)
 
-    if config.aggregation not in ALLOWED_AGGS:
-        raise ValueError(f"Geçersiz toplama fonksiyonu: {config.aggregation}")
-    if config.metric_column not in col_types:
-        raise ValueError(f"Geçersiz ölçü sütunu: {config.metric_column}")
-    if config.aggregation != "COUNT" and col_types[config.metric_column] != "number":
-        raise ValueError(f"'{config.metric_column}' sayısal olmadığı için {config.aggregation} uygulanamaz.")
+    if primary_calc is not None:
+        primary_metric_sql = _build_calculated_metric_sql(primary_calc, col_registry)
+        primary_metric_label = primary_calc.label.strip()
+    else:
+        primary_metric_sql = _build_agg_sql(config.metric_column, config.aggregation, col_registry)
+        primary_metric_label = f"{config.aggregation}({_strip_column_prefix(config.metric_column)})"
 
-    if config.dimension_column and config.dimension_column not in col_types:
-        raise ValueError(f"Geçersiz boyut sütunu: {config.dimension_column}")
-    if config.date_column and config.date_column not in col_types:
-        raise ValueError(f"Geçersiz tarih sütunu: {config.date_column}")
+    agg_expr = f"{primary_metric_sql} AS metric_value"
+
+    dim_entry: Optional[dict[str, Any]] = None
+    if config.dimension_column:
+        dim_entry = _resolve_col(config.dimension_column, col_registry, label="boyut sütunu")
+
+    if config.date_column:
+        _resolve_col(config.date_column, col_registry, label="tarih sütunu")
 
     active_date_granularity: Optional[str] = None
-    if (
-        config.dimension_column
-        and config.date_granularity
-        and col_types.get(config.dimension_column) == "date"
-    ):
+    if dim_entry and config.date_granularity and dim_entry["type"] == "date":
         if config.date_granularity not in ALLOWED_DATE_GRANULARITIES:
             raise ValueError(f"Geçersiz zaman gruplama düzeyi: {config.date_granularity}")
         active_date_granularity = config.date_granularity
 
     active_series_col: Optional[str] = None
+    series_entry: Optional[dict[str, Any]] = None
     if (
         config.series_column
         and config.dimension_column
         and config.series_column != config.dimension_column
     ):
-        if config.series_column not in col_types:
-            raise ValueError(f"Geçersiz seri kırılım sütunu: {config.series_column}")
+        series_entry = _resolve_col(config.series_column, col_registry, label="seri kırılım sütunu")
         active_series_col = config.series_column
 
     active_extra_metrics = []
-    if not active_series_col and config.extra_metrics:
-        for em in config.extra_metrics[:MAX_EXTRA_METRICS]:
-            if em.aggregation not in ALLOWED_AGGS:
-                raise ValueError(f"Geçersiz toplama fonksiyonu: {em.aggregation}")
-            if em.column not in col_types:
-                raise ValueError(f"Geçersiz ek ölçü sütunu: {em.column}")
-            if em.aggregation != "COUNT" and col_types[em.column] != "number":
-                raise ValueError(
-                    f"'{em.column}' sayısal olmadığı için {em.aggregation} uygulanamaz."
-                )
-            active_extra_metrics.append(em)
+    active_extra_calcs: list[tuple[CalculatedMetricSpec, str]] = []
+    if not active_series_col:
+        for em in (config.extra_metrics or [])[:MAX_EXTRA_METRICS]:
+            em_sql = _build_agg_sql(em.column, em.aggregation, col_registry)
+            active_extra_metrics.append((em, em_sql))
+        for cs in extra_calcs:
+            cs_sql = _build_calculated_metric_sql(cs, col_registry)
+            active_extra_calcs.append((cs, cs_sql))
 
-    safe_schema = f'"{config.schema_name}"'
-    safe_table = f'"{config.table_name}"'
-    agg_expr = f'{config.aggregation}("{config.metric_column}") AS metric_value'
-
-    cf_conditions, applied_cf_meta = _resolve_applicable_cross_filters(cross_filters, col_types)
+    cf_conditions, applied_cf_meta = _resolve_applicable_cross_filters(cross_filters, col_registry)
     effective_filters: list[FilterCondition] = list(config.filters) + cf_conditions
 
     if config.date_column and (global_date_from or global_date_to):
@@ -597,28 +795,29 @@ async def execute_dynamic_query(
                 FilterCondition(column=config.date_column, operator="lte", value=global_date_to)
             )
 
-    where_sql, params = _build_where_clause(effective_filters, col_types)
+    where_sql, params = _build_where_clause(effective_filters, col_registry)
     safe_limit = max(1, min(int(config.limit), 5000))
 
     series_meta: Optional[list[dict[str, Any]]] = None
     dim_expr = (
-        _build_date_dimension_expr(config.dimension_column, active_date_granularity)
-        if config.dimension_column
+        _build_date_dimension_expr(dim_entry["sql"], active_date_granularity)
+        if dim_entry
         else None
     )
 
-    if active_series_col and dim_expr:
-        safe_ser = f'"{active_series_col}"'
+    if active_series_col and series_entry and dim_expr:
         final_sql = (
-            f"SELECT {dim_expr} AS dimension_value, {safe_ser} AS series_value, {agg_expr} "
-            f"FROM {safe_schema}.{safe_table} {where_sql} "
-            f"GROUP BY {dim_expr}, {safe_ser} LIMIT 5000"
+            f"SELECT {dim_expr} AS dimension_value, {series_entry['sql']} AS series_value, {agg_expr} "
+            f"{from_sql} {where_sql} "
+            f"GROUP BY {dim_expr}, {series_entry['sql']} LIMIT 5000"
         ).strip()
     else:
-        extra_select_parts = [
-            f'{em.aggregation}("{em.column}") AS metric_{idx}'
-            for idx, em in enumerate(active_extra_metrics, start=1)
-        ]
+        extra_select_parts: list[str] = []
+        for idx, (_, em_sql) in enumerate(active_extra_metrics, start=1):
+            extra_select_parts.append(f"{em_sql} AS metric_{idx}")
+        for idx, (_, cs_sql) in enumerate(active_extra_calcs, start=1):
+            extra_select_parts.append(f"{cs_sql} AS calc_{idx}")
+
         all_metric_exprs = ", ".join([agg_expr] + extra_select_parts)
 
         if dim_expr:
@@ -635,40 +834,54 @@ async def execute_dynamic_query(
                 order_sql = f"ORDER BY dimension_value {direction} NULLS LAST"
             elif config.sort_by == "metric" or not config.sort_by:
                 order_sql = f"ORDER BY metric_value {direction} NULLS LAST"
-            elif config.sort_by in col_types:
-                order_sql = f'ORDER BY "{config.sort_by}" {direction} NULLS LAST'
+            elif config.sort_by in col_registry:
+                order_sql = f"ORDER BY {col_registry[config.sort_by]['sql']} {direction} NULLS LAST"
             else:
                 raise ValueError(f"Geçersiz sıralama sütunu: {config.sort_by}")
 
         limit_sql = f"LIMIT {safe_limit}" if dim_expr else ""
         final_sql = (
-            f"{select_clause} FROM {safe_schema}.{safe_table} "
+            f"{select_clause} {from_sql} "
             f"{where_sql} {group_by_clause} {order_sql} {limit_sql}"
         ).strip()
 
-        if active_extra_metrics:
+        if active_extra_metrics or active_extra_calcs:
             series_meta = [
                 {
                     "key": "metric_value",
-                    "label": f"{config.aggregation}({config.metric_column})",
-                    "column": config.metric_column,
-                    "aggregation": config.aggregation,
+                    "label": primary_metric_label,
+                    "column": config.metric_column if primary_calc is None else None,
+                    "aggregation": config.aggregation if primary_calc is None else "CALC",
                     "is_dimension_series": False,
+                    "is_calculated": primary_calc is not None,
                 }
-            ] + [
-                {
-                    "key": f"metric_{idx}",
-                    "label": (
-                        em.label.strip()
-                        if em.label and em.label.strip()
-                        else f"{em.aggregation}({em.column})"
-                    ),
-                    "column": em.column,
-                    "aggregation": em.aggregation,
-                    "is_dimension_series": False,
-                }
-                for idx, em in enumerate(active_extra_metrics, start=1)
             ]
+            for idx, (em, _) in enumerate(active_extra_metrics, start=1):
+                series_meta.append(
+                    {
+                        "key": f"metric_{idx}",
+                        "label": (
+                            em.label.strip()
+                            if em.label and em.label.strip()
+                            else f"{em.aggregation}({_strip_column_prefix(em.column)})"
+                        ),
+                        "column": em.column,
+                        "aggregation": em.aggregation,
+                        "is_dimension_series": False,
+                        "is_calculated": False,
+                    }
+                )
+            for idx, (cs, _) in enumerate(active_extra_calcs, start=1):
+                series_meta.append(
+                    {
+                        "key": f"calc_{idx}",
+                        "label": cs.label.strip(),
+                        "column": None,
+                        "aggregation": "CALC",
+                        "is_dimension_series": False,
+                        "is_calculated": True,
+                    }
+                )
 
     prev_sql: Optional[str] = None
     prev_params: list[Any] = []
@@ -683,8 +896,8 @@ async def execute_dynamic_query(
             extra_cross_filters=cf_conditions,
         )
         if prev_filters is not None:
-            prev_where_sql, prev_params = _build_where_clause(prev_filters, col_types)
-            prev_sql = f"SELECT {agg_expr} FROM {safe_schema}.{safe_table} {prev_where_sql}".strip()
+            prev_where_sql, prev_params = _build_where_clause(prev_filters, col_registry)
+            prev_sql = f"SELECT {agg_expr} {from_sql} {prev_where_sql}".strip()
 
     prev_value: Optional[float] = None
     conn = await asyncpg.connect(dsn=target_info["dsn"], timeout=10)
@@ -706,7 +919,12 @@ async def execute_dynamic_query(
     ]
 
     if active_series_col:
-        rows, series_meta = _pivot_series_records(raw_rows, config, safe_limit)
+        rows, series_meta = _pivot_series_records(
+            raw_rows,
+            config,
+            safe_limit,
+            is_calculated_primary=primary_calc is not None,
+        )
     else:
         rows = raw_rows
 
@@ -715,10 +933,11 @@ async def execute_dynamic_query(
         "row_count": len(rows),
         "dimension_label": config.dimension_column,
         "date_granularity": active_date_granularity,
-        "metric_label": f"{config.aggregation}({config.metric_column})",
+        "metric_label": primary_metric_label,
         "series": series_meta,
         "series_column": active_series_col,
         "stacked": bool(config.stacked) if series_meta else False,
+        "joins_count": len((config.joins or [])[:MAX_JOINS]),
         "applied_cross_filters": applied_cf_meta,
         "cached": False,
         "execution_ms": round((time.perf_counter() - start_time) * 1000, 2),
@@ -780,7 +999,7 @@ async def execute_drilldown_query(
     allowed_department_ids: Optional[set[int]] = None,
     cross_filters: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Grafik dilimine tıklandığında ilgili kategoriye veya zaman dilimine ait alt satırları getirir."""
+    """Grafik dilimine tıklandığında ilgili kategoriye veya zaman dilimine ait alt satırları getirir (JOIN destekli)."""
     _ensure_datasource_access(datasource, user, allowed_department_ids)
 
     if not config.dimension_column:
@@ -788,37 +1007,20 @@ async def execute_drilldown_query(
 
     connector = get_connector(datasource)
     target_info = connector.get_query_target()
-
     discovered_tables = await connector.discover_schema()
-    target_table_meta = next(
-        (
-            t
-            for t in discovered_tables
-            if t["table_name"] == config.table_name and t["schema_name"] == config.schema_name
-        ),
-        None,
+
+    from_sql, col_registry, drilldown_columns = _build_from_and_registry(
+        config, discovered_tables, target_info
     )
-    if not target_table_meta:
-        raise ValueError(f"Tablo bulunamadı veya erişim izni yok: {config.schema_name}.{config.table_name}")
 
-    restricted_tables = target_info.get("restricted_tables")
-    restricted_tbl = target_info.get("restricted_table")
-    if restricted_tables is not None:
-        if config.table_name not in restricted_tables:
-            raise ValueError("Bu veri kaynağı yalnızca kendi tablolarını sorgulayabilir.")
-    elif restricted_tbl and config.table_name != restricted_tbl:
-        raise ValueError("Bu veri kaynağı yalnızca kendi tablosunu sorgulayabilir.")
+    dim_entry = _resolve_col(config.dimension_column, col_registry, label="boyut sütunu")
 
-    col_types: dict[str, str] = {c["name"]: c["normalized_type"] for c in target_table_meta["columns"]}
-    if config.dimension_column not in col_types:
-        raise ValueError(f"Geçersiz boyut sütunu: {config.dimension_column}")
-
-    cf_conditions, _ = _resolve_applicable_cross_filters(cross_filters, col_types)
+    cf_conditions, _ = _resolve_applicable_cross_filters(cross_filters, col_registry)
     effective_filters: list[FilterCondition] = list(config.filters) + [
-        cf for cf in cf_conditions if cf.column != config.dimension_column
+        cf for cf in cf_conditions if not _same_column_ref(cf.column, config.dimension_column)
     ]
 
-    if config.date_column and config.date_column in col_types and (global_date_from or global_date_to):
+    if config.date_column and config.date_column in col_registry and (global_date_from or global_date_to):
         if global_date_from and global_date_to:
             effective_filters.append(
                 FilterCondition(
@@ -839,7 +1041,7 @@ async def execute_drilldown_query(
 
     active_granularity = (
         config.date_granularity
-        if col_types[config.dimension_column] == "date" and config.date_granularity in ALLOWED_DATE_GRANULARITIES
+        if dim_entry["type"] == "date" and config.date_granularity in ALLOWED_DATE_GRANULARITIES
         else None
     )
 
@@ -847,7 +1049,7 @@ async def execute_drilldown_query(
     if not is_null_dim:
         bounds = (
             _resolve_date_bucket_bounds(dimension_value, active_granularity)
-            if col_types[config.dimension_column] == "date"
+            if dim_entry["type"] == "date"
             else None
         )
         if bounds is not None:
@@ -875,24 +1077,24 @@ async def execute_drilldown_query(
                 )
             )
 
-    where_sql, params = _build_where_clause(effective_filters, col_types)
+    where_sql, params = _build_where_clause(effective_filters, col_registry)
     if is_null_dim:
-        null_cond = f'"{config.dimension_column}" IS NULL'
+        null_cond = f"{dim_entry['sql']} IS NULL"
         where_sql = f"{where_sql} AND {null_cond}" if where_sql else f"WHERE {null_cond}"
 
-    safe_schema = f'"{config.schema_name}"'
-    safe_table = f'"{config.table_name}"'
-
-    if config.date_column and config.date_column in col_types:
-        order_sql = f'ORDER BY "{config.date_column}" DESC NULLS LAST'
-    elif config.metric_column in col_types:
-        order_sql = f'ORDER BY "{config.metric_column}" DESC NULLS LAST'
+    if config.date_column and config.date_column in col_registry:
+        order_sql = f"ORDER BY {col_registry[config.date_column]['sql']} DESC NULLS LAST"
+    elif config.metric_column in col_registry:
+        order_sql = f"ORDER BY {col_registry[config.metric_column]['sql']} DESC NULLS LAST"
     else:
         order_sql = ""
 
     safe_limit = max(1, min(int(limit), 5000))
-    count_sql = f"SELECT COUNT(*) AS total_count FROM {safe_schema}.{safe_table} {where_sql}".strip()
-    rows_sql = f"SELECT * FROM {safe_schema}.{safe_table} {where_sql} {order_sql} LIMIT {safe_limit}".strip()
+    select_cols_sql = ", ".join(
+        f'{dc["sql"]} AS "{dc["output_name"]}"' for dc in drilldown_columns
+    )
+    count_sql = f"SELECT COUNT(*) AS total_count {from_sql} {where_sql}".strip()
+    rows_sql = f"SELECT {select_cols_sql} {from_sql} {where_sql} {order_sql} LIMIT {safe_limit}".strip()
 
     conn = await asyncpg.connect(dsn=target_info["dsn"], timeout=10)
     try:
@@ -910,8 +1112,8 @@ async def execute_drilldown_query(
 
     return {
         "columns": [
-            {"name": c["name"], "normalized_type": c["normalized_type"]}
-            for c in target_table_meta["columns"]
+            {"name": dc["output_name"], "normalized_type": dc["normalized_type"]}
+            for dc in drilldown_columns
         ],
         "rows": rows,
         "row_count": len(rows),

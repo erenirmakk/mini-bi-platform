@@ -31,15 +31,26 @@ export function DashboardProvider({ children }) {
     refreshDashboards();
   }, [refreshDashboards]);
 
-  const createDashboard = async ({ title, description }) => {
-    const { data } = await api.post('/api/dashboards', { title, description });
+  const createDashboard = async ({ title, description, department_id = null, status = 'draft' }) => {
+    const { data } = await api.post('/api/dashboards', {
+      title,
+      description,
+      department_id,
+      status,
+    });
     await refreshDashboards();
     return data;
   };
 
   const updateDashboard = async (id, payload) => {
     const { data } = await api.put(`/api/dashboards/${id}`, payload);
-    await fetchDashboards();
+    await refreshDashboards();
+    return data;
+  };
+
+  const updateDashboardStatus = async (id, status) => {
+    const { data } = await api.patch(`/api/dashboards/${id}/status`, { status });
+    await refreshDashboards();
     return data;
   };
 
@@ -56,6 +67,7 @@ export function DashboardProvider({ children }) {
         refreshDashboards,
         createDashboard,
         updateDashboard,
+        updateDashboardStatus,
         deleteDashboard,
         createModalOpen,
         setCreateModalOpen,

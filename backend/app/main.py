@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -14,7 +15,7 @@ from app.alert_engine import evaluate_all_active_rules
 from app.config import settings
 from app.connectors import NewsWebConnector, RestApiConnector, get_connector, invalidate_datasource_cache
 from app.database import AsyncSessionLocal, Base, engine, redis_client
-from app.models import Dashboard, DashboardWidget, DataSource, Department, Report, User
+from app.models import Dashboard, DashboardWidget, DataSource, Department, IngestionRun, Report, User
 from app.routers import admin, alerts, auth, dashboards, datasources, departments, reports
 from app.security import hash_password
 
@@ -102,6 +103,28 @@ async def ensure_database_schema() -> None:
                     f"ALTER TABLE {table_name} "
                     f"ADD COLUMN IF NOT EXISTS department_id INTEGER "
                     f"REFERENCES departments(id) ON DELETE SET NULL"
+                )
+            )
+
+        # Paket 4A: Hafif Veri Kataloğu alanları
+        await conn.execute(text("ALTER TABLE data_sources ADD COLUMN IF NOT EXISTS description TEXT"))
+        await conn.execute(text("ALTER TABLE data_sources ADD COLUMN IF NOT EXISTS data_steward VARCHAR(150)"))
+
+        # Paket 4A: Taslak / Yayında / Arşiv yayın akışı alanları
+        for tbl in ("reports", "dashboards"):
+            await conn.execute(
+                text(
+                    f"ALTER TABLE {tbl} "
+                    f"ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'published'"
+                )
+            )
+            await conn.execute(
+                text(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS published_at TIMESTAMP")
+            )
+            await conn.execute(
+                text(
+                    f"UPDATE {tbl} SET published_at = created_at "
+                    f"WHERE status = 'published' AND published_at IS NULL"
                 )
             )
 
@@ -201,6 +224,8 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
         if existing_admin.scalar_one_or_none():
             return
 
+        now_ts = datetime.utcnow()
+
         admin_user = User(
             email="admin@minibi.local",
             full_name="Sistem Yöneticisi (Bilgi İşlem)",
@@ -227,6 +252,8 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
 
         sbb_ds = DataSource(
             name="SBB Kurumsal Veri Ambarı (2026)",
+            description="Bütçe harcamaları, ALO 153 talepleri, yatırım projeleri ve SAMULAŞ ulaşım istatistikleri.",
+            data_steward="Bilgi İşlem & Strateji Geliştirme Dairesi",
             source_type="postgresql",
             connection_meta={"use_internal_sample": True, "schema": "imported_data"},
             encrypted_secret=None,
@@ -236,12 +263,13 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
         db.add(sbb_ds)
         await db.flush()
 
-        # --- PANEL 1 RAPORLARI: GENEL YÖNETİM VE STRATEJİK PERFORMANS ---
         r_butce_kpi = Report(
             name="Toplam Gerçekleşen Bütçe Harcaması (TL)",
             description="2026 yılı tüm daire başkanlıkları kümülatif bütçe harcaması",
             datasource_id=sbb_ds.id,
             chart_type="kpi",
+            status="published",
+            published_at=now_ts,
             query_config={
                 "schema_name": "imported_data",
                 "table_name": "butce_harcamalari",
@@ -261,6 +289,8 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
             description="Çözüm Merkezi üzerinden kayıt altına alınan toplam başvuru adedi",
             datasource_id=sbb_ds.id,
             chart_type="kpi",
+            status="published",
+            published_at=now_ts,
             query_config={
                 "schema_name": "imported_data",
                 "table_name": "alo153_talepler",
@@ -280,6 +310,8 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
             description="Tüm daire başkanlıkları genelinde ortalama SLA çözüm hızı",
             datasource_id=sbb_ds.id,
             chart_type="kpi",
+            status="published",
+            published_at=now_ts,
             query_config={
                 "schema_name": "imported_data",
                 "table_name": "alo153_talepler",
@@ -299,6 +331,8 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
             description="Birim bazlı gerçekleşen ödenek kullanımı (TL)",
             datasource_id=sbb_ds.id,
             chart_type="bar",
+            status="published",
+            published_at=now_ts,
             query_config={
                 "schema_name": "imported_data",
                 "table_name": "butce_harcamalari",
@@ -319,6 +353,8 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
             description="2026 yılı dönem bazlı gerçekleşen harcama seyri",
             datasource_id=sbb_ds.id,
             chart_type="line",
+            status="published",
+            published_at=now_ts,
             query_config={
                 "schema_name": "imported_data",
                 "table_name": "butce_harcamalari",
@@ -339,6 +375,8 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
             description="Vatandaş başvurularının hizmet kategorilerine göre payı",
             datasource_id=sbb_ds.id,
             chart_type="pie",
+            status="published",
+            published_at=now_ts,
             query_config={
                 "schema_name": "imported_data",
                 "table_name": "alo153_talepler",
@@ -354,13 +392,13 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
             department_id=None,
             created_by=analyst_user.id,
         )
-
-        # --- PANEL 2 RAPORLARI: ALO 153 ÇÖZÜM MERKEZİ ---
         r_153_ilce = Report(
             name="İlçelere Göre ALO 153 Talep Yoğunluğu",
             description="Samsun ilçelerinden gelen toplam vatandaş başvuruları",
             datasource_id=sbb_ds.id,
             chart_type="bar",
+            status="published",
+            published_at=now_ts,
             query_config={
                 "schema_name": "imported_data",
                 "table_name": "alo153_talepler",
@@ -381,6 +419,8 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
             description="Birimlerin talep karşılama hızı karşılaştırması",
             datasource_id=sbb_ds.id,
             chart_type="bar",
+            status="published",
+            published_at=now_ts,
             query_config={
                 "schema_name": "imported_data",
                 "table_name": "alo153_talepler",
@@ -401,6 +441,8 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
             description="Çözülen, işlemdeki ve incelemedeki başvuruların oranı",
             datasource_id=sbb_ds.id,
             chart_type="pie",
+            status="published",
+            published_at=now_ts,
             query_config={
                 "schema_name": "imported_data",
                 "table_name": "alo153_talepler",
@@ -421,6 +463,8 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
             description="Talep sonrası geri bildirim anketi ortalama puanları",
             datasource_id=sbb_ds.id,
             chart_type="bar",
+            status="published",
+            published_at=now_ts,
             query_config={
                 "schema_name": "imported_data",
                 "table_name": "alo153_talepler",
@@ -436,13 +480,13 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
             department_id=None,
             created_by=analyst_user.id,
         )
-
-        # --- PANEL 3 RAPORLARI: YATIRIM PROJELERİ VE ULAŞIM (SAMULAŞ) ---
         r_yatirim_kpi = Report(
             name="Toplam Yatırım Sözleşme Bedeli (TL)",
             description="Aktif ve tamamlanan büyükşehir projelerinin toplam yatırım hacmi",
             datasource_id=sbb_ds.id,
             chart_type="kpi",
+            status="published",
+            published_at=now_ts,
             query_config={
                 "schema_name": "imported_data",
                 "table_name": "yatirim_projeleri",
@@ -462,6 +506,8 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
             description="Samsun ilçelerine tahsis edilen proje sözleşme bedelleri",
             datasource_id=sbb_ds.id,
             chart_type="bar",
+            status="published",
+            published_at=now_ts,
             query_config={
                 "schema_name": "imported_data",
                 "table_name": "yatirim_projeleri",
@@ -482,6 +528,8 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
             description="Tramvay, ekspres, ring ve ilçe otobüs hatlarının yolcu dağılımı",
             datasource_id=sbb_ds.id,
             chart_type="pie",
+            status="published",
+            published_at=now_ts,
             query_config={
                 "schema_name": "imported_data",
                 "table_name": "ulasim_istatistikleri",
@@ -502,6 +550,8 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
             description="2026 yılı tüm toplu taşıma hatları toplam biniş hareketi",
             datasource_id=sbb_ds.id,
             chart_type="line",
+            status="published",
+            published_at=now_ts,
             query_config={
                 "schema_name": "imported_data",
                 "table_name": "ulasim_istatistikleri",
@@ -528,18 +578,24 @@ async def seed_initial_data(dept_map: dict[str, int]) -> None:
         dash_genel = Dashboard(
             title="Genel Yönetim ve Stratejik Performans",
             description="Başkanlık ve Genel Sekreterlik için bütçe, harcama ve vatandaş hizmeti özeti",
+            status="published",
+            published_at=now_ts,
             department_id=None,
             created_by=admin_user.id,
         )
         dash_153 = Dashboard(
             title="ALO 153 Çözüm Merkezi İzleme Paneli",
             description="İlçe ve daire başkanlığı bazında vatandaş talepleri, SLA süreleri ve memnuniyet",
+            status="published",
+            published_at=now_ts,
             department_id=None,
             created_by=admin_user.id,
         )
         dash_yatirim = Dashboard(
             title="Yatırım Projeleri ve Toplu Taşıma (SAMULAŞ)",
             description="Fen İşleri proje ödenekleri, ilçe yatırımları ve toplu taşıma biniş istatistikleri",
+            status="published",
+            published_at=now_ts,
             department_id=None,
             created_by=admin_user.id,
         )
@@ -595,28 +651,72 @@ async def _run_due_datasource_syncs() -> None:
             if not is_due:
                 continue
 
+            existing_tbl = meta.get("target_table")
+            rules_map = meta.get("transform_rules") if isinstance(meta.get("transform_rules"), dict) else {}
+            transform_steps = rules_map.get(existing_tbl, []) if existing_tbl else []
+            active_step_count = sum(1 for s in transform_steps if isinstance(s, dict) and s.get("enabled", True))
+            started_at = datetime.utcnow()
+            t0 = time.perf_counter()
+
             try:
                 connector = get_connector(ds)
                 assert isinstance(connector, (RestApiConnector, NewsWebConnector))
-                table_name, row_count = await connector.sync_to_staging(
-                    existing_table=meta.get("target_table")
+                table_name, raw_count, row_count = await connector.sync_to_staging(
+                    existing_table=existing_tbl,
+                    transform_steps=transform_steps,
                 )
+                finished_at = datetime.utcnow()
+                duration_ms = int((time.perf_counter() - t0) * 1000)
+
                 updated_meta = dict(meta)
                 updated_meta["target_table"] = table_name
+                updated_meta["raw_row_count"] = raw_count
                 updated_meta["row_count"] = row_count
-                updated_meta["last_synced_at"] = now.strftime("%Y-%m-%d %H:%M")
+                updated_meta["last_synced_at"] = finished_at.strftime("%Y-%m-%d %H:%M")
                 updated_meta["last_sync_status"] = "ok"
                 updated_meta["last_sync_error"] = None
                 ds.connection_meta = updated_meta
+
+                db.add(
+                    IngestionRun(
+                        datasource_id=ds.id,
+                        trigger_type="scheduled_sync",
+                        status="success",
+                        target_table=table_name,
+                        raw_row_count=raw_count,
+                        loaded_row_count=row_count,
+                        applied_steps_count=active_step_count,
+                        duration_ms=duration_ms,
+                        triggered_by=None,
+                        started_at=started_at,
+                        finished_at=finished_at,
+                    )
+                )
                 await db.commit()
                 await invalidate_datasource_cache(ds.id)
                 logger.info("Otomatik senkronizasyon tamamlandı: ds_id=%s (%s kayıt)", ds.id, row_count)
             except Exception as exc:
+                finished_at = datetime.utcnow()
+                duration_ms = int((time.perf_counter() - t0) * 1000)
                 err_meta = dict(meta)
-                err_meta["last_synced_at"] = now.strftime("%Y-%m-%d %H:%M")
+                err_meta["last_synced_at"] = finished_at.strftime("%Y-%m-%d %H:%M")
                 err_meta["last_sync_status"] = "error"
                 err_meta["last_sync_error"] = str(exc)
                 ds.connection_meta = err_meta
+                db.add(
+                    IngestionRun(
+                        datasource_id=ds.id,
+                        trigger_type="scheduled_sync",
+                        status="failed",
+                        target_table=existing_tbl,
+                        applied_steps_count=active_step_count,
+                        duration_ms=duration_ms,
+                        error_message=str(exc),
+                        triggered_by=None,
+                        started_at=started_at,
+                        finished_at=finished_at,
+                    )
+                )
                 await db.commit()
                 logger.warning("Otomatik senkronizasyon hatası: ds_id=%s -> %s", ds.id, exc)
 
@@ -632,7 +732,6 @@ async def _acquire_scheduler_lock() -> bool:
         )
         return bool(acquired)
     except Exception:
-        # Redis geçici olarak erişilemezse tekil ortamda çalışmayı sürdür
         return True
 
 

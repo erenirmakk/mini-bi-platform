@@ -23,6 +23,7 @@ from app.config import settings
 from app.database import redis_client
 from app.models import DataSource
 from app.security import decrypt_secret
+from app.transforms import apply_transform_steps
 
 # Sync engine yalnızca pandas.to_sql ile imported_data şemasına yazma işlemleri için kullanılır
 sync_url = settings.SYNC_DATABASE_URL.replace("postgresql+psycopg://", "postgresql+psycopg2://")
@@ -66,6 +67,11 @@ def sanitize_identifier(raw: str, prefix: str = "col") -> str:
     if not cleaned or not cleaned[0].isalpha():
         cleaned = f"{prefix}_{cleaned}"
     return cleaned[:60]
+
+
+def _raw_table_name(safe_tbl: str) -> str:
+    """Hedef staging tablosunun dokunulmamış ham veri tablosu adını üretir (<= 63 byte)."""
+    return f"{safe_tbl[:58]}__raw"
 
 
 def normalize_pg_type(pg_data_type: str) -> str:
@@ -167,7 +173,6 @@ async def _validate_external_pg_host(host: str, port: int) -> None:
     if host_lower in BLOCKED_INTERNAL_HOSTS or host_lower.endswith(".localhost"):
         raise ValueError(f"Güvenlik politikası gereği dahili servis adresine bağlanılamaz: {host}")
 
-    # Kurumsal iç ağlardaki (RFC1918) belediye veritabanlarına izin verilir; loopback/link-local/metadata engellenir
     ips = await _resolve_host_ips(host_lower, port)
     for ip_str in ips:
         if _is_ip_blocked(ip_str, allow_private_rfc1918=True):
@@ -183,11 +188,7 @@ async def _safe_http_get(
     timeout: float = 15.0,
     max_redirects: int = MAX_HTTP_REDIRECTS,
 ) -> tuple[int, dict[str, str], bytes, str]:
-    """
-    SSRF korumalı HTTP GET istemcisi:
-    - İlk URL'yi ve her yönlendirme (3xx) hedefini DNS/IP düzeyinde tekrar doğrular.
-    - Yanıt boyutunu akış halinde sınırlar (bellek taşmasını önler).
-    """
+    """SSRF korumalı HTTP GET istemcisi."""
     current_url = url
     for _ in range(max_redirects + 1):
         current_url = await validate_external_url(current_url)
@@ -243,7 +244,6 @@ async def invalidate_datasource_cache(datasource_id: int) -> None:
         if keys:
             await redis_client.delete(*keys)
     except Exception:
-        # Önbellek sunucusu geçici olarak erişilemezse ana işlem kesintiye uğratılmaz
         pass
 
 
@@ -257,17 +257,14 @@ class BaseConnector(ABC):
 
     @abstractmethod
     async def test_connection(self) -> tuple[bool, str]:
-        """Bağlantının erişilebilir olduğunu doğrular."""
         ...
 
     @abstractmethod
     async def discover_schema(self) -> list[dict[str, Any]]:
-        """Tabloları, sütunları ve normalize veri tiplerini otomatik keşfeder."""
         ...
 
     @abstractmethod
     def get_query_target(self) -> dict[str, Any]:
-        """Dinamik sorgu motorunun kullanacağı bağlantı URL'si ve izinli şema bilgisini döner."""
         ...
 
 
@@ -489,13 +486,44 @@ def _clean_dataframe_columns(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _table_exists_sync(conn, safe_tbl: str) -> bool:
+    row = conn.execute(
+        text(
+            """
+            SELECT 1
+            FROM information_schema.tables
+            WHERE table_schema = 'imported_data' AND table_name = :tbl
+            """
+        ),
+        {"tbl": safe_tbl},
+    ).first()
+    return row is not None
+
+
+def _ensure_raw_table_sync(conn, safe_tbl: str) -> str:
+    """Ham veri tablosu (__raw) yoksa mevcut tablodan ilk kopyayı oluşturur."""
+    raw_tbl = _raw_table_name(safe_tbl)
+    if not _table_exists_sync(conn, raw_tbl):
+        if not _table_exists_sync(conn, safe_tbl):
+            raise ValueError("Kaynak veri tablosu veritabanında bulunamadı.")
+        conn.execute(
+            text(f'CREATE TABLE imported_data."{raw_tbl}" AS SELECT * FROM imported_data."{safe_tbl}"')
+        )
+    return raw_tbl
+
+
 def _write_dataframe_to_staging(
     df: pd.DataFrame,
     table_name: str,
     mode: str = "replace",
     enforce_existing_schema: bool = False,
-) -> int:
-    """DataFrame sütunlarını temizler ve imported_data şemasına yazar (replace veya append)."""
+    transform_steps: Optional[list[dict[str, Any]]] = None,
+) -> tuple[int, int]:
+    """
+    Ham veriyi imported_data.<tbl>__raw tablosunda korur, varsa Power Query
+    dönüşüm adımlarını uygular ve sonucu imported_data.<tbl> tablosuna yazar.
+    Dönüş: (ham_satir_sayisi, yuklenen_satir_sayisi)
+    """
     if df.empty:
         raise ValueError("Aktarılacak veri seti boş.")
     if len(df) > MAX_INGEST_ROWS:
@@ -505,11 +533,18 @@ def _write_dataframe_to_staging(
     if mode not in ("replace", "append"):
         raise ValueError("Geçersiz yazma modu ('replace' veya 'append').")
 
-    df = _clean_dataframe_columns(df)
+    df = _clean_dataframe_columns(df.copy())
     safe_tbl = sanitize_identifier(table_name, "tbl")
+    raw_tbl = _raw_table_name(safe_tbl)
 
     with sync_engine.begin() as conn:
-        existing_cols_rows = conn.execute(
+        # Legacy kaynaklarda __raw yoksa mevcut tablodan şema referansı için oluştur
+        if not _table_exists_sync(conn, raw_tbl) and _table_exists_sync(conn, safe_tbl):
+            conn.execute(
+                text(f'CREATE TABLE imported_data."{raw_tbl}" AS SELECT * FROM imported_data."{safe_tbl}"')
+            )
+
+        existing_raw_cols_rows = conn.execute(
             text(
                 """
                 SELECT column_name
@@ -518,25 +553,25 @@ def _write_dataframe_to_staging(
                 ORDER BY ordinal_position
                 """
             ),
-            {"tbl": safe_tbl},
+            {"tbl": raw_tbl},
         ).fetchall()
 
-        if existing_cols_rows and (mode == "append" or enforce_existing_schema):
-            existing_cols = [r[0] for r in existing_cols_rows]
+        if existing_raw_cols_rows and (mode == "append" or enforce_existing_schema):
+            existing_cols = [r[0] for r in existing_raw_cols_rows]
             missing_cols = [c for c in existing_cols if c not in df.columns]
             if missing_cols:
                 raise ValueError(
-                    "Yüklenen dosya mevcut tablo yapısıyla uyuşmuyor. "
+                    "Yüklenen dosya mevcut ham tablo yapısıyla uyuşmuyor. "
                     f"Eksik sütunlar: {', '.join(missing_cols)}"
                 )
 
             aligned_df = df[existing_cols].copy()
 
             if mode == "replace":
-                conn.execute(text(f'TRUNCATE TABLE imported_data."{safe_tbl}"'))
+                conn.execute(text(f'TRUNCATE TABLE imported_data."{raw_tbl}"'))
 
             aligned_df.to_sql(
-                name=safe_tbl,
+                name=raw_tbl,
                 con=conn,
                 schema="imported_data",
                 if_exists="append",
@@ -544,12 +579,37 @@ def _write_dataframe_to_staging(
                 method="multi",
                 chunksize=1000,
             )
-            total = conn.execute(
-                text(f'SELECT COUNT(*) FROM imported_data."{safe_tbl}"')
-            ).scalar_one()
-            return int(total)
 
-        df.to_sql(
+            # Dönüşüm adımlarını tüm güncel ham tablo üzerinde çalıştır
+            full_raw_df = pd.read_sql_query(
+                text(f'SELECT * FROM imported_data."{raw_tbl}"'),
+                con=conn,
+            )
+        else:
+            df.to_sql(
+                name=raw_tbl,
+                con=conn,
+                schema="imported_data",
+                if_exists="replace",
+                index=False,
+                method="multi",
+                chunksize=1000,
+            )
+            full_raw_df = df
+
+        raw_total = int(len(full_raw_df))
+        if raw_total > MAX_INGEST_ROWS:
+            raise ValueError(
+                f"Toplam ham satır sayısı ({raw_total:,}) maksimum sınırı ({MAX_INGEST_ROWS:,}) aşıyor."
+            )
+
+        active_steps = [s for s in (transform_steps or []) if s.get("enabled", True)]
+        if active_steps:
+            processed_df, _ = apply_transform_steps(full_raw_df, transform_steps)
+        else:
+            processed_df = full_raw_df
+
+        processed_df.to_sql(
             name=safe_tbl,
             con=conn,
             schema="imported_data",
@@ -558,7 +618,98 @@ def _write_dataframe_to_staging(
             method="multi",
             chunksize=1000,
         )
-        return len(df)
+        return raw_total, int(len(processed_df))
+
+
+async def preview_staging_transforms(
+    table_name: str,
+    steps: list[dict[str, Any]],
+    limit: int = 100,
+) -> dict[str, Any]:
+    """Ham tablo (__raw) üzerinde canlı tabloyu bozmadan dönüşüm adımlarını önizler."""
+    safe_tbl = sanitize_identifier(table_name, "tbl")
+
+    def _run_preview() -> dict[str, Any]:
+        with sync_engine.begin() as conn:
+            raw_tbl = _ensure_raw_table_sync(conn, safe_tbl)
+            raw_total = int(
+                conn.execute(text(f'SELECT COUNT(*) FROM imported_data."{raw_tbl}"')).scalar_one()
+            )
+            sample_df = pd.read_sql_query(
+                text(f'SELECT * FROM imported_data."{raw_tbl}" LIMIT :lim'),
+                con=conn,
+                params={"lim": limit},
+            )
+
+        out_df, step_results = apply_transform_steps(sample_df, steps)
+        cols = []
+        for col_name, dtype in out_df.dtypes.items():
+            dt_str = str(dtype).lower()
+            if any(k in dt_str for k in ("int", "float", "decimal")):
+                ntype = "number"
+            elif "datetime" in dt_str or "date" in dt_str:
+                ntype = "date"
+            elif "bool" in dt_str:
+                ntype = "boolean"
+            else:
+                ntype = "text"
+            cols.append({
+                "name": str(col_name),
+                "raw_type": str(dtype),
+                "normalized_type": ntype,
+            })
+
+        records = []
+        for _, row in out_df.head(limit).iterrows():
+            rec: dict[str, Any] = {}
+            for col_name in out_df.columns:
+                val = row[col_name]
+                if val is None or (isinstance(val, float) and pd.isna(val)) or pd.isna(val):
+                    rec[str(col_name)] = None
+                else:
+                    rec[str(col_name)] = _serialize_cell(val)
+            records.append(rec)
+
+        return {
+            "columns": cols,
+            "rows": records,
+            "raw_total_count": raw_total,
+            "preview_in_count": int(len(sample_df)),
+            "preview_out_count": int(len(out_df)),
+            "step_results": step_results,
+        }
+
+    return await asyncio.to_thread(_run_preview)
+
+
+async def rerun_staging_transforms(
+    table_name: str,
+    steps: list[dict[str, Any]],
+) -> tuple[int, int, list[dict[str, Any]]]:
+    """Kayıtlı ham tablodan (__raw) tüm dönüşüm adımlarını yeniden çalıştırıp hedef tabloyu günceller."""
+    safe_tbl = sanitize_identifier(table_name, "tbl")
+
+    def _apply_full() -> tuple[int, int, list[dict[str, Any]]]:
+        with sync_engine.begin() as conn:
+            raw_tbl = _ensure_raw_table_sync(conn, safe_tbl)
+            full_raw_df = pd.read_sql_query(
+                text(f'SELECT * FROM imported_data."{raw_tbl}"'),
+                con=conn,
+            )
+            raw_count = int(len(full_raw_df))
+            processed_df, step_results = apply_transform_steps(full_raw_df, steps)
+            processed_df.to_sql(
+                name=safe_tbl,
+                con=conn,
+                schema="imported_data",
+                if_exists="replace",
+                index=False,
+                method="multi",
+                chunksize=1000,
+            )
+            return raw_count, int(len(processed_df)), step_results
+
+    return await asyncio.to_thread(_apply_full)
 
 
 class FileConnector(StagingTableConnector):
@@ -662,11 +813,12 @@ class FileConnector(StagingTableConnector):
             if lower_name.endswith(".csv"):
                 df = pd.read_csv(io.BytesIO(file_bytes))
                 table_name = f"file_{base_part}_{uuid.uuid4().hex[:6]}"
-                row_count = _write_dataframe_to_staging(df, table_name, mode="replace")
+                raw_count, row_count = _write_dataframe_to_staging(df, table_name, mode="replace")
                 return [
                     {
                         "sheet_name": filename.rsplit(".", 1)[0],
                         "table_name": table_name,
+                        "raw_row_count": raw_count,
                         "row_count": row_count,
                     }
                 ]
@@ -689,12 +841,13 @@ class FileConnector(StagingTableConnector):
                             continue
                         sheet_part = sanitize_identifier(sname, "sheet")[:18]
                         table_name = f"file_{base_part}_{sheet_part}_{uuid.uuid4().hex[:6]}"
-                        row_count = _write_dataframe_to_staging(df_sheet, table_name, mode="replace")
+                        raw_count, row_count = _write_dataframe_to_staging(df_sheet, table_name, mode="replace")
                         created_tables.append(table_name)
                         imported.append(
                             {
                                 "sheet_name": str(sname),
                                 "table_name": table_name,
+                                "raw_row_count": raw_count,
                                 "row_count": row_count,
                             }
                         )
@@ -718,11 +871,12 @@ class FileConnector(StagingTableConnector):
         existing_table: Optional[str] = None,
         mode: str = "replace",
         sheet_name: Optional[str] = None,
-    ) -> tuple[str, int]:
+        transform_steps: Optional[list[dict[str, Any]]] = None,
+    ) -> tuple[str, int, int]:
         FileConnector.validate_file_bytes(file_bytes)
         lower_name = filename.lower()
 
-        def _parse_and_load() -> tuple[str, int]:
+        def _parse_and_load() -> tuple[str, int, int]:
             if lower_name.endswith(".csv"):
                 df = pd.read_csv(io.BytesIO(file_bytes))
             elif lower_name.endswith((".xlsx", ".xls")):
@@ -746,18 +900,19 @@ class FileConnector(StagingTableConnector):
                 else:
                     table_name = f"file_{base_part}_{uuid.uuid4().hex[:6]}"
 
-            row_count = _write_dataframe_to_staging(
+            raw_count, row_count = _write_dataframe_to_staging(
                 df,
                 table_name,
                 mode=mode,
                 enforce_existing_schema=bool(existing_table),
+                transform_steps=transform_steps,
             )
-            return table_name, row_count
+            return table_name, raw_count, row_count
 
         return await asyncio.to_thread(_parse_and_load)
 
 
-# --- Staging Tablo Satır Düzenleme Yardımcıları ---
+# --- Staging Tablo Satır Okuma ve Düzenleme Yardımcıları ---
 
 def _get_staging_columns_sync(conn, safe_tbl: str) -> list[dict[str, str]]:
     rows = conn.execute(
@@ -832,6 +987,8 @@ def _serialize_cell(val: Any) -> Any:
         return val.strftime("%Y-%m-%d %H:%M:%S") if (val.hour or val.minute) else val.strftime("%Y-%m-%d")
     if hasattr(val, "isoformat"):
         return val.isoformat()
+    if hasattr(val, "item"):
+        return val.item()
     return val
 
 
@@ -1013,17 +1170,26 @@ class RestApiConnector(StagingTableConnector):
         except Exception as exc:
             return False, f"REST API hatası: {exc}"
 
-    async def sync_to_staging(self, existing_table: Optional[str] = None) -> tuple[str, int]:
+    async def sync_to_staging(
+        self,
+        existing_table: Optional[str] = None,
+        transform_steps: Optional[list[dict[str, Any]]] = None,
+    ) -> tuple[str, int, int]:
         records = await self._fetch_records(timeout=15.0)
 
-        def _normalize_and_store() -> tuple[str, int]:
+        def _normalize_and_store() -> tuple[str, int, int]:
             df = pd.json_normalize(records, sep="_")
             for col in df.columns:
                 if df[col].apply(lambda v: isinstance(v, (list, dict))).any():
                     df[col] = df[col].astype(str)
             table_name = existing_table or f"api_{uuid.uuid4().hex[:8]}"
-            row_count = _write_dataframe_to_staging(df, table_name, mode="replace")
-            return table_name, row_count
+            raw_count, row_count = _write_dataframe_to_staging(
+                df,
+                table_name,
+                mode="replace",
+                transform_steps=transform_steps,
+            )
+            return table_name, raw_count, row_count
 
         return await asyncio.to_thread(_normalize_and_store)
 
@@ -1442,18 +1608,27 @@ class NewsWebConnector(StagingTableConnector):
         except Exception as exc:
             return False, f"Haber/Web kaynağı hatası: {exc}"
 
-    async def sync_to_staging(self, existing_table: Optional[str] = None) -> tuple[str, int]:
+    async def sync_to_staging(
+        self,
+        existing_table: Optional[str] = None,
+        transform_steps: Optional[list[dict[str, Any]]] = None,
+    ) -> tuple[str, int, int]:
         filtered, total_scanned, _, _ = await self._collect_and_filter()
         if not filtered:
             raise ValueError(
                 f"Belirtilen anahtar kelimelerle eşleşen haber bulunamadı (taranan: {total_scanned} haber)."
             )
 
-        def _store() -> tuple[str, int]:
+        def _store() -> tuple[str, int, int]:
             df = pd.DataFrame(filtered)
             table_name = existing_table or f"news_{uuid.uuid4().hex[:8]}"
-            row_count = _write_dataframe_to_staging(df, table_name, mode="replace")
-            return table_name, row_count
+            raw_count, row_count = _write_dataframe_to_staging(
+                df,
+                table_name,
+                mode="replace",
+                transform_steps=transform_steps,
+            )
+            return table_name, raw_count, row_count
 
         return await asyncio.to_thread(_store)
 
@@ -1480,16 +1655,18 @@ def get_connector(datasource: DataSource) -> BaseConnector:
 
 
 def drop_staging_table(table_name: Optional[str]) -> None:
-    """imported_data şemasındaki tek bir geçici/staging tabloyu güvenli biçimde siler."""
+    """imported_data şemasındaki staging ve ham (__raw) tablolarını güvenli biçimde siler."""
     if not table_name:
         return
     safe_tbl = sanitize_identifier(table_name, "tbl")
+    raw_tbl = _raw_table_name(safe_tbl)
     with sync_engine.begin() as conn:
         conn.execute(text(f'DROP TABLE IF EXISTS imported_data."{safe_tbl}"'))
+        conn.execute(text(f'DROP TABLE IF EXISTS imported_data."{raw_tbl}"'))
 
 
 def drop_staging_tables(connection_meta: Optional[dict[str, Any]]) -> None:
-    """Bir veri kaynağına bağlı tüm staging tablolarını (tekli veya çoklu Excel sayfaları) temizler."""
+    """Bir veri kaynağına bağlı tüm staging ve ham tabloları (tekli veya çoklu Excel sayfaları) temizler."""
     if not connection_meta:
         return
     tables: list[str] = []

@@ -167,9 +167,47 @@ const CHOROPLETH_SCALE = [
   { fill: '#0B2E59', text: '#FFFFFF' },
 ];
 
+const DISTRICT_ALIASES = {
+  '19mayis': 'ondokuzmayis',
+  '19mayisilcesi': 'ondokuzmayis',
+  'ondokuzmayisilcesi': 'ondokuzmayis',
+  'ondokuzmayis': 'ondokuzmayis',
+  'salipazari': 'salipazari',
+  'salipazariilcesi': 'salipazari',
+  'tekkekoy': 'tekkekoy',
+  'tekkekoyilcesi': 'tekkekoy',
+  'vezirkopru': 'vezirkopru',
+  'vezirkopruilcesi': 'vezirkopru',
+  'asarcik': 'asarcik',
+  'asarcikilcesi': 'asarcik',
+  'ayvacik': 'ayvacik',
+  'ayvacikilcesi': 'ayvacik',
+  'alacam': 'alacam',
+  'alacamilcesi': 'alacam',
+  'ilkadim': 'ilkadim',
+  'ilkadimilcesi': 'ilkadim',
+  'carsamba': 'carsamba',
+  'carsambailcesi': 'carsamba',
+};
+
+const DIRECT_DISTRICT_BY_NORM = Object.fromEntries(
+  SAMSUN_DISTRICTS.map((d) => [
+    d.name
+      .toLocaleLowerCase('tr-TR')
+      .replace(/ğ/g, 'g')
+      .replace(/ü/g, 'u')
+      .replace(/ş/g, 's')
+      .replace(/ı/g, 'i')
+      .replace(/ö/g, 'o')
+      .replace(/ç/g, 'c')
+      .replace(/[^a-z0-9]/g, ''),
+    d.id,
+  ])
+);
+
 function normalizeDistrictKey(raw) {
   if (raw === null || raw === undefined) return '';
-  let cleaned = String(raw)
+  const cleaned = String(raw)
     .toLocaleLowerCase('tr-TR')
     .replace(/\b(ilçesi|ilcesi|belediyesi|merkez)\b/g, '')
     .replace(/ğ/g, 'g')
@@ -180,7 +218,8 @@ function normalizeDistrictKey(raw) {
     .replace(/ç/g, 'c')
     .replace(/[^a-z0-9]/g, '');
 
-  if (cleaned === '19mayis' || cleaned === 'ondokuzmayis') return 'ondokuzmayis';
+  if (DISTRICT_ALIASES[cleaned]) return DISTRICT_ALIASES[cleaned];
+  if (DIRECT_DISTRICT_BY_NORM[cleaned]) return DIRECT_DISTRICT_BY_NORM[cleaned];
   return cleaned;
 }
 
@@ -199,6 +238,8 @@ export default function SamsunDistrictMap({
   rawMetricLabel = '',
   isInteractive = false,
   onDistrictClick = null,
+  activeDistrict = null,
+  interactionHint = '',
 }) {
   const [hoveredId, setHoveredId] = useState(null);
 
@@ -288,10 +329,17 @@ export default function SamsunDistrictMap({
     return { ...CHOROPLETH_SCALE[idx], hasData: true };
   };
 
-  const activeDistrict = hoveredId
-    ? SAMSUN_DISTRICTS.find((d) => d.id === hoveredId)
+  const selectedDistrictId = useMemo(() => {
+    if (!activeDistrict) return null;
+    const key = normalizeDistrictKey(activeDistrict);
+    return CANONICAL_BY_KEY[key] || null;
+  }, [activeDistrict]);
+
+  const highlightedId = hoveredId || selectedDistrictId;
+  const highlightedDistrict = highlightedId
+    ? SAMSUN_DISTRICTS.find((d) => d.id === highlightedId)
     : rankedDistricts[0] || null;
-  const activeEntry = activeDistrict ? districtDataMap[activeDistrict.id] : null;
+  const activeEntry = highlightedDistrict ? districtDataMap[highlightedDistrict.id] : null;
 
   return (
     <div className="space-y-3">
@@ -301,16 +349,24 @@ export default function SamsunDistrictMap({
           <div className="w-7 h-7 rounded-lg bg-[#0B2E59] text-white flex items-center justify-center shrink-0">
             <MapPin size={14} className="text-[#FFB380]" />
           </div>
-          {activeDistrict ? (
+          {highlightedDistrict ? (
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="font-extrabold text-sm text-[#0B2E59]">
-                  {activeDistrict.name}
+                  {highlightedDistrict.name}
                 </span>
-                {!hoveredId && rankedDistricts.length > 0 && (
-                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-orange-50 text-[#C2410C] border border-orange-200">
-                    En Yüksek İlçe
+                {selectedDistrictId && (!hoveredId || hoveredId === selectedDistrictId) ? (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-orange-100 text-[#C2410C] border border-orange-300">
+                    Seçili Filtre
                   </span>
+                ) : (
+                  !hoveredId &&
+                  !selectedDistrictId &&
+                  rankedDistricts.length > 0 && (
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-orange-50 text-[#C2410C] border border-orange-200">
+                      En Yüksek İlçe
+                    </span>
+                  )
                 )}
               </div>
               <div className="text-xs text-slate-600">
@@ -375,6 +431,8 @@ export default function SamsunDistrictMap({
             {SAMSUN_DISTRICTS.map((district) => {
               const style = getColorStyle(district.id);
               const isHovered = hoveredId === district.id;
+              const isSelected = selectedDistrictId === district.id;
+              const isEmphasized = isHovered || isSelected;
               const entry = districtDataMap[district.id];
               const clickable = Boolean(isInteractive && entry && onDistrictClick);
 
@@ -392,11 +450,11 @@ export default function SamsunDistrictMap({
                 >
                   <path
                     d={district.path}
-                    fill={isHovered ? '#F37021' : style.fill}
-                    stroke={isHovered ? '#0B2E59' : '#FFFFFF'}
-                    strokeWidth={isHovered ? 2.4 : 1.6}
+                    fill={isEmphasized ? '#F37021' : style.fill}
+                    stroke={isEmphasized ? '#0B2E59' : '#FFFFFF'}
+                    strokeWidth={isEmphasized ? 2.4 : 1.6}
                     strokeLinejoin="round"
-                    filter={isHovered ? 'url(#sbbDistrictShadow)' : undefined}
+                    filter={isEmphasized ? 'url(#sbbDistrictShadow)' : undefined}
                     className="transition-colors duration-150"
                   />
                   <text
@@ -404,7 +462,7 @@ export default function SamsunDistrictMap({
                     y={district.labelY}
                     textAnchor="middle"
                     dominantBaseline="middle"
-                    fill={isHovered ? '#FFFFFF' : style.text}
+                    fill={isEmphasized ? '#FFFFFF' : style.text}
                     fontSize={district.compact ? '9.5' : '11.5'}
                     fontWeight="700"
                     className="pointer-events-none"
@@ -417,7 +475,7 @@ export default function SamsunDistrictMap({
                       y={district.labelY + 13}
                       textAnchor="middle"
                       dominantBaseline="middle"
-                      fill={isHovered ? '#FFF7ED' : style.text}
+                      fill={isEmphasized ? '#FFF7ED' : style.text}
                       fillOpacity={0.9}
                       fontSize="9.5"
                       fontWeight="600"
@@ -473,7 +531,7 @@ export default function SamsunDistrictMap({
               <div className="space-y-2">
                 {rankedDistricts.slice(0, 6).map((item, idx) => {
                   const pctBar = maxVal > 0 ? Math.max(6, (item.value / maxVal) * 100) : 0;
-                  const isActive = hoveredId === item.id;
+                  const isActive = hoveredId === item.id || selectedDistrictId === item.id;
                   return (
                     <div
                       key={item.id}
@@ -527,7 +585,7 @@ export default function SamsunDistrictMap({
       {isInteractive && (
         <div className="flex items-center justify-end gap-1 text-[10px] text-slate-400">
           <MousePointerClick size={11} className="text-[#F37021]" />
-          <span>İlçeye ait alt kayıtları incelemek için harita üzerinde ilçeye tıklayın</span>
+          <span>{interactionHint || 'İlçeye ait alt kayıtları incelemek için harita üzerinde ilçeye tıklayın'}</span>
         </div>
       )}
     </div>
