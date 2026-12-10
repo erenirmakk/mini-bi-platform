@@ -1,26 +1,34 @@
 import asyncio
 import logging
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from fastapi import FastAPI
+
+from cryptography.fernet import Fernet
+from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import select, text
 
+from app.alert_engine import evaluate_all_active_rules
 from app.config import settings
 from app.connectors import NewsWebConnector, RestApiConnector, get_connector, invalidate_datasource_cache
-from app.database import AsyncSessionLocal, Base, engine
+from app.database import AsyncSessionLocal, Base, engine, redis_client
 from app.models import Dashboard, DashboardWidget, DataSource, Department, Report, User
 from app.routers import admin, alerts, auth, dashboards, datasources, departments, reports
 from app.security import hash_password
-from app.alert_engine import evaluate_all_active_rules
 
 logger = logging.getLogger("vars.scheduler")
 
-INSECURE_DEFAULT_SECRETS = {
+INSECURE_DEFAULT_SECRETS = frozenset({
     "super-secret-jwt-key-change-in-production",
     "changeme",
     "secret",
-}
+})
+INSECURE_DEFAULT_FERNET_KEYS = frozenset({
+    "ZmVybmV0X2tleV9mb3JfbWluaV9iaV9wcm9qZWN0XzE=",
+})
+INSECURE_DEFAULT_DB_PASSWORDS = ("bi_admin_password", "readonly_pass")
 
 SBB_DEFAULT_DEPARTMENTS = [
     {"code": "SBB-GS", "name": "Genel Sekreterlik"},
@@ -44,18 +52,49 @@ SBB_DEFAULT_DEPARTMENTS = [
 
 
 def _validate_runtime_security() -> None:
-    """Üretim ortamında zayıf veya varsayılan JWT anahtarıyla başlamayı engeller."""
-    if settings.APP_ENV.lower() == "production":
-        if settings.SECRET_KEY in INSECURE_DEFAULT_SECRETS or len(settings.SECRET_KEY) < 32:
+    """Fernet anahtar formatını tüm ortamlarda, güvenlik politikalarını üretimde zorunlu doğrular."""
+    try:
+        Fernet(settings.FERNET_KEY.encode())
+    except Exception as exc:
+        raise RuntimeError(
+            "YAPILANDIRMA HATASI: FERNET_KEY geçerli bir url-safe base64 32-byte Fernet anahtarı olmalıdır."
+        ) from exc
+
+    if settings.APP_ENV.lower() != "production":
+        return
+
+    if settings.SECRET_KEY in INSECURE_DEFAULT_SECRETS or len(settings.SECRET_KEY) < 32:
+        raise RuntimeError(
+            "GÜVENLİK HATASI: Üretim ortamında güçlü ve en az 32 karakterlik bir SECRET_KEY tanımlanmalıdır."
+        )
+
+    if settings.FERNET_KEY in INSECURE_DEFAULT_FERNET_KEYS:
+        raise RuntimeError(
+            "GÜVENLİK HATASI: Üretim ortamında varsayılan geliştirme FERNET_KEY değeri kullanılamaz."
+        )
+
+    db_urls = (settings.DATABASE_URL, settings.READONLY_DATABASE_URL, settings.SYNC_DATABASE_URL)
+    for bad_pw in INSECURE_DEFAULT_DB_PASSWORDS:
+        if any(bad_pw in url for url in db_urls):
             raise RuntimeError(
-                "GÜVENLİK HATASI: Üretim ortamında güçlü ve en az 32 karakterlik bir SECRET_KEY tanımlanmalıdır."
+                "GÜVENLİK HATASI: Üretim veritabanı bağlantılarında varsayılan geliştirme parolaları kullanılamaz."
             )
+
+    origins = [o.strip() for o in settings.CORS_ORIGINS.split(",") if o.strip()]
+    if not origins or "*" in origins:
+        raise RuntimeError(
+            "GÜVENLİK HATASI: Üretimde CORS_ORIGINS boş olamaz ve '*' (wildcard) içeremez."
+        )
+
+    if settings.ENABLE_DEMO_SEED:
+        logger.warning("Üretim ortamında ENABLE_DEMO_SEED=true ayarlı olsa da demo veriler yüklenmeyecektir.")
 
 
 async def ensure_database_schema() -> None:
-    """Eksik tabloları oluşturur ve mevcut kurulumlara birim kapsamı (department_id) sütunlarını güvenle ekler."""
+    """Eksik tabloları oluşturur, şema yükseltmelerini ve RESTRICT kısıtını idempotent uygular."""
     async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+        if settings.AUTO_CREATE_SCHEMA:
+            await conn.run_sync(Base.metadata.create_all)
 
         for table_name in ("users", "data_sources", "reports", "dashboards"):
             await conn.execute(
@@ -65,6 +104,34 @@ async def ensure_database_schema() -> None:
                     f"REFERENCES departments(id) ON DELETE SET NULL"
                 )
             )
+
+        # Mevcut veritabanlarında reports.datasource_id üzerinde eski CASCADE kısıtı kaldıysa RESTRICT'e çevir
+        await conn.execute(
+            text(
+                """
+                DO $$
+                DECLARE
+                    fk_name TEXT;
+                BEGIN
+                    SELECT conname INTO fk_name
+                    FROM pg_constraint
+                    WHERE conrelid = 'reports'::regclass
+                      AND confrelid = 'data_sources'::regclass
+                      AND contype = 'f'
+                      AND confdeltype = 'c'
+                    LIMIT 1;
+
+                    IF fk_name IS NOT NULL THEN
+                        EXECUTE format('ALTER TABLE reports DROP CONSTRAINT %I', fk_name);
+                        ALTER TABLE reports
+                            ADD CONSTRAINT reports_datasource_id_fkey
+                            FOREIGN KEY (datasource_id) REFERENCES data_sources(id) ON DELETE RESTRICT;
+                    END IF;
+                END
+                $$;
+                """
+            )
+        )
 
         await conn.execute(text("CREATE SCHEMA IF NOT EXISTS imported_data"))
         await conn.execute(
@@ -104,12 +171,15 @@ async def seed_sbb_departments() -> dict[str, int]:
 
 async def bootstrap_initial_admin() -> None:
     """Üretim ortamında veritabanı boşsa .env üzerinden tanımlanan ilk yöneticiyi oluşturur."""
-    if not settings.INITIAL_ADMIN_EMAIL or not settings.INITIAL_ADMIN_PASSWORD:
-        return
-
     async with AsyncSessionLocal() as db:
         any_user = await db.execute(select(User.id).limit(1))
         if any_user.scalar_one_or_none():
+            return
+
+        if not settings.INITIAL_ADMIN_EMAIL or not settings.INITIAL_ADMIN_PASSWORD:
+            logger.warning(
+                "Sistemde henüz kullanıcı yok ve INITIAL_ADMIN_EMAIL / INITIAL_ADMIN_PASSWORD tanımlı değil."
+            )
             return
 
         admin_user = User(
@@ -121,6 +191,7 @@ async def bootstrap_initial_admin() -> None:
         )
         db.add(admin_user)
         await db.commit()
+        logger.info("İlk sistem yöneticisi oluşturuldu: %s", admin_user.email)
 
 
 async def seed_initial_data(dept_map: dict[str, int]) -> None:
@@ -550,12 +621,28 @@ async def _run_due_datasource_syncs() -> None:
                 logger.warning("Otomatik senkronizasyon hatası: ds_id=%s -> %s", ds.id, exc)
 
 
+async def _acquire_scheduler_lock() -> bool:
+    """Çoklu worker ortamında zamanlayıcı görevlerinin çakışmasını Redis kilidiyle önler."""
+    try:
+        acquired = await redis_client.set(
+            "vars:scheduler:tick_lock",
+            uuid.uuid4().hex,
+            nx=True,
+            ex=55,
+        )
+        return bool(acquired)
+    except Exception:
+        # Redis geçici olarak erişilemezse tekil ortamda çalışmayı sürdür
+        return True
+
+
 async def _scheduled_datasource_sync_worker() -> None:
     await asyncio.sleep(20)
     while True:
         try:
-            await _run_due_datasource_syncs()
-            await evaluate_all_active_rules()
+            if await _acquire_scheduler_lock():
+                await _run_due_datasource_syncs()
+                await evaluate_all_active_rules()
         except asyncio.CancelledError:
             break
         except Exception as exc:
@@ -575,11 +662,25 @@ async def lifespan(app: FastAPI):
     else:
         await bootstrap_initial_admin()
 
-    sync_task = asyncio.create_task(_scheduled_datasource_sync_worker())
+    sync_task: asyncio.Task | None = None
+    if settings.ENABLE_BACKGROUND_WORKER:
+        sync_task = asyncio.create_task(_scheduled_datasource_sync_worker())
+
     try:
         yield
     finally:
-        sync_task.cancel()
+        if sync_task is not None:
+            sync_task.cancel()
+            try:
+                await sync_task
+            except asyncio.CancelledError:
+                pass
+        try:
+            close_fn = getattr(redis_client, "aclose", None) or redis_client.close
+            await close_fn()
+        except Exception:
+            pass
+        await engine.dispose()
 
 
 is_development = settings.APP_ENV.lower() == "development"
@@ -608,6 +709,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
+
+
 app.include_router(auth.router)
 app.include_router(departments.router)
 app.include_router(admin.router)
@@ -617,9 +728,36 @@ app.include_router(dashboards.router)
 app.include_router(alerts.router)
 
 
-@app.get("/api/health")
+@app.get("/api/health", tags=["Health"])
 async def health_check():
-    return {"status": "ok"}
+    """Hızlı liveness probu."""
+    return {"status": "ok", "env": settings.APP_ENV}
+
+
+@app.get("/api/health/ready", tags=["Health"])
+async def readiness_check():
+    """Veritabanı ve Redis erişimini doğrulayan readiness probu."""
+    checks: dict[str, str] = {"database": "ok", "redis": "ok"}
+    is_ready = True
+
+    try:
+        async with engine.connect() as conn:
+            await asyncio.wait_for(conn.execute(text("SELECT 1")), timeout=3.0)
+    except Exception as exc:
+        checks["database"] = f"error: {exc.__class__.__name__}"
+        is_ready = False
+
+    try:
+        await asyncio.wait_for(redis_client.ping(), timeout=2.0)
+    except Exception as exc:
+        checks["redis"] = f"error: {exc.__class__.__name__}"
+        is_ready = False
+
+    payload = {"status": "ready" if is_ready else "degraded", "checks": checks}
+    return JSONResponse(
+        status_code=status.HTTP_200_OK if is_ready else status.HTTP_503_SERVICE_UNAVAILABLE,
+        content=payload,
+    )
 
 
 if is_development:

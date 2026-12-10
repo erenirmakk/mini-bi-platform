@@ -12,7 +12,11 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 480
 
     APP_ENV: str = "development"
-    ENABLE_DEMO_SEED: bool = True
+    ENABLE_DEMO_SEED: bool = False
+    AUTO_CREATE_SCHEMA: bool = True
+    ENABLE_BACKGROUND_WORKER: bool = True
+    ALLOW_PRIVATE_NETWORK_CONNECTORS: bool = False
+
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
     INITIAL_ADMIN_EMAIL: Optional[str] = None
     INITIAL_ADMIN_PASSWORD: Optional[str] = None

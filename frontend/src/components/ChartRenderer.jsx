@@ -1,8 +1,8 @@
 import {
   ResponsiveContainer, BarChart, Bar, LineChart, Line,
-  PieChart, Pie, Cell, XAxis, YAxis, Tooltip, CartesianGrid, Legend
+  PieChart, Pie, Cell, XAxis, YAxis, Tooltip, CartesianGrid
 } from 'recharts';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownRight,
   ArrowUpRight,
@@ -24,8 +24,8 @@ import autoTable from 'jspdf-autotable';
 import api from '../api/client';
 import SamsunDistrictMap from './SamsunDistrictMap';
 
-// SBB Kurumsal Grafik Renk Dizisi (Lacivert, Mavi, Turuncu, Turkuaz, Kırmızı...)
-const SBB_COLORS = ['#0B2E59', '#0066B2', '#F37021', '#00B4D8', '#C8102E', '#0D9488', '#475569'];
+// SBB Kurumsal Grafik Renk Dizisi (Lacivert, Mavi, Turuncu, Turkuaz, Kırmızı, Zümrüt, Arduvaz)
+const SBB_COLORS = ['#0B2E59', '#0066B2', '#F37021', '#00B4D8', '#C8102E', '#0D9488', '#6366F1'];
 
 const MONTHS_SHORT_TR = ['Oca', 'Şub', 'Mar', 'Nis', 'May', 'Haz', 'Tem', 'Ağu', 'Eyl', 'Eki', 'Kas', 'Ara'];
 const MONTHS_FULL_TR = [
@@ -143,6 +143,20 @@ const formatYAxisTick = (val) => {
   return val.toLocaleString('tr-TR');
 };
 
+const formatCompactNumber = (val) => {
+  if (typeof val !== 'number' || Number.isNaN(val)) return '0';
+  if (Math.abs(val) >= 1_000_000_000) {
+    return `${(val / 1_000_000_000).toLocaleString('tr-TR', { maximumFractionDigits: 1 })} Mr`;
+  }
+  if (Math.abs(val) >= 1_000_000) {
+    return `${(val / 1_000_000).toLocaleString('tr-TR', { maximumFractionDigits: 1 })} Mn`;
+  }
+  if (Math.abs(val) >= 100_000) {
+    return `${(val / 1_000).toLocaleString('tr-TR', { maximumFractionDigits: 1 })} B`;
+  }
+  return val.toLocaleString('tr-TR', { maximumFractionDigits: 1 });
+};
+
 const toPdfSafeText = (str) =>
   String(str ?? '')
     .replace(/Ğ/g, 'G').replace(/ğ/g, 'g')
@@ -161,6 +175,234 @@ const formatTrNumber = (val) =>
   typeof val === 'number'
     ? val.toLocaleString('tr-TR', { maximumFractionDigits: 2 })
     : val ?? '0';
+
+const renderDonutPercentLabel = ({ cx, cy, midAngle, innerRadius, outerRadius, percent }) => {
+  if (!percent || percent < 0.06) return null;
+  const RADIAN = Math.PI / 180;
+  const radius = innerRadius + (outerRadius - innerRadius) * 0.54;
+  const x = cx + radius * Math.cos(-midAngle * RADIAN);
+  const y = cy + radius * Math.sin(-midAngle * RADIAN);
+
+  return (
+    <text
+      x={x}
+      y={y}
+      fill="#ffffff"
+      textAnchor="middle"
+      dominantBaseline="central"
+      fontSize={11}
+      fontWeight={700}
+      className="pointer-events-none select-none"
+    >
+      {`%${Math.round(percent * 100)}`}
+    </text>
+  );
+};
+
+function SBBPieChart({ rows, metricTitle, isInteractive, onDataPointClick }) {
+  const [showAll, setShowAll] = useState(false);
+  const [hoveredIdx, setHoveredIdx] = useState(null);
+
+  const { items, total, canCollapse, rawCount } = useMemo(() => {
+    const normalized = rows
+      .map((r) => ({
+        rawDimension: r.dimension_value,
+        label: formatDimensionValue(r.dimension_value, true) || 'Belirtilmemiş',
+        value: Number(r.metric_value ?? 0),
+        isOther: false,
+      }))
+      .filter((d) => Number.isFinite(d.value) && d.value > 0)
+      .sort((a, b) => b.value - a.value);
+
+    const sum = normalized.reduce((acc, item) => acc + item.value, 0);
+    const MAX_SLICES = 7;
+    const hasMany = normalized.length > MAX_SLICES + 1;
+
+    if (!hasMany || showAll) {
+      return {
+        items: normalized,
+        total: sum,
+        canCollapse: hasMany,
+        rawCount: normalized.length,
+      };
+    }
+
+    const top = normalized.slice(0, MAX_SLICES);
+    const rest = normalized.slice(MAX_SLICES);
+    const restSum = rest.reduce((acc, item) => acc + item.value, 0);
+
+    return {
+      items: [
+        ...top,
+        {
+          rawDimension: null,
+          label: `Diğer (${rest.length} kalem)`,
+          value: restSum,
+          isOther: true,
+        },
+      ],
+      total: sum,
+      canCollapse: true,
+      rawCount: normalized.length,
+    };
+  }, [rows, showAll]);
+
+  if (items.length === 0) {
+    return (
+      <div className="h-56 flex items-center justify-center text-slate-400 text-sm">
+        Pasta grafik için pozitif değer bulunamadı.
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-2">
+      <div className="grid grid-cols-1 md:grid-cols-[minmax(220px,1fr)_minmax(210px,260px)] items-center gap-4">
+        {/* Sol: Temiz Halka (Donut) Grafik */}
+        <div className="relative h-72 w-full">
+          <ResponsiveContainer width="100%" height="100%">
+            <PieChart>
+              <Pie
+                data={items}
+                dataKey="value"
+                nameKey="label"
+                cx="50%"
+                cy="50%"
+                innerRadius="54%"
+                outerRadius="86%"
+                paddingAngle={items.length > 1 ? 2 : 0}
+                stroke="#ffffff"
+                strokeWidth={2}
+                labelLine={false}
+                label={renderDonutPercentLabel}
+                onMouseEnter={(_, idx) => setHoveredIdx(idx)}
+                onMouseLeave={() => setHoveredIdx(null)}
+                onClick={(entry) => {
+                  if (!isInteractive || !entry || entry.isOther) return;
+                  if (entry.rawDimension !== undefined && entry.rawDimension !== null) {
+                    onDataPointClick(entry.rawDimension);
+                  }
+                }}
+              >
+                {items.map((entry, idx) => {
+                  const fill = entry.isOther ? '#94A3B8' : SBB_COLORS[idx % SBB_COLORS.length];
+                  const dimmed = hoveredIdx !== null && hoveredIdx !== idx;
+                  return (
+                    <Cell
+                      key={`slice-${idx}-${entry.label}`}
+                      fill={fill}
+                      fillOpacity={dimmed ? 0.35 : 1}
+                      className={isInteractive && !entry.isOther ? 'cursor-pointer transition-opacity' : 'transition-opacity'}
+                    />
+                  );
+                })}
+              </Pie>
+              <Tooltip
+                contentStyle={{
+                  borderRadius: '10px',
+                  borderColor: '#E2E8F0',
+                  boxShadow: '0 6px 18px rgba(15, 23, 42, 0.08)',
+                  fontSize: '12px',
+                }}
+                formatter={(val, name) => {
+                  const num = Number(val);
+                  const pct = total > 0 ? ((num / total) * 100).toFixed(1) : '0.0';
+                  return [`${formatTrNumber(num)} (%${pct})`, name];
+                }}
+              />
+            </PieChart>
+          </ResponsiveContainer>
+
+          {/* Halka Ortasındaki Genel Toplam */}
+          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6 text-center">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              Toplam
+            </span>
+            <span
+              className="text-lg font-extrabold text-[#0B2E59] tabular-nums leading-tight mt-0.5"
+              title={formatTrNumber(total)}
+            >
+              {formatCompactNumber(total)}
+            </span>
+            <span className="text-[10px] text-slate-400 truncate max-w-[110px] mt-0.5">
+              {metricTitle}
+            </span>
+          </div>
+        </div>
+
+        {/* Sağ: Sıfır Çakışmalı, Kaydırılabilir Dağılım Listesi */}
+        <div className="flex flex-col max-h-72 border border-slate-100 rounded-xl bg-slate-50/50 overflow-hidden">
+          <div className="px-3 py-2 border-b border-slate-100 bg-white flex items-center justify-between gap-2 text-[11px]">
+            <span className="font-semibold text-slate-500">
+              Dağılım ({rawCount})
+            </span>
+            {canCollapse && (
+              <button
+                type="button"
+                onClick={() => setShowAll((prev) => !prev)}
+                className="font-semibold text-[#0066B2] hover:text-[#F37021] transition"
+              >
+                {showAll ? 'Özetle (İlk 7)' : `Tümünü Göster (${rawCount})`}
+              </button>
+            )}
+          </div>
+
+          <div className="overflow-y-auto divide-y divide-slate-100/80 p-1.5 space-y-0.5">
+            {items.map((item, idx) => {
+              const pct = total > 0 ? (item.value / total) * 100 : 0;
+              const color = item.isOther ? '#94A3B8' : SBB_COLORS[idx % SBB_COLORS.length];
+              const clickable = isInteractive && !item.isOther;
+              const isHighlighted = hoveredIdx === idx;
+
+              return (
+                <div
+                  key={`legend-${idx}-${item.label}`}
+                  onMouseEnter={() => setHoveredIdx(idx)}
+                  onMouseLeave={() => setHoveredIdx(null)}
+                  onClick={() => {
+                    if (clickable) onDataPointClick(item.rawDimension);
+                  }}
+                  className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs transition ${
+                    isHighlighted ? 'bg-white shadow-sm' : 'hover:bg-white/80'
+                  } ${clickable ? 'cursor-pointer' : ''}`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className="w-2.5 h-2.5 rounded-full shrink-0"
+                      style={{ backgroundColor: color }}
+                    />
+                    <span
+                      className={`truncate ${
+                        item.isOther ? 'text-slate-500 italic' : 'text-slate-700 font-medium'
+                      }`}
+                      title={item.label}
+                    >
+                      {item.label}
+                    </span>
+                  </div>
+
+                  <div className="text-right shrink-0 tabular-nums leading-tight">
+                    <span className="font-bold text-[#0B2E59]">%{pct.toFixed(1)}</span>
+                    <span className="block text-[10px] text-slate-400">
+                      {formatTrNumber(item.value)}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {isInteractive && (
+        <div className="flex items-center justify-end gap-1 text-[10px] text-slate-400">
+          <MousePointerClick size={11} className="text-[#F37021]" />
+          <span>Alt kayıtları incelemek için dilime veya satıra tıklayın</span>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function ExportToolbar({
   reportId,
@@ -725,64 +967,26 @@ export default function ChartRenderer({
 
   if (effectiveType === 'pie') {
     return (
-      <div className="space-y-1">
-        <div className="h-72 w-full">
-          <ResponsiveContainer width="100%" height="100%">
-            <PieChart>
-              <Pie
-                data={rows}
-                dataKey="metric_value"
-                nameKey="dimension_value"
-                cx="50%"
-                cy="50%"
-                outerRadius={86}
-                cursor={isInteractive ? 'pointer' : 'default'}
-                onClick={(entry) => {
-                  if (!isInteractive || !entry) return;
-                  const val = entry.dimension_value ?? entry.payload?.dimension_value;
-                  if (val !== undefined) onDataPointClick(val);
-                }}
-                label={({ dimension_value, percent }) =>
-                  `${formatDimensionValue(dimension_value, false)} (${(percent * 100).toFixed(0)}%)`
-                }
-              >
-                {rows.map((_, index) => (
-                  <Cell key={`cell-${index}`} fill={SBB_COLORS[index % SBB_COLORS.length]} />
-                ))}
-              </Pie>
-              <Tooltip
-                formatter={(v, name) => [
-                  Number(v).toLocaleString('tr-TR'),
-                  formatDimensionValue(name, true),
-                ]}
-              />
-              <Legend formatter={(val) => formatDimensionValue(val, false)} />
-            </PieChart>
-          </ResponsiveContainer>
-        </div>
-        {isInteractive && (
-          <div className="flex items-center justify-end gap-1 text-[10px] text-slate-400">
-            <MousePointerClick size={11} className="text-[#F37021]" />
-            <span>Alt kayıtları incelemek için dilime tıklayın</span>
-          </div>
-        )}
-      </div>
+      <SBBPieChart
+        rows={rows}
+        metricTitle={metricTitle}
+        isInteractive={isInteractive}
+        onDataPointClick={onDataPointClick}
+      />
     );
   }
 
   if (effectiveType === 'samsun_map') {
-  return (
-    <SamsunDistrictMap
-      rows={rows}
-      metricTitle={metricTitle}
-      rawMetricLabel={data.metric_label}
-      isInteractive={isInteractive}
-      onDistrictClick={onDataPointClick}
-    />
-  );
-}
-
-
+    return (
+      <SamsunDistrictMap
+        rows={rows}
+        metricTitle={metricTitle}
+        rawMetricLabel={data.metric_label}
+        isInteractive={isInteractive}
+        onDistrictClick={onDataPointClick}
+      />
+    );
+  }
 
   return null;
 }

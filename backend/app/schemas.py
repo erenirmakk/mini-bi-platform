@@ -131,4 +131,6 @@ class TableSchema(BaseModel):
     schema_name: str
     table_name: str
     full_name: str
+    display_name: Optional[str] = None
+    row_count: Optional[int] = None
     columns: list[ColumnSchema]

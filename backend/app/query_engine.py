@@ -22,6 +22,25 @@ ALLOWED_OPS = {
     "lte": "<=",
 }
 CACHE_TTL_SECONDS = 300  # 5 dakika
+QUERY_TIMEOUT_SECONDS = 15.0
+
+
+def _ensure_datasource_access(
+    datasource: DataSource,
+    user: Optional[User],
+    allowed_department_ids: Optional[set[int]] = None,
+) -> None:
+    """Sorgu motoru seviyesinde son savunma hattı olarak veri kaynağı birim kapsamını doğrular."""
+    if user is None or user.role == "admin" or datasource.department_id is None:
+        return
+
+    if allowed_department_ids is not None:
+        if datasource.department_id not in allowed_department_ids:
+            raise ValueError("Bu veri kaynağına erişim yetkiniz bulunmamaktadır (birim kapsamı dışı).")
+        return
+
+    if user.department_id != datasource.department_id:
+        raise ValueError("Bu veri kaynağına erişim yetkiniz bulunmamaktadır (farklı birim kapsamı).")
 
 
 def _coerce_param_value(raw_val: Any, normalized_type: str) -> Any:
@@ -165,14 +184,19 @@ def build_cache_key(
     global_date_to: Optional[str] = None,
     department_id: Optional[int] = None,
     user_role: Optional[str] = None,
+    allowed_department_ids: Optional[set[int]] = None,
+    datasource_department_id: Optional[int] = None,
 ) -> str:
     dept_segment = f"dept_{department_id}" if department_id is not None else "dept_global"
     role_segment = (user_role or "anonymous").strip().lower()
+    scope_list = sorted(allowed_department_ids) if allowed_department_ids is not None else None
     payload = {
         "config": config.model_dump(),
         "global_date_from": global_date_from,
         "global_date_to": global_date_to,
         "department_id": department_id,
+        "datasource_department_id": datasource_department_id,
+        "allowed_department_ids": scope_list,
         "user_role": role_segment,
     }
     canonical = json.dumps(payload, sort_keys=True, default=str)
@@ -189,19 +213,14 @@ async def execute_dynamic_query(
     user: Optional[User] = None,
     department_id: Optional[int] = None,
     user_role: Optional[str] = None,
+    allowed_department_ids: Optional[set[int]] = None,
 ) -> dict[str, Any]:
     start_time = time.perf_counter()
 
+    _ensure_datasource_access(datasource, user, allowed_department_ids)
+
     effective_dept_id = user.department_id if user is not None else department_id
     effective_role = user.role if user is not None else user_role
-
-    if (
-        user is not None
-        and user.role != "admin"
-        and datasource.department_id is not None
-        and user.department_id != datasource.department_id
-    ):
-        raise ValueError("Bu veri kaynağına erişim yetkiniz bulunmamaktadır (farklı birim kapsamı).")
 
     cache_key = build_cache_key(
         datasource.id,
@@ -210,15 +229,20 @@ async def execute_dynamic_query(
         global_date_to=global_date_to,
         department_id=effective_dept_id,
         user_role=effective_role,
+        allowed_department_ids=allowed_department_ids,
+        datasource_department_id=datasource.department_id,
     )
 
     if not force_refresh:
-        cached_raw = await redis_client.get(cache_key)
-        if cached_raw:
-            cached_data = json.loads(cached_raw)
-            cached_data["cached"] = True
-            cached_data["execution_ms"] = round((time.perf_counter() - start_time) * 1000, 2)
-            return cached_data
+        try:
+            cached_raw = await redis_client.get(cache_key)
+            if cached_raw:
+                cached_data = json.loads(cached_raw)
+                cached_data["cached"] = True
+                cached_data["execution_ms"] = round((time.perf_counter() - start_time) * 1000, 2)
+                return cached_data
+        except Exception:
+            pass
 
     connector = get_connector(datasource)
     target_info = connector.get_query_target()
@@ -304,7 +328,8 @@ async def execute_dynamic_query(
         else:
             raise ValueError(f"Geçersiz sıralama sütunu: {config.sort_by}")
 
-    limit_sql = f"LIMIT {int(config.limit)}" if config.dimension_column else ""
+    safe_limit = max(1, min(int(config.limit), 5000))
+    limit_sql = f"LIMIT {safe_limit}" if config.dimension_column else ""
     final_sql = f"{select_clause} FROM {safe_schema}.{safe_table} {where_sql} {group_by_clause} {order_sql} {limit_sql}".strip()
 
     prev_sql: Optional[str] = None
@@ -323,13 +348,14 @@ async def execute_dynamic_query(
     prev_value: Optional[float] = None
     conn = await asyncpg.connect(dsn=target_info["dsn"], timeout=10)
     try:
-        records = await conn.fetch(final_sql, *params)
-        if prev_sql:
-            prev_rec = await conn.fetchrow(prev_sql, *prev_params)
-            if prev_rec is not None and prev_rec["metric_value"] is not None:
-                prev_value = float(_serialize_row_value(prev_rec["metric_value"]))
-            else:
-                prev_value = 0.0
+        async with conn.transaction(readonly=True):
+            records = await conn.fetch(final_sql, *params, timeout=QUERY_TIMEOUT_SECONDS)
+            if prev_sql:
+                prev_rec = await conn.fetchrow(prev_sql, *prev_params, timeout=QUERY_TIMEOUT_SECONDS)
+                if prev_rec is not None and prev_rec["metric_value"] is not None:
+                    prev_value = float(_serialize_row_value(prev_rec["metric_value"]))
+                else:
+                    prev_value = 0.0
     finally:
         await conn.close()
 
@@ -385,7 +411,10 @@ async def execute_dynamic_query(
             "comparison_note": comparison_note,
         }
 
-    await redis_client.setex(cache_key, CACHE_TTL_SECONDS, json.dumps(result_payload, default=str))
+    try:
+        await redis_client.setex(cache_key, CACHE_TTL_SECONDS, json.dumps(result_payload, default=str))
+    except Exception:
+        pass
     return result_payload
 
 
@@ -397,15 +426,10 @@ async def execute_drilldown_query(
     global_date_to: Optional[str] = None,
     limit: int = 250,
     user: Optional[User] = None,
+    allowed_department_ids: Optional[set[int]] = None,
 ) -> dict[str, Any]:
     """Grafik dilimine tıklandığında ilgili kategoriye ait alt satırları tüm sütunlarıyla getirir."""
-    if (
-        user is not None
-        and user.role != "admin"
-        and datasource.department_id is not None
-        and user.department_id != datasource.department_id
-    ):
-        raise ValueError("Bu veri kaynağına erişim yetkiniz bulunmamaktadır (farklı birim kapsamı).")
+    _ensure_datasource_access(datasource, user, allowed_department_ids)
 
     if not config.dimension_column:
         raise ValueError("Bu raporda boyut sütunu tanımlı olmadığı için detaya inilemiyor.")
@@ -483,14 +507,16 @@ async def execute_drilldown_query(
     else:
         order_sql = ""
 
+    safe_limit = max(1, min(int(limit), 5000))
     count_sql = f"SELECT COUNT(*) AS total_count FROM {safe_schema}.{safe_table} {where_sql}".strip()
-    rows_sql = f"SELECT * FROM {safe_schema}.{safe_table} {where_sql} {order_sql} LIMIT {int(limit)}".strip()
+    rows_sql = f"SELECT * FROM {safe_schema}.{safe_table} {where_sql} {order_sql} LIMIT {safe_limit}".strip()
 
     conn = await asyncpg.connect(dsn=target_info["dsn"], timeout=10)
     try:
-        total_rec = await conn.fetchrow(count_sql, *params)
-        total_count = int(total_rec["total_count"]) if total_rec else 0
-        records = await conn.fetch(rows_sql, *params)
+        async with conn.transaction(readonly=True):
+            total_rec = await conn.fetchrow(count_sql, *params, timeout=QUERY_TIMEOUT_SECONDS)
+            total_count = int(total_rec["total_count"]) if total_rec else 0
+            records = await conn.fetch(rows_sql, *params, timeout=QUERY_TIMEOUT_SECONDS)
     finally:
         await conn.close()
 
@@ -518,15 +544,10 @@ async def execute_table_preview(
     table_name: str,
     limit: int = 20,
     user: Optional[User] = None,
+    allowed_department_ids: Optional[set[int]] = None,
 ) -> dict[str, Any]:
     """Rapor Tasarımcısı'ndaki canlı veri önizleme tablosu için seçili sayfanın/tablonun ilk satırlarını döner."""
-    if (
-        user is not None
-        and user.role != "admin"
-        and datasource.department_id is not None
-        and user.department_id != datasource.department_id
-    ):
-        raise ValueError("Bu veri kaynağına erişim yetkiniz bulunmamaktadır.")
+    _ensure_datasource_access(datasource, user, allowed_department_ids)
 
     connector = get_connector(datasource)
     target_info = connector.get_query_target()
@@ -552,9 +573,16 @@ async def execute_table_preview(
 
     conn = await asyncpg.connect(dsn=target_info["dsn"], timeout=10)
     try:
-        total_rec = await conn.fetchrow(f"SELECT COUNT(*) AS total_count FROM {safe_schema}.{safe_table}")
-        total_count = int(total_rec["total_count"]) if total_rec else 0
-        records = await conn.fetch(f"SELECT * FROM {safe_schema}.{safe_table} LIMIT {safe_limit}")
+        async with conn.transaction(readonly=True):
+            total_rec = await conn.fetchrow(
+                f"SELECT COUNT(*) AS total_count FROM {safe_schema}.{safe_table}",
+                timeout=QUERY_TIMEOUT_SECONDS,
+            )
+            total_count = int(total_rec["total_count"]) if total_rec else 0
+            records = await conn.fetch(
+                f"SELECT * FROM {safe_schema}.{safe_table} LIMIT {safe_limit}",
+                timeout=QUERY_TIMEOUT_SECONDS,
+            )
     finally:
         await conn.close()
 
@@ -580,15 +608,10 @@ async def execute_distinct_values(
     search: Optional[str] = None,
     limit: int = 40,
     user: Optional[User] = None,
+    allowed_department_ids: Optional[set[int]] = None,
 ) -> list[Any]:
     """Filtre kutusunda kullanıcıya önerilecek benzersiz sütun değerlerini döner."""
-    if (
-        user is not None
-        and user.role != "admin"
-        and datasource.department_id is not None
-        and user.department_id != datasource.department_id
-    ):
-        raise ValueError("Bu veri kaynağına erişim yetkiniz bulunmamaktadır.")
+    _ensure_datasource_access(datasource, user, allowed_department_ids)
 
     connector = get_connector(datasource)
     target_info = connector.get_query_target()
@@ -631,7 +654,8 @@ async def execute_distinct_values(
 
     conn = await asyncpg.connect(dsn=target_info["dsn"], timeout=8)
     try:
-        records = await conn.fetch(sql, *params)
+        async with conn.transaction(readonly=True):
+            records = await conn.fetch(sql, *params, timeout=QUERY_TIMEOUT_SECONDS)
     finally:
         await conn.close()
 

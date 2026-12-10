@@ -1,10 +1,12 @@
 import asyncio
 from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.audit import can_access_scoped_resource, get_allowed_department_ids
 from app.database import get_db
 from app.models import Dashboard, DashboardWidget, DataSource, Report, User
 from app.query_engine import execute_dynamic_query
@@ -16,31 +18,14 @@ from app.report_schemas import (
     WidgetLayoutItem,
 )
 from app.security import (
-    apply_department_scope,
-    check_department_access,
+    ensure_can_manage_scoped_resource,
     get_current_user,
-    resolve_target_department_id,
+    require_roles,
+    resolve_scoped_department_id,
     write_audit_log,
 )
 
 router = APIRouter(prefix="/api/dashboards", tags=["Dashboards"])
-
-
-def _ensure_can_manage(user: User, dashboard: Dashboard) -> None:
-    if user.role == "admin":
-        return
-    check_department_access(dashboard.department_id, user)
-    if dashboard.department_id is None and dashboard.created_by != user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Kurumsal genel panelleri yalnızca yöneticiler veya oluşturan kullanıcı düzenleyebilir.",
-        )
-    if user.role == "analyst" or dashboard.created_by == user.id:
-        return
-    raise HTTPException(
-        status_code=status.HTTP_403_FORBIDDEN,
-        detail="Bu paneli düzenleme veya silme yetkiniz bulunmuyor.",
-    )
 
 
 @router.get("")
@@ -48,14 +33,18 @@ async def list_dashboards(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    stmt = apply_department_scope(
-        select(Dashboard).options(selectinload(Dashboard.widgets)),
-        Dashboard,
-        current_user,
-    ).order_by(Dashboard.id.asc())
-
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    stmt = (
+        select(Dashboard)
+        .options(selectinload(Dashboard.widgets))
+        .order_by(Dashboard.id.asc())
+    )
     result = await db.execute(stmt)
-    dashboards = result.scalars().all()
+    dashboards = [
+        d
+        for d in result.scalars().all()
+        if can_access_scoped_resource(current_user, d.department_id, allowed_ids)
+    ]
     return [
         {
             "id": d.id,
@@ -74,10 +63,11 @@ async def create_dashboard(
     payload: DashboardCreate,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
 ):
-    target_dept_id = resolve_target_department_id(
-        getattr(payload, "department_id", None), current_user
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    target_dept_id = resolve_scoped_department_id(
+        getattr(payload, "department_id", None), current_user, allowed_ids
     )
 
     dashboard = Dashboard(
@@ -117,20 +107,28 @@ async def update_dashboard(
     payload: DashboardUpdate,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
 ):
     dashboard = await db.get(Dashboard, dashboard_id)
     if not dashboard:
         raise HTTPException(status_code=404, detail="Dashboard bulunamadı.")
-    _ensure_can_manage(current_user, dashboard)
+
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    ensure_can_manage_scoped_resource(
+        current_user,
+        dashboard.department_id,
+        dashboard.created_by,
+        allowed_ids,
+        resource_label="panel",
+    )
 
     if payload.title is not None:
         dashboard.title = payload.title.strip()
     if payload.description is not None:
         dashboard.description = payload.description.strip() or None
     if "department_id" in payload.model_fields_set:
-        dashboard.department_id = resolve_target_department_id(
-            getattr(payload, "department_id", None), current_user
+        dashboard.department_id = resolve_scoped_department_id(
+            getattr(payload, "department_id", None), current_user, allowed_ids
         )
 
     await write_audit_log(
@@ -159,12 +157,20 @@ async def delete_dashboard(
     dashboard_id: int,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
 ):
     dashboard = await db.get(Dashboard, dashboard_id)
     if not dashboard:
         raise HTTPException(status_code=404, detail="Dashboard bulunamadı.")
-    _ensure_can_manage(current_user, dashboard)
+
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    ensure_can_manage_scoped_resource(
+        current_user,
+        dashboard.department_id,
+        dashboard.created_by,
+        allowed_ids,
+        resource_label="panel",
+    )
 
     dashboard_title = dashboard.title
     await write_audit_log(
@@ -204,15 +210,20 @@ async def load_dashboard_with_widgets(
     if not dashboard:
         raise HTTPException(status_code=404, detail="Dashboard bulunamadı.")
 
-    check_department_access(dashboard.department_id, current_user)
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, dashboard.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu panele erişim yetkiniz yok.")
 
     async def _fetch_single_widget(widget: DashboardWidget) -> dict:
         rep: Report = widget.report
-        ds: DataSource = rep.datasource
+        ds: Optional[DataSource] = rep.datasource if rep else None
         try:
-            check_department_access(rep.department_id, current_user)
-            if ds:
-                check_department_access(ds.department_id, current_user)
+            if not rep or not ds:
+                raise HTTPException(status_code=404, detail="Bağlı rapor veya veri kaynağı bulunamadı.")
+            if not can_access_scoped_resource(current_user, rep.department_id, allowed_ids):
+                raise HTTPException(status_code=403, detail="Bu rapora erişim yetkiniz yok.")
+            if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
+                raise HTTPException(status_code=403, detail="Bu raporun veri kaynağına erişim yetkiniz yok.")
 
             config = QueryConfig(**rep.query_config)
             query_res = await execute_dynamic_query(
@@ -221,7 +232,7 @@ async def load_dashboard_with_widgets(
                 global_date_from=global_date_from,
                 global_date_to=global_date_to,
                 force_refresh=force_refresh,
-                user=current_user
+                user=current_user,
             )
             return {
                 "widget_id": widget.id,
@@ -241,10 +252,10 @@ async def load_dashboard_with_widgets(
                 "widget_id": widget.id,
                 "position": widget.position or {"x": 0, "y": 0, "w": 6, "h": 4},
                 "report": {
-                    "id": rep.id,
-                    "name": rep.name,
-                    "description": rep.description,
-                    "chart_type": rep.chart_type,
+                    "id": rep.id if rep else None,
+                    "name": rep.name if rep else "Silinmiş Rapor",
+                    "description": rep.description if rep else None,
+                    "chart_type": rep.chart_type if rep else "table",
                     "datasource_name": ds.name if ds else "",
                 },
                 "data": None,
@@ -255,10 +266,10 @@ async def load_dashboard_with_widgets(
                 "widget_id": widget.id,
                 "position": widget.position or {"x": 0, "y": 0, "w": 6, "h": 4},
                 "report": {
-                    "id": rep.id,
-                    "name": rep.name,
-                    "description": rep.description,
-                    "chart_type": rep.chart_type,
+                    "id": rep.id if rep else None,
+                    "name": rep.name if rep else "Hatalı Rapor",
+                    "description": rep.description if rep else None,
+                    "chart_type": rep.chart_type if rep else "table",
                     "datasource_name": ds.name if ds else "",
                 },
                 "data": None,
@@ -287,17 +298,35 @@ async def add_widget_to_dashboard(
     payload: WidgetAddRequest,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
 ):
     dashboard = await db.get(Dashboard, dashboard_id)
     if not dashboard:
         raise HTTPException(status_code=404, detail="Dashboard bulunamadı.")
-    _ensure_can_manage(current_user, dashboard)
 
-    report = await db.get(Report, payload.report_id)
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    ensure_can_manage_scoped_resource(
+        current_user,
+        dashboard.department_id,
+        dashboard.created_by,
+        allowed_ids,
+        resource_label="panel",
+    )
+
+    rep_stmt = (
+        select(Report)
+        .options(selectinload(Report.datasource))
+        .where(Report.id == payload.report_id)
+    )
+    report = (await db.execute(rep_stmt)).scalar_one_or_none()
     if not report:
         raise HTTPException(status_code=404, detail="Eklenecek rapor bulunamadı.")
-    check_department_access(report.department_id, current_user)
+    if not can_access_scoped_resource(current_user, report.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu rapora erişim yetkiniz yok.")
+    if report.datasource and not can_access_scoped_resource(
+        current_user, report.datasource.department_id, allowed_ids
+    ):
+        raise HTTPException(status_code=403, detail="Bu raporun veri kaynağına erişim yetkiniz yok.")
 
     widget = DashboardWidget(
         dashboard_id=dashboard_id,
@@ -327,12 +356,20 @@ async def update_dashboard_layout(
     dashboard_id: int,
     items: list[WidgetLayoutItem],
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
 ):
     dashboard = await db.get(Dashboard, dashboard_id)
     if not dashboard:
         raise HTTPException(status_code=404, detail="Dashboard bulunamadı.")
-    _ensure_can_manage(current_user, dashboard)
+
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    ensure_can_manage_scoped_resource(
+        current_user,
+        dashboard.department_id,
+        dashboard.created_by,
+        allowed_ids,
+        resource_label="panel",
+    )
 
     for item in items:
         widget = await db.get(DashboardWidget, item.widget_id)
@@ -348,12 +385,20 @@ async def remove_widget_from_dashboard(
     widget_id: int,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
 ):
     dashboard = await db.get(Dashboard, dashboard_id)
     if not dashboard:
         raise HTTPException(status_code=404, detail="Dashboard bulunamadı.")
-    _ensure_can_manage(current_user, dashboard)
+
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    ensure_can_manage_scoped_resource(
+        current_user,
+        dashboard.department_id,
+        dashboard.created_by,
+        allowed_ids,
+        resource_label="panel",
+    )
 
     widget = await db.get(DashboardWidget, widget_id)
     if not widget or widget.dashboard_id != dashboard_id:

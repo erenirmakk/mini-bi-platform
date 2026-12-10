@@ -1,7 +1,10 @@
 import asyncio
 import html as html_lib
 import io
+import ipaddress
+import json
 import re
+import socket
 import uuid
 import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
@@ -30,6 +33,31 @@ sync_engine = create_engine(sync_url, pool_pre_ping=True)
 
 CTID_PATTERN = re.compile(r"^\(\d+,\d+\)$")
 
+# Güvenlik ve kaynak tüketimi sınırları
+MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024  # 25 MB
+MAX_INGEST_ROWS = 100_000
+MAX_EXCEL_SHEETS = 20
+MAX_API_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_NEWS_RESPONSE_BYTES = 5 * 1024 * 1024  # 5 MB
+MAX_HTTP_REDIRECTS = 5
+
+BLOCKED_INTERNAL_HOSTS = frozenset({
+    "localhost",
+    "localhost.localdomain",
+    "postgres",
+    "postgresql",
+    "db",
+    "redis",
+    "backend",
+    "frontend",
+    "nginx",
+    "metadata",
+    "metadata.google.internal",
+    "metadata.goog",
+})
+
+BLOCKED_HOST_SUFFIXES = (".local", ".internal", ".localhost", ".home.arpa")
+
 
 def sanitize_identifier(raw: str, prefix: str = "col") -> str:
     """Tablo ve sütun adlarını güvenli PostgreSQL tanımlayıcılarına dönüştürür."""
@@ -52,12 +80,171 @@ def normalize_pg_type(pg_data_type: str) -> str:
     return "text"
 
 
+def _is_ip_blocked(ip_str: str, *, allow_private_rfc1918: bool = False) -> bool:
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+        ip_obj = ip_obj.ipv4_mapped
+
+    if (
+        ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        return True
+
+    if not allow_private_rfc1918 and ip_obj.is_private:
+        return True
+
+    return False
+
+
+async def _resolve_host_ips(hostname: str, port: int) -> list[str]:
+    try:
+        ipaddress.ip_address(hostname)
+        return [hostname]
+    except ValueError:
+        pass
+
+    try:
+        infos = await asyncio.to_thread(
+            socket.getaddrinfo,
+            hostname,
+            port,
+            type=socket.SOCK_STREAM,
+        )
+    except socket.gaierror as exc:
+        raise ValueError(f"Alan adı çözümlenemedi ({hostname}): {exc}") from exc
+
+    ips: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr and sockaddr[0] not in ips:
+            ips.append(sockaddr[0])
+    if not ips:
+        raise ValueError(f"Alan adı için geçerli IP bulunamadı: {hostname}")
+    return ips
+
+
+async def validate_external_url(url: str) -> str:
+    """REST API ve Haber/Web bağlayıcıları için SSRF doğrulaması yapar."""
+    cleaned = (url or "").strip()
+    parsed = urlparse(cleaned)
+
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Yalnızca http:// ve https:// protokolleri desteklenir.")
+    if parsed.username or parsed.password:
+        raise ValueError("URL içinde gömülü kullanıcı adı veya parola kullanılamaz.")
+    if not parsed.hostname:
+        raise ValueError("Geçerli bir sunucu adresi (hostname) belirtilmelidir.")
+
+    host_lower = parsed.hostname.strip().lower().rstrip(".")
+    if host_lower in BLOCKED_INTERNAL_HOSTS or host_lower.endswith(BLOCKED_HOST_SUFFIXES):
+        raise ValueError(f"Güvenlik politikası gereği iç ağ adreslerine erişilemez: {parsed.hostname}")
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    allow_private = bool(getattr(settings, "ALLOW_PRIVATE_NETWORK_CONNECTORS", False))
+    ips = await _resolve_host_ips(host_lower, port)
+    for ip_str in ips:
+        if _is_ip_blocked(ip_str, allow_private_rfc1918=allow_private):
+            raise ValueError(
+                f"Güvenlik politikası gereği yerel, özel ağ veya metadata IP adresine erişilemez ({parsed.hostname})."
+            )
+
+    return cleaned
+
+
+async def _validate_external_pg_host(host: str, port: int) -> None:
+    """Harici PostgreSQL bağlantısının uygulamanın kendi iç servislerine veya metadata IP'sine yönlendirilmesini engeller."""
+    host_lower = (host or "").strip().lower().rstrip(".")
+    if not host_lower:
+        raise ValueError("PostgreSQL sunucu adresi (host) belirtilmelidir.")
+    if host_lower in BLOCKED_INTERNAL_HOSTS or host_lower.endswith(".localhost"):
+        raise ValueError(f"Güvenlik politikası gereği dahili servis adresine bağlanılamaz: {host}")
+
+    # Kurumsal iç ağlardaki (RFC1918) belediye veritabanlarına izin verilir; loopback/link-local/metadata engellenir
+    ips = await _resolve_host_ips(host_lower, port)
+    for ip_str in ips:
+        if _is_ip_blocked(ip_str, allow_private_rfc1918=True):
+            raise ValueError(f"Güvenlik politikası gereği bu hedef IP adresine bağlanılamaz ({host}).")
+
+
+async def _safe_http_get(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: dict[str, str],
+    max_bytes: int,
+    timeout: float = 15.0,
+    max_redirects: int = MAX_HTTP_REDIRECTS,
+) -> tuple[int, dict[str, str], bytes, str]:
+    """
+    SSRF korumalı HTTP GET istemcisi:
+    - İlk URL'yi ve her yönlendirme (3xx) hedefini DNS/IP düzeyinde tekrar doğrular.
+    - Yanıt boyutunu akış halinde sınırlar (bellek taşmasını önler).
+    """
+    current_url = url
+    for _ in range(max_redirects + 1):
+        current_url = await validate_external_url(current_url)
+        async with client.stream(
+            "GET",
+            current_url,
+            headers=headers,
+            timeout=timeout,
+            follow_redirects=False,
+        ) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = (resp.headers.get("location") or "").strip()
+                if not location:
+                    raise ValueError("Yönlendirme yanıtında hedef adres (Location) bulunamadı.")
+                current_url = urljoin(current_url, location)
+                continue
+
+            content_length = resp.headers.get("content-length")
+            if content_length and content_length.isdigit() and int(content_length) > max_bytes:
+                raise ValueError(
+                    f"Uzak sunucu yanıtı izin verilen boyut sınırını ({max_bytes // (1024 * 1024)} MB) aşıyor."
+                )
+
+            chunks = bytearray()
+            async for chunk in resp.aiter_bytes():
+                chunks.extend(chunk)
+                if len(chunks) > max_bytes:
+                    raise ValueError(
+                        f"Uzak sunucu yanıtı izin verilen boyut sınırını ({max_bytes // (1024 * 1024)} MB) aştı."
+                    )
+
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status_code, resp_headers, bytes(chunks), current_url
+
+    raise ValueError("Çok fazla HTTP yönlendirmesi (redirect) nedeniyle istek durduruldu.")
+
+
+def _decode_http_body(body_bytes: bytes, resp_headers: dict[str, str]) -> str:
+    content_type = resp_headers.get("content-type", "")
+    match = re.search(r"charset=([^\s;]+)", content_type, flags=re.I)
+    encoding = match.group(1).strip("\"'") if match else "utf-8"
+    try:
+        return body_bytes.decode(encoding, errors="replace")
+    except LookupError:
+        return body_bytes.decode("utf-8", errors="replace")
+
+
 async def invalidate_datasource_cache(datasource_id: int) -> None:
     """Kaynak güncellendiğinde veya silindiğinde ilgili sorgu önbelleklerini temizler."""
-    pattern = f"query_cache:ds_{datasource_id}:*"
-    keys = [key async for key in redis_client.scan_iter(match=pattern)]
-    if keys:
-        await redis_client.delete(*keys)
+    try:
+        pattern = f"query_cache:ds_{datasource_id}:*"
+        keys = [key async for key in redis_client.scan_iter(match=pattern)]
+        if keys:
+            await redis_client.delete(*keys)
+    except Exception:
+        # Önbellek sunucusu geçici olarak erişilemezse ana işlem kesintiye uğratılmaz
+        pass
 
 
 class BaseConnector(ABC):
@@ -103,11 +290,18 @@ class PostgresConnector(BaseConnector):
             raise ValueError(f"'{schema}' şemasına erişim güvenlik politikası gereği engellenmiştir.")
         return schema.strip()
 
+    async def _ensure_safe_target(self) -> None:
+        if self.meta.get("use_internal_sample"):
+            return
+        host = str(self.meta.get("host") or "").strip()
+        port = int(self.meta.get("port") or 5432)
+        await _validate_external_pg_host(host, port)
+
     def _build_dsn(self) -> str:
         if self.meta.get("use_internal_sample"):
             return settings.READONLY_DATABASE_URL
 
-        host = self.meta.get("host", "localhost")
+        host = str(self.meta.get("host", "")).strip()
         port = int(self.meta.get("port", 5432))
         dbname = quote_plus(str(self.meta.get("database", "")))
         user = quote_plus(str(self.meta.get("username", "")))
@@ -115,16 +309,21 @@ class PostgresConnector(BaseConnector):
         return f"postgresql://{user}:{password}@{host}:{port}/{dbname}"
 
     async def test_connection(self) -> tuple[bool, str]:
-        dsn = self._build_dsn()
         try:
+            self._validate_schema(self.meta.get("schema"))
+            await self._ensure_safe_target()
+            dsn = self._build_dsn()
             conn = await asyncpg.connect(dsn=dsn, timeout=5)
-            await conn.execute("SELECT 1")
-            await conn.close()
+            try:
+                await conn.execute("SELECT 1", timeout=5)
+            finally:
+                await conn.close()
             return True, "PostgreSQL bağlantısı başarılı."
         except Exception as exc:
             return False, f"PostgreSQL bağlantı hatası: {exc}"
 
     async def discover_schema(self) -> list[dict[str, Any]]:
+        await self._ensure_safe_target()
         dsn = self._build_dsn()
         target_schema = self._validate_schema(self.meta.get("schema"))
 
@@ -139,6 +338,7 @@ class PostgresConnector(BaseConnector):
                     ORDER BY table_name, ordinal_position
                     """,
                     target_schema,
+                    timeout=10,
                 )
             else:
                 rows = await conn.fetch(
@@ -148,7 +348,8 @@ class PostgresConnector(BaseConnector):
                     WHERE LOWER(table_schema) NOT IN ('public', 'pg_catalog', 'information_schema', 'pg_toast')
                       AND LOWER(table_schema) NOT LIKE 'pg_%'
                     ORDER BY table_schema, table_name, ordinal_position
-                    """
+                    """,
+                    timeout=10,
                 )
         finally:
             await conn.close()
@@ -200,6 +401,7 @@ class StagingTableConnector(BaseConnector):
                 ORDER BY table_name, ordinal_position
                 """,
                 table_names,
+                timeout=10,
             )
         finally:
             await conn.close()
@@ -296,6 +498,12 @@ def _write_dataframe_to_staging(
     """DataFrame sütunlarını temizler ve imported_data şemasına yazar (replace veya append)."""
     if df.empty:
         raise ValueError("Aktarılacak veri seti boş.")
+    if len(df) > MAX_INGEST_ROWS:
+        raise ValueError(
+            f"Tek seferde en fazla {MAX_INGEST_ROWS:,} satır aktarılabilir (yüklenen: {len(df):,})."
+        )
+    if mode not in ("replace", "append"):
+        raise ValueError("Geçersiz yazma modu ('replace' veya 'append').")
 
     df = _clean_dataframe_columns(df)
     safe_tbl = sanitize_identifier(table_name, "tbl")
@@ -371,6 +579,15 @@ class FileConnector(StagingTableConnector):
             ]
         return []
 
+    @staticmethod
+    def validate_file_bytes(file_bytes: bytes) -> None:
+        if not file_bytes:
+            raise ValueError("Yüklenen dosya boş.")
+        if len(file_bytes) > MAX_UPLOAD_FILE_BYTES:
+            raise ValueError(
+                f"Dosya boyutu izin verilen sınırı ({MAX_UPLOAD_FILE_BYTES // (1024 * 1024)} MB) aşıyor."
+            )
+
     async def test_connection(self) -> tuple[bool, str]:
         entries = self._get_table_entries()
         if not entries:
@@ -387,6 +604,7 @@ class FileConnector(StagingTableConnector):
     @staticmethod
     async def inspect_file(file_bytes: bytes, filename: str) -> dict[str, Any]:
         """Dosya yüklenmeden önce sayfa (sheet) listesini, satır sayılarını ve sütun adlarını inceler."""
+        FileConnector.validate_file_bytes(file_bytes)
         lower_name = filename.lower()
 
         def _inspect() -> dict[str, Any]:
@@ -406,6 +624,8 @@ class FileConnector(StagingTableConnector):
 
             if lower_name.endswith((".xlsx", ".xls")):
                 xls = pd.ExcelFile(io.BytesIO(file_bytes))
+                if len(xls.sheet_names) > MAX_EXCEL_SHEETS:
+                    raise ValueError(f"Excel dosyasında en fazla {MAX_EXCEL_SHEETS} sayfa desteklenir.")
                 sheets_info: list[dict[str, Any]] = []
                 for sname in xls.sheet_names:
                     df_sheet = pd.read_excel(xls, sheet_name=sname)
@@ -433,6 +653,7 @@ class FileConnector(StagingTableConnector):
         sheet_names: Optional[list[str]] = None,
     ) -> list[dict[str, Any]]:
         """Excel dosyasındaki tüm (veya seçili) sayfaları tek kaynak altında ayrı tablolar olarak yükler."""
+        FileConnector.validate_file_bytes(file_bytes)
         lower_name = filename.lower()
 
         def _parse_and_load_all() -> list[dict[str, Any]]:
@@ -454,24 +675,33 @@ class FileConnector(StagingTableConnector):
                 xls = pd.ExcelFile(io.BytesIO(file_bytes))
                 requested = [s.strip() for s in (sheet_names or []) if s and s.strip()]
                 target_sheets = requested if requested else list(xls.sheet_names)
+                if len(target_sheets) > MAX_EXCEL_SHEETS:
+                    raise ValueError(f"En fazla {MAX_EXCEL_SHEETS} Excel sayfası aynı anda yüklenebilir.")
 
                 imported: list[dict[str, Any]] = []
-                for sname in target_sheets:
-                    if sname not in xls.sheet_names:
-                        raise ValueError(f"'{sname}' sayfası Excel dosyasında bulunamadı.")
-                    df_sheet = pd.read_excel(xls, sheet_name=sname)
-                    if df_sheet.empty:
-                        continue
-                    sheet_part = sanitize_identifier(sname, "sheet")[:18]
-                    table_name = f"file_{base_part}_{sheet_part}_{uuid.uuid4().hex[:6]}"
-                    row_count = _write_dataframe_to_staging(df_sheet, table_name, mode="replace")
-                    imported.append(
-                        {
-                            "sheet_name": str(sname),
-                            "table_name": table_name,
-                            "row_count": row_count,
-                        }
-                    )
+                created_tables: list[str] = []
+                try:
+                    for sname in target_sheets:
+                        if sname not in xls.sheet_names:
+                            raise ValueError(f"'{sname}' sayfası Excel dosyasında bulunamadı.")
+                        df_sheet = pd.read_excel(xls, sheet_name=sname)
+                        if df_sheet.empty:
+                            continue
+                        sheet_part = sanitize_identifier(sname, "sheet")[:18]
+                        table_name = f"file_{base_part}_{sheet_part}_{uuid.uuid4().hex[:6]}"
+                        row_count = _write_dataframe_to_staging(df_sheet, table_name, mode="replace")
+                        created_tables.append(table_name)
+                        imported.append(
+                            {
+                                "sheet_name": str(sname),
+                                "table_name": table_name,
+                                "row_count": row_count,
+                            }
+                        )
+                except Exception:
+                    for tbl in created_tables:
+                        drop_staging_table(tbl)
+                    raise
 
                 if not imported:
                     raise ValueError("Seçilen Excel sayfalarında aktarılacak veri bulunamadı.")
@@ -489,6 +719,7 @@ class FileConnector(StagingTableConnector):
         mode: str = "replace",
         sheet_name: Optional[str] = None,
     ) -> tuple[str, int]:
+        FileConnector.validate_file_bytes(file_bytes)
         lower_name = filename.lower()
 
         def _parse_and_load() -> tuple[str, int]:
@@ -748,28 +979,42 @@ class RestApiConnector(StagingTableConnector):
             return [current]
         raise ValueError("API yanıtı tablo formatına dönüştürülebilir bir JSON listesi içermiyor.")
 
-    async def test_connection(self) -> tuple[bool, str]:
+    async def _fetch_records(self, timeout: float = 15.0) -> list[dict[str, Any]]:
         url = self.meta.get("url")
         if not url:
-            return False, "API URL adresi belirtilmedi."
+            raise ValueError("API URL adresi belirtilmedi.")
+
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            status_code, resp_headers, body_bytes, _ = await _safe_http_get(
+                client,
+                url,
+                headers=self._build_headers(),
+                max_bytes=MAX_API_RESPONSE_BYTES,
+                timeout=timeout,
+            )
+
+        if status_code >= 400:
+            raise ValueError(f"Uzak API HTTP {status_code} hata kodu döndürdü.")
+
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.get(url, headers=self._build_headers())
-                resp.raise_for_status()
-                records = self._extract_records(resp.json())
+            payload = json.loads(_decode_http_body(body_bytes, resp_headers))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"API yanıtı geçerli bir JSON değil: {exc}") from exc
+
+        records = self._extract_records(payload)
+        if len(records) > MAX_INGEST_ROWS:
+            raise ValueError(f"API yanıtı maksimum satır sınırını ({MAX_INGEST_ROWS:,}) aşıyor.")
+        return records
+
+    async def test_connection(self) -> tuple[bool, str]:
+        try:
+            records = await self._fetch_records(timeout=10.0)
             return True, f"API bağlantısı başarılı ({len(records)} kayıt okundu)."
         except Exception as exc:
             return False, f"REST API hatası: {exc}"
 
     async def sync_to_staging(self, existing_table: Optional[str] = None) -> tuple[str, int]:
-        url = self.meta.get("url")
-        if not url:
-            raise ValueError("API URL adresi belirtilmedi.")
-
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.get(url, headers=self._build_headers())
-            resp.raise_for_status()
-            records = self._extract_records(resp.json())
+        records = await self._fetch_records(timeout=15.0)
 
         def _normalize_and_store() -> tuple[str, int]:
             df = pd.json_normalize(records, sep="_")
@@ -944,9 +1189,13 @@ class NewsWebConnector(StagingTableConnector):
                 u = f"https://{u}"
             if u not in urls:
                 urls.append(u)
-        return urls
+        return urls[:15]
 
     def _parse_rss_or_atom(self, xml_text: str, domain: str) -> list[dict[str, Any]]:
+        lowered_head = xml_text[:2000].lower()
+        if "<!doctype" in lowered_head or "<!entity" in lowered_head:
+            return []
+
         try:
             root = ET.fromstring(xml_text.strip().encode("utf-8", errors="ignore"))
         except Exception:
@@ -1014,14 +1263,22 @@ class NewsWebConnector(StagingTableConnector):
         return articles
 
     async def _fetch_single_site(self, client: httpx.AsyncClient, url: str) -> list[dict[str, Any]]:
-        parsed = urlparse(url)
-        domain = (parsed.netloc or url).replace("www.", "")
+        status_code, resp_headers, body_bytes, final_url = await _safe_http_get(
+            client,
+            url,
+            headers=self._headers(),
+            max_bytes=MAX_NEWS_RESPONSE_BYTES,
+            timeout=15.0,
+        )
+        if status_code >= 400:
+            raise ValueError(f"HTTP {status_code} hatası döndü.")
+
+        parsed = urlparse(final_url)
+        domain = (parsed.netloc or final_url).replace("www.", "")
         base_root = f"{parsed.scheme}://{parsed.netloc}"
 
-        resp = await client.get(url, headers=self._headers())
-        resp.raise_for_status()
-        content_type = resp.headers.get("content-type", "").lower()
-        body = resp.text
+        content_type = resp_headers.get("content-type", "").lower()
+        body = _decode_http_body(body_bytes, resp_headers)
 
         stripped_head = body.lstrip()[:200].lower()
         if any(k in content_type for k in ("xml", "rss", "atom")) or stripped_head.startswith(("<?xml", "<rss", "<feed")):
@@ -1031,13 +1288,13 @@ class NewsWebConnector(StagingTableConnector):
 
         if "json" in content_type or stripped_head.startswith("["):
             try:
-                wp_articles = self._parse_wp_json(resp.json(), domain)
+                wp_articles = self._parse_wp_json(json.loads(body), domain)
                 if wp_articles:
                     return wp_articles
             except Exception:
                 pass
 
-        parser = _HtmlNewsParser(url)
+        parser = _HtmlNewsParser(final_url)
         try:
             parser.feed(body)
         except Exception:
@@ -1051,18 +1308,33 @@ class NewsWebConnector(StagingTableConnector):
 
         for feed_url in candidate_feeds[:5]:
             try:
-                f_resp = await client.get(feed_url, headers=self._headers(), timeout=8.0)
-                if f_resp.status_code == 200:
-                    rss_articles = self._parse_rss_or_atom(f_resp.text, domain)
+                f_status, f_headers, f_bytes, _ = await _safe_http_get(
+                    client,
+                    feed_url,
+                    headers=self._headers(),
+                    max_bytes=MAX_NEWS_RESPONSE_BYTES,
+                    timeout=8.0,
+                )
+                if f_status == 200:
+                    rss_articles = self._parse_rss_or_atom(_decode_http_body(f_bytes, f_headers), domain)
                     if rss_articles:
                         return rss_articles
             except Exception:
                 continue
 
         try:
-            wp_resp = await client.get(f"{base_root}/wp-json/wp/v2/posts?per_page=50", headers=self._headers(), timeout=8.0)
-            if wp_resp.status_code == 200:
-                wp_articles = self._parse_wp_json(wp_resp.json(), domain)
+            wp_status, wp_headers, wp_bytes, _ = await _safe_http_get(
+                client,
+                f"{base_root}/wp-json/wp/v2/posts?per_page=50",
+                headers=self._headers(),
+                max_bytes=MAX_NEWS_RESPONSE_BYTES,
+                timeout=8.0,
+            )
+            if wp_status == 200:
+                wp_articles = self._parse_wp_json(
+                    json.loads(_decode_http_body(wp_bytes, wp_headers)),
+                    domain,
+                )
                 if wp_articles:
                     return wp_articles
         except Exception:
@@ -1089,143 +1361,96 @@ class NewsWebConnector(StagingTableConnector):
     async def _collect_and_filter(self) -> tuple[list[dict[str, Any]], int, int, list[str]]:
         urls = self._parse_urls()
         if not urls:
-            raise ValueError("En az bir haber sitesi veya RSS URL adresi girilmelidir.")
+            raise ValueError("En az bir haber sitesi veya RSS adresi belirtilmelidir.")
 
         keywords = self._parse_list_field(self.meta.get("keywords"))
         exclude_keywords = self._parse_list_field(self.meta.get("exclude_keywords"))
-        match_mode = (self.meta.get("match_mode") or "any").lower()
-        search_scope = (self.meta.get("search_scope") or "title_and_summary").lower()
-        max_items = max(10, min(int(self.meta.get("max_items") or 200), 1000))
+        kw_pairs = [(kw, _tr_lower(kw)) for kw in keywords]
+        excl_lowers = [_tr_lower(kw) for kw in exclude_keywords]
 
-        all_articles: list[dict[str, Any]] = []
+        raw_articles: list[dict[str, Any]] = []
         errors: list[str] = []
+        succeeded_sites = 0
 
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-            for url in urls:
-                try:
-                    fetched = await self._fetch_single_site(client, url)
-                    all_articles.extend(fetched)
-                except Exception as exc:
-                    errors.append(f"{url}: {exc}")
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+            results = await asyncio.gather(
+                *[self._fetch_single_site(client, u) for u in urls],
+                return_exceptions=True,
+            )
 
-        if not all_articles and errors:
-            raise ValueError("Haber kaynaklarına erişilemedi: " + " | ".join(errors))
+        for url, res in zip(urls, results):
+            if isinstance(res, Exception):
+                errors.append(f"{url}: {res}")
+                continue
+            succeeded_sites += 1
+            raw_articles.extend(res)
 
-        dedup_articles: list[dict[str, Any]] = []
-        seen_keys: set[str] = set()
-        for art in all_articles:
-            dedup_key = art.get("haber_linki") or f"{art.get('kaynak_site')}|{art.get('baslik')}"
+        if not raw_articles and errors:
+            raise ValueError("Haber kaynaklarına erişilemedi: " + " | ".join(errors[:3]))
+
+        seen_keys: set[tuple[str, str]] = set()
+        filtered: list[dict[str, Any]] = []
+        fetched_at = datetime.utcnow().replace(microsecond=0)
+
+        for art in raw_articles:
+            title = str(art.get("baslik") or "").strip()
+            link = str(art.get("haber_linki") or "").strip()
+            if not title:
+                continue
+
+            dedup_key = (link or title, _tr_lower(title))
             if dedup_key in seen_keys:
                 continue
             seen_keys.add(dedup_key)
-            dedup_articles.append(art)
 
-        filtered_rows: list[dict[str, Any]] = []
-        unique_matched = 0
-        now_fallback = datetime.utcnow().replace(microsecond=0)
-
-        for art in dedup_articles:
-            haystack = art["baslik"] if search_scope == "title_only" else f"{art['baslik']} {art['ozet']}"
-            norm_haystack = _tr_lower(haystack)
-
-            if exclude_keywords and any(_tr_lower(ex) in norm_haystack for ex in exclude_keywords):
+            haystack = _tr_lower(f"{title} {art.get('ozet') or ''}")
+            if excl_lowers and any(ex in haystack for ex in excl_lowers):
                 continue
 
-            pub_dt = art.get("yayin_tarihi") or now_fallback
-            donem = pub_dt.strftime("%Y-%m")
+            matched_kws: list[str] = []
+            if kw_pairs:
+                matched_kws = [orig for orig, low in kw_pairs if low in haystack]
+                if not matched_kws:
+                    continue
 
-            if not keywords:
-                unique_matched += 1
-                filtered_rows.append(
-                    {
-                        "yayin_tarihi": pub_dt,
-                        "donem": donem,
-                        "kaynak_site": art["kaynak_site"],
-                        "eslesen_kelime": "Genel",
-                        "tum_eslesmeler": "Genel",
-                        "baslik": art["baslik"],
-                        "ozet": art["ozet"],
-                        "haber_linki": art["haber_linki"],
-                        "haber_sayisi": 1,
-                    }
-                )
-            else:
-                matched = [kw for kw in keywords if _tr_lower(kw) in norm_haystack]
-                if match_mode == "all":
-                    if len(matched) < len(keywords):
-                        continue
-                    unique_matched += 1
-                    joined = " + ".join(matched)
-                    filtered_rows.append(
-                        {
-                            "yayin_tarihi": pub_dt,
-                            "donem": donem,
-                            "kaynak_site": art["kaynak_site"],
-                            "eslesen_kelime": joined,
-                            "tum_eslesmeler": ", ".join(matched),
-                            "baslik": art["baslik"],
-                            "ozet": art["ozet"],
-                            "haber_linki": art["haber_linki"],
-                            "haber_sayisi": 1,
-                        }
-                    )
-                else:
-                    if not matched:
-                        continue
-                    unique_matched += 1
-                    all_matched_str = ", ".join(matched)
-                    for kw in matched:
-                        filtered_rows.append(
-                            {
-                                "yayin_tarihi": pub_dt,
-                                "donem": donem,
-                                "kaynak_site": art["kaynak_site"],
-                                "eslesen_kelime": kw,
-                                "tum_eslesmeler": all_matched_str,
-                                "baslik": art["baslik"],
-                                "ozet": art["ozet"],
-                                "haber_linki": art["haber_linki"],
-                                "haber_sayisi": 1,
-                            }
-                        )
+            filtered.append(
+                {
+                    "kaynak_site": art.get("kaynak_site") or "",
+                    "baslik": title,
+                    "ozet": art.get("ozet") or "",
+                    "haber_linki": link,
+                    "yayin_tarihi": art.get("yayin_tarihi"),
+                    "eslesen_kelime": ", ".join(matched_kws) if matched_kws else "Genel",
+                    "cekilme_tarihi": fetched_at,
+                }
+            )
 
-            if len(filtered_rows) >= max_items:
-                break
-
-        return filtered_rows[:max_items], len(dedup_articles), unique_matched, errors
+        filtered.sort(
+            key=lambda x: x["yayin_tarihi"] or datetime.min,
+            reverse=True,
+        )
+        return filtered, len(raw_articles), succeeded_sites, errors
 
     async def test_connection(self) -> tuple[bool, str]:
         try:
-            rows, total_scanned, unique_matched, errors = await self._collect_and_filter()
-        except Exception as exc:
-            return False, f"Haber kaynağı hatası: {exc}"
-
-        if total_scanned == 0:
-            return False, "Siteye bağlanıldı fakat okunabilir haber başlığı/RSS akışı bulunamadı."
-
-        if not rows:
+            filtered, total_scanned, ok_sites, errors = await self._collect_and_filter()
+            warn = f" ({len(errors)} kaynak hata verdi)" if errors else ""
             return (
-                False,
-                f"{total_scanned} haber tarandı ancak girdiğiniz anahtar kelimelerle eşleşen haber bulunamadı. "
-                "Kelimeleri genişleterek veya boş bırakarak tekrar deneyebilirsiniz.",
+                True,
+                f"{ok_sites} kaynak tarandı: {total_scanned} haber bulundu, {len(filtered)} haber eşleşti{warn}.",
             )
-
-        warn_suffix = f" (Uyarı: {len(errors)} adrese ulaşılamadı)" if errors else ""
-        return (
-            True,
-            f"Bağlantı başarılı: {total_scanned} haber tarandı, {unique_matched} tekil haberde "
-            f"{len(rows)} filtrelenmiş kayıt bulundu.{warn_suffix}",
-        )
+        except Exception as exc:
+            return False, f"Haber/Web kaynağı hatası: {exc}"
 
     async def sync_to_staging(self, existing_table: Optional[str] = None) -> tuple[str, int]:
-        rows, total_scanned, _, _ = await self._collect_and_filter()
-        if not rows:
+        filtered, total_scanned, _, _ = await self._collect_and_filter()
+        if not filtered:
             raise ValueError(
-                f"{total_scanned} haber tarandı ancak anahtar kelimelerle eşleşen kayıt bulunamadı."
+                f"Belirtilen anahtar kelimelerle eşleşen haber bulunamadı (taranan: {total_scanned} haber)."
             )
 
         def _store() -> tuple[str, int]:
-            df = pd.DataFrame(rows)
+            df = pd.DataFrame(filtered)
             table_name = existing_table or f"news_{uuid.uuid4().hex[:8]}"
             row_count = _write_dataframe_to_staging(df, table_name, mode="replace")
             return table_name, row_count
@@ -1236,38 +1461,48 @@ class NewsWebConnector(StagingTableConnector):
         table_name = self.meta.get("target_table", "")
         return await self._discover_single_staging_table(table_name)
 
+
+def get_connector(datasource: DataSource) -> BaseConnector:
+    """DataSource kaydına göre ilgili bağlayıcı nesnesini üretir."""
+    plain_secret = decrypt_secret(datasource.encrypted_secret) if datasource.encrypted_secret else None
+    meta = datasource.connection_meta or {}
+
+    if datasource.source_type == "postgresql":
+        return PostgresConnector("postgresql", meta, plain_secret)
+    if datasource.source_type == "file":
+        return FileConnector("file", meta, None)
+    if datasource.source_type == "rest_api":
+        return RestApiConnector("rest_api", meta, plain_secret)
+    if datasource.source_type == "news_web":
+        return NewsWebConnector("news_web", meta, None)
+
+    raise ValueError(f"Desteklenmeyen veri kaynağı türü: {datasource.source_type}")
+
+
 def drop_staging_table(table_name: Optional[str]) -> None:
-    """Kaynak silindiğinde imported_data altındaki geçici tabloyu kaldırır."""
+    """imported_data şemasındaki tek bir geçici/staging tabloyu güvenli biçimde siler."""
     if not table_name:
         return
     safe_tbl = sanitize_identifier(table_name, "tbl")
     with sync_engine.begin() as conn:
-        conn.execute(text(f'DROP TABLE IF EXISTS imported_data."{safe_tbl}" CASCADE'))
+        conn.execute(text(f'DROP TABLE IF EXISTS imported_data."{safe_tbl}"'))
 
 
 def drop_staging_tables(connection_meta: Optional[dict[str, Any]]) -> None:
-    """Kaynak silindiğinde imported_data altındaki tüm ilişkili tabloları kaldırır."""
+    """Bir veri kaynağına bağlı tüm staging tablolarını (tekli veya çoklu Excel sayfaları) temizler."""
     if not connection_meta:
         return
-    tables_to_drop: set[str] = set()
-    if connection_meta.get("target_table"):
-        tables_to_drop.add(connection_meta["target_table"])
-    for item in connection_meta.get("target_tables") or []:
-        if isinstance(item, dict) and item.get("table_name"):
-            tables_to_drop.add(item["table_name"])
-    for tbl in tables_to_drop:
+    tables: list[str] = []
+    target_tables = connection_meta.get("target_tables")
+    if isinstance(target_tables, list):
+        for entry in target_tables:
+            if isinstance(entry, dict) and entry.get("table_name"):
+                tname = str(entry["table_name"])
+                if tname not in tables:
+                    tables.append(tname)
+    single = connection_meta.get("target_table")
+    if single and str(single) not in tables:
+        tables.append(str(single))
+
+    for tbl in tables:
         drop_staging_table(tbl)
-
-
-def get_connector(datasource: DataSource) -> BaseConnector:
-    """DataSource modelinden uygun Connector nesnesini üreten Fabrika (Factory) metodu."""
-    plain_secret = decrypt_secret(datasource.encrypted_secret)
-    if datasource.source_type == "postgresql":
-        return PostgresConnector("postgresql", datasource.connection_meta, plain_secret)
-    if datasource.source_type == "file":
-        return FileConnector("file", datasource.connection_meta, None)
-    if datasource.source_type == "rest_api":
-        return RestApiConnector("rest_api", datasource.connection_meta, plain_secret)
-    if datasource.source_type == "news_web":
-        return NewsWebConnector("news_web", datasource.connection_meta, None)
-    raise ValueError(f"Desteklenmeyen kaynak türü: {datasource.source_type}")

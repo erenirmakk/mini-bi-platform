@@ -22,7 +22,12 @@ from app.report_schemas import (
     ReportPreviewRequest,
     ReportUpdate,
 )
-from app.security import get_current_user, require_roles
+from app.security import (
+    ensure_can_manage_scoped_resource,
+    get_current_user,
+    require_roles,
+    resolve_scoped_department_id,
+)
 
 router = APIRouter(prefix="/api/reports", tags=["Reports"])
 
@@ -42,6 +47,34 @@ def _report_to_out(rep: Report) -> ReportOut:
     )
 
 
+async def _get_authorized_report_and_datasource(
+    db: AsyncSession,
+    report_id: int,
+    current_user: User,
+) -> tuple[Report, DataSource, Optional[set[int]]]:
+    """Raporu ve bağlı veri kaynağını birlikte yükleyip her ikisinin de birim yetkisini doğrular."""
+    stmt = select(Report).options(selectinload(Report.datasource)).where(Report.id == report_id)
+    report = (await db.execute(stmt)).scalar_one_or_none()
+    if not report:
+        raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
+
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, report.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu rapora erişim yetkiniz yok.")
+
+    ds = report.datasource or await db.get(DataSource, report.datasource_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="Bağlı veri kaynağı bulunamadı.")
+
+    if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
+        raise HTTPException(
+            status_code=403,
+            detail="Bu raporun kullandığı veri kaynağına erişim yetkiniz yok.",
+        )
+
+    return report, ds, allowed_ids
+
+
 @router.get("", response_model=list[ReportOut])
 async def list_reports(
     db: AsyncSession = Depends(get_db),
@@ -54,6 +87,10 @@ async def list_reports(
         _report_to_out(r)
         for r in result.scalars().all()
         if can_access_scoped_resource(current_user, r.department_id, allowed_ids)
+        and (
+            r.datasource is None
+            or can_access_scoped_resource(current_user, r.datasource.department_id, allowed_ids)
+        )
     ]
 
 
@@ -63,13 +100,7 @@ async def get_report(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    stmt = select(Report).options(selectinload(Report.datasource)).where(Report.id == report_id)
-    report = (await db.execute(stmt)).scalar_one_or_none()
-    if not report:
-        raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
-    allowed_ids = await get_allowed_department_ids(db, current_user)
-    if not can_access_scoped_resource(current_user, report.department_id, allowed_ids):
-        raise HTTPException(status_code=403, detail="Bu rapora erişim yetkiniz yok.")
+    report, _, _ = await _get_authorized_report_and_datasource(db, report_id, current_user)
     return _report_to_out(report)
 
 
@@ -88,8 +119,15 @@ async def preview_report(
         raise HTTPException(status_code=403, detail="Bu veri kaynağını sorgulama yetkiniz yok.")
 
     try:
-        data = await execute_dynamic_query(ds, payload.query_config, force_refresh=payload.force_refresh)
+        data = await execute_dynamic_query(
+            ds,
+            payload.query_config,
+            force_refresh=payload.force_refresh,
+            user=current_user,
+        )
         return {"chart_type": payload.chart_type, **data}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -109,9 +147,7 @@ async def create_report(
     if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
         raise HTTPException(status_code=403, detail="Bu veri kaynağına erişim yetkiniz yok.")
 
-    if current_user.role != "admin" and current_user.department_id is not None:
-        if payload.department_id not in (allowed_ids or set()):
-            raise HTTPException(status_code=403, detail="Yalnızca kendi biriminiz kapsamında rapor oluşturabilirsiniz.")
+    target_dept_id = resolve_scoped_department_id(payload.department_id, current_user, allowed_ids)
 
     report = Report(
         name=payload.name,
@@ -119,7 +155,7 @@ async def create_report(
         datasource_id=payload.datasource_id,
         chart_type=payload.chart_type,
         query_config=payload.query_config.model_dump(),
-        department_id=payload.department_id,
+        department_id=target_dept_id,
         created_by=current_user.id,
     )
     db.add(report)
@@ -153,8 +189,13 @@ async def update_report(
         raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
 
     allowed_ids = await get_allowed_department_ids(db, current_user)
-    if not can_access_scoped_resource(current_user, report.department_id, allowed_ids):
-        raise HTTPException(status_code=403, detail="Bu raporu düzenleme yetkiniz yok.")
+    ensure_can_manage_scoped_resource(
+        current_user,
+        report.department_id,
+        report.created_by,
+        allowed_ids,
+        resource_label="rapor",
+    )
 
     if payload.name is not None:
         report.name = payload.name
@@ -164,6 +205,8 @@ async def update_report(
         ds = await db.get(DataSource, payload.datasource_id)
         if not ds:
             raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+        if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
+            raise HTTPException(status_code=403, detail="Seçilen veri kaynağına erişim yetkiniz yok.")
         report.datasource_id = payload.datasource_id
         report.datasource = ds
     if payload.chart_type is not None:
@@ -171,10 +214,9 @@ async def update_report(
     if payload.query_config is not None:
         report.query_config = payload.query_config.model_dump()
     if "department_id" in payload.model_fields_set:
-        if current_user.role != "admin" and current_user.department_id is not None:
-            if payload.department_id not in (allowed_ids or set()):
-                raise HTTPException(status_code=403, detail="Yalnızca kendi biriminiz kapsamında yetkilendirebilirsiniz.")
-        report.department_id = payload.department_id
+        report.department_id = resolve_scoped_department_id(
+            payload.department_id, current_user, allowed_ids
+        )
 
     await log_audit(
         db,
@@ -202,8 +244,13 @@ async def delete_report(
         raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
 
     allowed_ids = await get_allowed_department_ids(db, current_user)
-    if not can_access_scoped_resource(current_user, report.department_id, allowed_ids):
-        raise HTTPException(status_code=403, detail="Bu raporu silme yetkiniz yok.")
+    ensure_can_manage_scoped_resource(
+        current_user,
+        report.department_id,
+        report.created_by,
+        allowed_ids,
+        resource_label="rapor",
+    )
 
     rep_name = report.name
     await db.delete(report)
@@ -226,17 +273,7 @@ async def execute_saved_report(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    report = await db.get(Report, report_id)
-    if not report:
-        raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
-
-    allowed_ids = await get_allowed_department_ids(db, current_user)
-    if not can_access_scoped_resource(current_user, report.department_id, allowed_ids):
-        raise HTTPException(status_code=403, detail="Bu rapora erişim yetkiniz yok.")
-
-    ds = await db.get(DataSource, report.datasource_id)
-    if not ds:
-        raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+    report, ds, _ = await _get_authorized_report_and_datasource(db, report_id, current_user)
 
     try:
         config = QueryConfig(**report.query_config)
@@ -246,8 +283,11 @@ async def execute_saved_report(
             global_date_from=payload.global_date_from,
             global_date_to=payload.global_date_to,
             force_refresh=payload.force_refresh,
+            user=current_user,
         )
         return {"report_id": report.id, "name": report.name, "chart_type": report.chart_type, **data}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -260,17 +300,7 @@ async def drilldown_saved_report(
     current_user: User = Depends(get_current_user),
 ):
     """Grafikteki seçili kategoriye (boyut değerine) ait ham tablo kayıtlarını getirir."""
-    report = await db.get(Report, report_id)
-    if not report:
-        raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
-
-    allowed_ids = await get_allowed_department_ids(db, current_user)
-    if not can_access_scoped_resource(current_user, report.department_id, allowed_ids):
-        raise HTTPException(status_code=403, detail="Bu rapora erişim yetkiniz yok.")
-
-    ds = await db.get(DataSource, report.datasource_id)
-    if not ds:
-        raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+    report, ds, _ = await _get_authorized_report_and_datasource(db, report_id, current_user)
 
     try:
         config = QueryConfig(**report.query_config)
@@ -284,6 +314,8 @@ async def drilldown_saved_report(
             user=current_user,
         )
         return {"report_id": report.id, "report_name": report.name, **result}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -298,17 +330,7 @@ async def export_drilldown_data(
     current_user: User = Depends(get_current_user),
 ):
     """Detaya inilen alt kayıtları CSV veya Excel (.xlsx) dosyası olarak indirir."""
-    report = await db.get(Report, report_id)
-    if not report:
-        raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
-
-    allowed_ids = await get_allowed_department_ids(db, current_user)
-    if not can_access_scoped_resource(current_user, report.department_id, allowed_ids):
-        raise HTTPException(status_code=403, detail="Bu raporu dışa aktarma yetkiniz yok.")
-
-    ds = await db.get(DataSource, report.datasource_id)
-    if not ds:
-        raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+    report, ds, _ = await _get_authorized_report_and_datasource(db, report_id, current_user)
 
     try:
         config = QueryConfig(**report.query_config)
@@ -321,6 +343,8 @@ async def export_drilldown_data(
             limit=2000,
             user=current_user,
         )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -379,25 +403,21 @@ async def export_report_data(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    report = await db.get(Report, report_id)
-    if not report:
-        raise HTTPException(status_code=404, detail="Rapor bulunamadı.")
+    report, ds, _ = await _get_authorized_report_and_datasource(db, report_id, current_user)
 
-    allowed_ids = await get_allowed_department_ids(db, current_user)
-    if not can_access_scoped_resource(current_user, report.department_id, allowed_ids):
-        raise HTTPException(status_code=403, detail="Bu raporu dışa aktarma yetkiniz yok.")
-
-    ds = await db.get(DataSource, report.datasource_id)
-    if not ds:
-        raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
-
-    config = QueryConfig(**report.query_config)
-    result = await execute_dynamic_query(
-        ds,
-        config,
-        global_date_from=global_date_from,
-        global_date_to=global_date_to,
-    )
+    try:
+        config = QueryConfig(**report.query_config)
+        result = await execute_dynamic_query(
+            ds,
+            config,
+            global_date_from=global_date_from,
+            global_date_to=global_date_to,
+            user=current_user,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     await log_audit(
         db,

@@ -16,6 +16,7 @@ from app.models import AuditLog, User
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
 ALGORITHM = "HS256"
+VALID_ROLES = {"admin", "analyst", "viewer"}
 
 
 def hash_password(password: str) -> str:
@@ -74,7 +75,7 @@ async def get_current_user(
         result = await db.execute(select(User).where(User.email == str(sub)))
 
     user = result.scalar_one_or_none()
-    if user is None:
+    if user is None or not getattr(user, "is_active", True):
         raise credentials_exception
     return user
 
@@ -98,7 +99,7 @@ def require_roles(*allowed_roles):
     return role_checker
 
 
-# --- Kurumsal Birim Kapsamı (Department Scoping) ve Denetim İzi (Audit Log) ---
+# --- Kurumsal Birim Kapsamı (Department Scoping) ve Merkezi Yetki Yardımcıları ---
 
 
 def apply_department_scope(stmt, model, user: User):
@@ -126,7 +127,7 @@ def check_department_access(resource_department_id: Optional[int], user: User) -
 
 
 def resolve_target_department_id(requested_department_id: Optional[int], user: User) -> Optional[int]:
-    """Yeni kayıt oluşturulurken atanacak department_id değerini kullanıcı yetkisine göre belirler."""
+    """Yeni kayıt oluşturulurken atanacak department_id değerini düz birim kuralına göre belirler."""
     if user.role == "admin":
         return requested_department_id
     if requested_department_id is not None and requested_department_id != user.department_id:
@@ -135,6 +136,78 @@ def resolve_target_department_id(requested_department_id: Optional[int], user: U
             detail="Yalnızca kendi biriminiz adına kayıt oluşturabilirsiniz.",
         )
     return user.department_id
+
+
+def resolve_scoped_department_id(
+    requested_department_id: Optional[int],
+    user: User,
+    allowed_ids: Optional[set[int]],
+) -> Optional[int]:
+    """
+    Hiyerarşik birim yapısına göre oluşturma/güncelleme sırasında hedef department_id değerini doğrular.
+    - Admin: Kurumsal genel (None) veya herhangi bir birim seçebilir.
+    - Admin dışı: Kurumsal genel kayıt açamaz; boş gönderirse kendi birimi atanır.
+      Seçilen birim kendi birim ağacında (allowed_ids) değilse 403 döner.
+    """
+    if user.role == "admin":
+        return requested_department_id
+
+    if user.department_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Kayıt oluşturmak için hesabınıza bir birim atanmış olmalıdır.",
+        )
+
+    if requested_department_id is None:
+        return user.department_id
+
+    valid_scope = allowed_ids if allowed_ids is not None else {user.department_id}
+    if requested_department_id not in valid_scope:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Yalnızca yetkili olduğunuz birim kapsamı adına işlem yapabilirsiniz.",
+        )
+    return requested_department_id
+
+
+def ensure_can_manage_scoped_resource(
+    user: User,
+    resource_department_id: Optional[int],
+    created_by: Optional[int],
+    allowed_ids: Optional[set[int]],
+    *,
+    resource_label: str = "kaynak",
+) -> None:
+    """
+    Rapor veya dashboard üzerinde düzenleme/silme yetkisini tek merkezden doğrular.
+    - Admin her kaynağı yönetebilir.
+    - Viewer hiçbir kaynağı değiştiremez.
+    - Kurumsal genel (department_id=None) kaynakları yalnızca admin (veya oluşturan analist) değiştirebilir.
+    - Birime ait kaynakları yalnızca o birim hiyerarşisindeki analist/admin değiştirebilir.
+    """
+    if user.role == "admin":
+        return
+
+    if user.role != "analyst":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Bu {resource_label} üzerinde değişiklik yapma yetkiniz bulunmuyor.",
+        )
+
+    if resource_department_id is None:
+        if created_by != user.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Kurumsal genel kapsamlı {resource_label} yalnızca yöneticiler tarafından değiştirilebilir.",
+            )
+        return
+
+    valid_scope = allowed_ids if allowed_ids is not None else ({user.department_id} if user.department_id else set())
+    if resource_department_id not in valid_scope:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Farklı birime ait {resource_label} üzerinde değişiklik yapamazsınız.",
+        )
 
 
 def extract_client_ip(request: Optional[Request]) -> Optional[str]:

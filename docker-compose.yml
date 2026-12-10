@@ -3,16 +3,16 @@ services:
     image: postgres:15-alpine
     container_name: minibi_postgres
     environment:
-      POSTGRES_USER: bi_admin
-      POSTGRES_PASSWORD: bi_admin_password
-      POSTGRES_DB: minibi_db
+      POSTGRES_USER: ${POSTGRES_USER:-bi_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bi_admin_password}
+      POSTGRES_DB: ${POSTGRES_DB:-minibi_db}
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
       - ./backend/init.sql:/docker-entrypoint-initdb.d/init.sql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U bi_admin -d minibi_db"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-bi_admin} -d ${POSTGRES_DB:-minibi_db}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -21,7 +21,7 @@ services:
     image: redis:7-alpine
     container_name: minibi_redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -34,16 +34,35 @@ services:
     ports:
       - "18000:8000"
     environment:
-      DATABASE_URL: postgresql+asyncpg://bi_admin:bi_admin_password@db:5432/minibi_db
-      READONLY_DATABASE_URL: postgresql://bi_readonly:readonly_pass@db:5432/minibi_db
-      SYNC_DATABASE_URL: postgresql://bi_admin:bi_admin_password@db:5432/minibi_db
-      REDIS_URL: redis://redis:6379/0
-      SECRET_KEY: super-secret-jwt-key-change-in-production
-      FERNET_KEY: ZmVybmV0X2tleV9mb3JfbWluaV9iaV9wcm9qZWN0XzE=
-      APP_ENV: "development"
-      ENABLE_DEMO_SEED: "true"
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://bi_admin:bi_admin_password@db:5432/minibi_db}
+      READONLY_DATABASE_URL: ${READONLY_DATABASE_URL:-postgresql://bi_readonly:readonly_pass@db:5432/minibi_db}
+      SYNC_DATABASE_URL: ${SYNC_DATABASE_URL:-postgresql://bi_admin:bi_admin_password@db:5432/minibi_db}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SECRET_KEY: ${SECRET_KEY:-super-secret-jwt-key-change-in-production}
+      FERNET_KEY: ${FERNET_KEY:-ZmVybmV0X2tleV9mb3JfbWluaV9iaV9wcm9qZWN0XzE=}
+      APP_ENV: ${APP_ENV:-development}
+      ENABLE_DEMO_SEED: ${ENABLE_DEMO_SEED:-true}
+      AUTO_CREATE_SCHEMA: ${AUTO_CREATE_SCHEMA:-true}
+      ENABLE_BACKGROUND_WORKER: ${ENABLE_BACKGROUND_WORKER:-true}
+      ALLOW_PRIVATE_NETWORK_CONNECTORS: ${ALLOW_PRIVATE_NETWORK_CONNECTORS:-false}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      INITIAL_ADMIN_EMAIL: ${INITIAL_ADMIN_EMAIL:-}
+      INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
+      INITIAL_ADMIN_NAME: ${INITIAL_ADMIN_NAME:-Sistem Yöneticisi}
     volumes:
       - ./backend:/app
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health/ready', timeout=3).status == 200 else 1)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     depends_on:
       db:
         condition: service_healthy
@@ -59,7 +78,8 @@ services:
       - ./frontend:/app
       - /app/node_modules
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 
 volumes:
   pg_data:

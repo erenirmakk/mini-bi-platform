@@ -48,7 +48,8 @@ class DataSource(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
     department = relationship("Department")
-    reports = relationship("Report", back_populates="datasource", cascade="all, delete-orphan")
+    # Sessiz cascade silme kapatıldı; silme akışı datasources router'ında bağımlılık kontrolüyle yönetilir
+    reports = relationship("Report", back_populates="datasource", passive_deletes=True)
 
 
 class Report(Base):
@@ -57,7 +58,7 @@ class Report(Base):
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(150), nullable=False)
     description = Column(Text, nullable=True)
-    datasource_id = Column(Integer, ForeignKey("data_sources.id", ondelete="CASCADE"), nullable=False)
+    datasource_id = Column(Integer, ForeignKey("data_sources.id", ondelete="RESTRICT"), nullable=False)
     chart_type = Column(String(50), nullable=False)
     query_config = Column(JSON, nullable=False)
     department_id = Column(Integer, ForeignKey("departments.id", ondelete="SET NULL"), nullable=True)
