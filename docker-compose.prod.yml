@@ -1,0 +1,109 @@
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: minibi_postgres_prod
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER tanımlanmalıdır}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD tanımlanmalıdır}
+      POSTGRES_DB: ${POSTGRES_DB:-minibi_db}
+    volumes:
+      - pg_data_prod:/var/lib/postgresql/data
+      - ./backend/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB:-minibi_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  redis:
+    image: redis:7-alpine
+    container_name: minibi_redis_prod
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - redis_data_prod:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  backend:
+    build:
+      context: ./backend
+      target: production
+    container_name: minibi_backend_prod
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL tanımlanmalıdır}
+      READONLY_DATABASE_URL: ${READONLY_DATABASE_URL:?READONLY_DATABASE_URL tanımlanmalıdır}
+      SYNC_DATABASE_URL: ${SYNC_DATABASE_URL:?SYNC_DATABASE_URL tanımlanmalıdır}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SECRET_KEY: ${SECRET_KEY:?SECRET_KEY tanımlanmalıdır}
+      FERNET_KEY: ${FERNET_KEY:?FERNET_KEY tanımlanmalıdır}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-480}
+      APP_ENV: production
+      ENABLE_DEMO_SEED: "false"
+      AUTO_CREATE_SCHEMA: ${AUTO_CREATE_SCHEMA:-true}
+      ENABLE_BACKGROUND_WORKER: ${ENABLE_BACKGROUND_WORKER:-true}
+      ALLOW_PRIVATE_NETWORK_CONNECTORS: ${ALLOW_PRIVATE_NETWORK_CONNECTORS:-false}
+      ALLOWED_CONNECTOR_HOSTS: ${ALLOWED_CONNECTOR_HOSTS:-}
+      ALLOWED_HTTP_PORTS: ${ALLOWED_HTTP_PORTS:-80,443,8080,8443}
+      CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS tanımlanmalıdır}
+      INITIAL_ADMIN_EMAIL: ${INITIAL_ADMIN_EMAIL:-}
+      INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
+      INITIAL_ADMIN_NAME: ${INITIAL_ADMIN_NAME:-Sistem Yöneticisi}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health/ready', timeout=3).status == 200 else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  frontend:
+    build:
+      context: ./frontend
+      target: production
+    container_name: minibi_frontend_prod
+    restart: unless-stopped
+    ports:
+      - "${APP_HTTP_PORT:-80}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  pg_data_prod:
+  redis_data_prod:

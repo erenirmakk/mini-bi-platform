@@ -118,7 +118,7 @@ export default function Dashboard() {
   const [kioskRotateSec, setKioskRotateSec] = useState(0);
 
   // Çapraz Filtreleme (Cross-Filter) ve Tıklama Modu
-  const [interactionMode, setInteractionMode] = useState('cross_filter');
+  const [interactionMode, setInteractionMode] = useState('drill_down'); // 'drill_down' veya 'cross_filter'
   const [crossFilters, setCrossFilters] = useState([]);
 
   // Düzenleme modu ve kart içi tablo görünümü
@@ -182,6 +182,7 @@ export default function Dashboard() {
     setEditMode(false);
     setTableViewWidgets({});
     setCrossFilters([]);
+    setInteractionMode('drill_down');
   }, [activeId]);
 
   const loadDashboard = useCallback(
@@ -964,24 +965,11 @@ export default function Dashboard() {
               })}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2.5">
-              {/* Grafik Tıklama Davranışı: Çapraz Filtre vs Detaya İn */}
+            {/* Grafik Tıklama Davranışı: Detaya İn vs Çapraz Filtre */}
               <div
                 className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]"
                 title="Grafik dilimine veya çubuğuna tıkladığınızda uygulanacak davranış"
               >
-                <button
-                  type="button"
-                  onClick={() => setInteractionMode('cross_filter')}
-                  className={`px-2.5 py-1 rounded-md font-semibold flex items-center gap-1 transition ${
-                    interactionMode === 'cross_filter'
-                      ? 'bg-[#F37021] text-white shadow-sm'
-                      : 'text-slate-600 hover:text-[#0B2E59]'
-                  }`}
-                >
-                  <Filter size={12} />
-                  <span>Çapraz Filtre</span>
-                </button>
                 <button
                   type="button"
                   onClick={() => setInteractionMode('drill_down')}
@@ -994,18 +982,19 @@ export default function Dashboard() {
                   <Search size={12} />
                   <span>Detaya İn</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setInteractionMode('cross_filter')}
+                  className={`px-2.5 py-1 rounded-md font-semibold flex items-center gap-1 transition ${
+                    interactionMode === 'cross_filter'
+                      ? 'bg-[#F37021] text-white shadow-sm'
+                      : 'text-slate-600 hover:text-[#0B2E59]'
+                  }`}
+                >
+                  <Filter size={12} />
+                  <span>Çapraz Filtre</span>
+                </button>
               </div>
-
-              <DateRangePicker
-                dateFrom={dateFrom}
-                dateTo={dateTo}
-                onChange={(from, to) => {
-                  setDateFrom(from);
-                  setDateTo(to);
-                  setActiveQuickRange(from || to ? '' : 'all');
-                }}
-              />
-            </div>
           </div>
         </div>
       )}

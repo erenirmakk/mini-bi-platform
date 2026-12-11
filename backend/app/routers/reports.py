@@ -3,6 +3,7 @@ import io
 import json
 from datetime import datetime
 from typing import Any, Literal, Optional
+from pydantic import BaseModel
 
 import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -33,6 +34,24 @@ from app.security import (
     get_current_user,
     require_roles,
     resolve_scoped_department_id,
+)
+from app.query_engine import (
+    _strip_column_prefix,
+    analyze_join_cardinality,
+    execute_drilldown_query,
+    execute_dynamic_query,
+)
+from app.report_schemas import (
+    JoinSpec,
+    PublishStatus,
+    QueryConfig,
+    ReportCreate,
+    ReportDrillDownRequest,
+    ReportExecuteRequest,
+    ReportOut,
+    ReportPreviewRequest,
+    ReportUpdate,
+    StatusUpdateRequest,
 )
 
 router = APIRouter(prefix="/api/reports", tags=["Reports"])
@@ -271,6 +290,44 @@ async def preview_report(
             allowed_department_ids=allowed_ids,
         )
         return {"chart_type": payload.chart_type, **data}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+class JoinAnalysisRequest(BaseModel):
+    datasource_id: int
+    schema_name: str
+    table_name: str
+    existing_joins: list[JoinSpec] = []
+    candidate_join: JoinSpec
+
+
+@router.post("/analyze-join")
+async def analyze_report_join(
+    payload: JoinAnalysisRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_roles(["admin", "analyst"])),
+):
+    """JOIN Sihirbazı için iki tablo arasındaki kardinalite, eşleşme oranı ve fan-out riskini analiz eder."""
+    ds = await db.get(DataSource, payload.datasource_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="Veri kaynağı bulunamadı.")
+
+    allowed_ids = await get_allowed_department_ids(db, current_user)
+    if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
+        raise HTTPException(status_code=403, detail="Bu veri kaynağını analiz etme yetkiniz yok.")
+
+    try:
+        return await analyze_join_cardinality(
+            ds,
+            schema_name=payload.schema_name,
+            table_name=payload.table_name,
+            candidate_join=payload.candidate_join,
+            existing_joins=payload.existing_joins,
+            user=current_user,
+            allowed_department_ids=allowed_ids,
+        )
     except HTTPException:
         raise
     except Exception as exc:

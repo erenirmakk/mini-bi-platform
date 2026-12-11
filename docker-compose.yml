@@ -10,7 +10,7 @@ services:
       - "127.0.0.1:5433:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
-      - ./backend/init.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./backend/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-bi_admin} -d ${POSTGRES_DB:-minibi_db}"]
       interval: 5s
@@ -20,6 +20,7 @@ services:
   redis:
     image: redis:7-alpine
     container_name: minibi_redis
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
     ports:
       - "127.0.0.1:6379:6379"
     healthcheck:
@@ -29,10 +30,12 @@ services:
       retries: 5
 
   backend:
-    build: ./backend
+    build:
+      context: ./backend
+      target: development
     container_name: minibi_backend
     ports:
-      - "18000:8000"
+      - "127.0.0.1:18000:8000"
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://bi_admin:bi_admin_password@db:5432/minibi_db}
       READONLY_DATABASE_URL: ${READONLY_DATABASE_URL:-postgresql://bi_readonly:readonly_pass@db:5432/minibi_db}
@@ -40,11 +43,14 @@ services:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       SECRET_KEY: ${SECRET_KEY:-super-secret-jwt-key-change-in-production}
       FERNET_KEY: ${FERNET_KEY:-ZmVybmV0X2tleV9mb3JfbWluaV9iaV9wcm9qZWN0XzE=}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-480}
       APP_ENV: ${APP_ENV:-development}
       ENABLE_DEMO_SEED: ${ENABLE_DEMO_SEED:-true}
       AUTO_CREATE_SCHEMA: ${AUTO_CREATE_SCHEMA:-true}
       ENABLE_BACKGROUND_WORKER: ${ENABLE_BACKGROUND_WORKER:-true}
       ALLOW_PRIVATE_NETWORK_CONNECTORS: ${ALLOW_PRIVATE_NETWORK_CONNECTORS:-false}
+      ALLOWED_CONNECTOR_HOSTS: ${ALLOWED_CONNECTOR_HOSTS:-}
+      ALLOWED_HTTP_PORTS: ${ALLOWED_HTTP_PORTS:-80,443,8080,8443}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
       INITIAL_ADMIN_EMAIL: ${INITIAL_ADMIN_EMAIL:-}
       INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
@@ -70,10 +76,12 @@ services:
         condition: service_healthy
 
   frontend:
-    build: ./frontend
+    build:
+      context: ./frontend
+      target: development
     container_name: minibi_frontend
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
     volumes:
       - ./frontend:/app
       - /app/node_modules

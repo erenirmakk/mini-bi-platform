@@ -47,6 +47,7 @@ router = APIRouter(prefix="/api/datasources", tags=["Data Sources"])
 _PROTECTED_META_KEYS = frozenset({
     "target_table",
     "target_tables",
+    "raw_row_count",
     "row_count",
     "sheet_count",
     "sheet_names",
@@ -339,11 +340,11 @@ async def test_new_connection(
 ):
     meta = _sanitize_incoming_meta(payload.connection_meta, current_user)
     if payload.source_type == "postgresql":
-        connector = PostgresConnector("postgresql", meta, payload.secret)
+        connector = PostgresConnector("postgresql", meta, payload.secret, actor_role=current_user.role)
     elif payload.source_type == "news_web":
-        connector = NewsWebConnector("news_web", meta, None)
+        connector = NewsWebConnector("news_web", meta, None, actor_role=current_user.role)
     else:
-        connector = RestApiConnector("rest_api", meta, payload.secret)
+        connector = RestApiConnector("rest_api", meta, payload.secret, actor_role=current_user.role)
 
     ok, message = await connector.test_connection()
     if not ok:
@@ -365,7 +366,7 @@ async def test_existing_connection(
     if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
         raise HTTPException(status_code=403, detail="Bu veri kaynağına erişim yetkiniz yok.")
 
-    connector = get_connector(ds)
+    connector = get_connector(ds, actor_role=current_user.role)
     ok, message = await connector.test_connection()
     if not ok:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=message)
@@ -387,12 +388,12 @@ async def create_datasource(
     sync_stats: Optional[tuple[str, int, int]] = None
 
     if payload.source_type == "postgresql":
-        connector = PostgresConnector("postgresql", meta, payload.secret)
+        connector = PostgresConnector("postgresql", meta, payload.secret, actor_role=current_user.role)
         ok, msg = await connector.test_connection()
         if not ok:
             raise HTTPException(status_code=400, detail=msg)
     elif payload.source_type == "rest_api":
-        connector = RestApiConnector("rest_api", meta, payload.secret)
+        connector = RestApiConnector("rest_api", meta, payload.secret, actor_role=current_user.role)
         try:
             table_name, raw_count, row_count = await connector.sync_to_staging()
         except Exception as exc:
@@ -405,7 +406,7 @@ async def create_datasource(
         meta["last_sync_status"] = "ok"
         meta["last_sync_error"] = None
     elif payload.source_type == "news_web":
-        connector = NewsWebConnector("news_web", meta, None)
+        connector = NewsWebConnector("news_web", meta, None, actor_role=current_user.role)
         try:
             table_name, raw_count, row_count = await connector.sync_to_staging()
         except Exception as exc:
@@ -967,12 +968,12 @@ async def update_datasource(
         connection_changed = True
 
     if ds.source_type == "postgresql" and connection_changed:
-        connector = get_connector(ds)
+        connector = get_connector(ds, actor_role=current_user.role)
         ok, msg = await connector.test_connection()
         if not ok:
             raise HTTPException(status_code=400, detail=msg)
     elif ds.source_type in ("rest_api", "news_web") and connection_changed:
-        connector = get_connector(ds)
+        connector = get_connector(ds, actor_role=current_user.role)
         assert isinstance(connector, (RestApiConnector, NewsWebConnector))
         existing_tbl = ds.connection_meta.get("target_table")
         transform_steps = _get_table_transform_steps(ds.connection_meta, existing_tbl)
@@ -1058,7 +1059,7 @@ async def sync_rest_api_datasource(
             detail="Yalnızca REST API ve Haber/Web İzleme kaynakları senkronize edilebilir.",
         )
 
-    connector = get_connector(ds)
+    connector = get_connector(ds, actor_role=current_user.role)
     assert isinstance(connector, (RestApiConnector, NewsWebConnector))
     existing_tbl = ds.connection_meta.get("target_table")
     transform_steps = _get_table_transform_steps(ds.connection_meta, existing_tbl)
@@ -1193,7 +1194,10 @@ async def delete_datasource(
     await db.commit()
 
     if is_staging and (meta_snapshot.get("target_table") or meta_snapshot.get("target_tables")):
-        await asyncio.to_thread(drop_staging_tables, meta_snapshot)
+        try:
+            await asyncio.to_thread(drop_staging_tables, meta_snapshot)
+        except Exception:
+            pass
     await invalidate_datasource_cache(ds_id)
 
 
@@ -1211,7 +1215,7 @@ async def get_datasource_schema(
     if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
         raise HTTPException(status_code=403, detail="Bu veri kaynağı şemasına erişim yetkiniz yok.")
 
-    connector = get_connector(ds)
+    connector = get_connector(ds, actor_role=current_user.role)
     try:
         return await connector.discover_schema()
     except Exception as exc:

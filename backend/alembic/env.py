@@ -3,7 +3,7 @@ import sys
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import engine_from_config, pool, text
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -22,6 +22,8 @@ if sync_url.startswith("postgresql://"):
 
 config.set_main_option("sqlalchemy.url", sync_url)
 target_metadata = Base.metadata
+
+_ALEMBIC_ADVISORY_LOCK_ID = 748291045
 
 
 def run_migrations_offline() -> None:
@@ -44,13 +46,21 @@ def run_migrations_online() -> None:
         poolclass=pool.NullPool,
     )
     with connectable.connect() as connection:
-        context.configure(
-            connection=connection,
-            target_metadata=target_metadata,
-            include_schemas=False,
-        )
-        with context.begin_transaction():
-            context.run_migrations()
+        connection.execute(text(f"SELECT pg_advisory_lock({_ALEMBIC_ADVISORY_LOCK_ID})"))
+        try:
+            context.configure(
+                connection=connection,
+                target_metadata=target_metadata,
+                include_schemas=False,
+            )
+            with context.begin_transaction():
+                context.run_migrations()
+        finally:
+            try:
+                connection.execute(text(f"SELECT pg_advisory_unlock({_ALEMBIC_ADVISORY_LOCK_ID})"))
+                connection.commit()
+            except Exception:
+                pass
 
 
 if context.is_offline_mode():

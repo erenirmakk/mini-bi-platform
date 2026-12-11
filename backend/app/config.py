@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     AUTO_CREATE_SCHEMA: bool = True
     ENABLE_BACKGROUND_WORKER: bool = True
     ALLOW_PRIVATE_NETWORK_CONNECTORS: bool = False
+    ALLOWED_CONNECTOR_HOSTS: str = ""
+    ALLOWED_HTTP_PORTS: str = "80,443,8080,8443"
 
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
     INITIAL_ADMIN_EMAIL: Optional[str] = None

@@ -5,25 +5,31 @@ import ipaddress
 import json
 import re
 import socket
+import time
 import uuid
 import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from typing import Any, Optional
-from urllib.parse import quote_plus, urljoin, urlparse
+from urllib.parse import quote_plus, urljoin, urlparse, urlunparse
 
 import asyncpg
 import httpx
 import pandas as pd
-from sqlalchemy import create_engine, text
+from sqlalchemy import Numeric, create_engine, text
 
 from app.config import settings
 from app.database import redis_client
 from app.models import DataSource
 from app.security import decrypt_secret
-from app.transforms import apply_transform_steps
+from app.transforms import (
+    DEFAULT_TRANSFORM_CHUNK_SIZE,
+    apply_transform_steps,
+    iter_transform_chunks,
+)
 
 # Sync engine yalnızca pandas.to_sql ile imported_data şemasına yazma işlemleri için kullanılır
 sync_url = settings.SYNC_DATABASE_URL.replace("postgresql+psycopg://", "postgresql+psycopg2://")
@@ -59,6 +65,9 @@ BLOCKED_INTERNAL_HOSTS = frozenset({
 
 BLOCKED_HOST_SUFFIXES = (".local", ".internal", ".localhost", ".home.arpa")
 
+_INFRA_IP_CACHE: tuple[float, frozenset[str]] = (0.0, frozenset())
+_INFRA_IP_CACHE_TTL_SEC = 60.0
+
 
 def sanitize_identifier(raw: str, prefix: str = "col") -> str:
     """Tablo ve sütun adlarını güvenli PostgreSQL tanımlayıcılarına dönüştürür."""
@@ -86,14 +95,177 @@ def normalize_pg_type(pg_data_type: str) -> str:
     return "text"
 
 
-def _is_ip_blocked(ip_str: str, *, allow_private_rfc1918: bool = False) -> bool:
+def _safe_sql_chunksize(num_cols: int) -> int:
+    """PostgreSQL'in 65.535 bind parametre sınırını aşmayacak güvenli batch boyutunu hesaplar."""
+    cols = max(1, int(num_cols))
+    return max(100, min(1000, 30_000 // cols))
+
+
+def _infer_numeric_sqlalchemy_dtypes(df: pd.DataFrame) -> dict[str, Any]:
+    """Decimal nesneleri içeren sütunları PostgreSQL'de DOUBLE PRECISION yerine NUMERIC(20, 4) yapar."""
+    dtype_map: dict[str, Any] = {}
+    for col in df.select_dtypes(include=["object"]).columns:
+        non_null = df[col].dropna()
+        if not non_null.empty and isinstance(non_null.iloc[0], Decimal):
+            dtype_map[col] = Numeric(20, 4)
+    return dtype_map
+
+
+def _normalize_ip(ip_str: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    ip_obj = ipaddress.ip_address(ip_str)
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+        return ip_obj.ipv4_mapped
+    return ip_obj
+
+
+def _parse_allowed_http_ports() -> set[int]:
+    raw = getattr(settings, "ALLOWED_HTTP_PORTS", "80,443,8080,8443") or "80,443,8080,8443"
+    ports: set[int] = set()
+    for part in raw.split(","):
+        p = part.strip()
+        if p.isdigit():
+            val = int(p)
+            if 1 <= val <= 65535:
+                ports.add(val)
+    return ports or {80, 443}
+
+
+def _parse_allowed_pg_ports() -> set[int]:
+    raw = getattr(settings, "ALLOWED_PG_PORTS", "5432,5433,6432") or "5432,5433,6432"
+    ports: set[int] = set()
+    for part in raw.split(","):
+        p = part.strip()
+        if p.isdigit():
+            val = int(p)
+            if 1 <= val <= 65535:
+                ports.add(val)
+    return ports or {5432}
+
+
+def _parse_connector_allowlist() -> tuple[set[str], tuple[str, ...], list[ipaddress.IPv4Network | ipaddress.IPv6Network]]:
+    """ALLOWED_CONNECTOR_HOSTS ayarını domain, wildcard (*.domain) ve CIDR ağ listelerine ayırır."""
+    raw = getattr(settings, "ALLOWED_CONNECTOR_HOSTS", "") or ""
+    exact_hosts: set[str] = set()
+    wildcard_suffixes: list[str] = []
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+
+    for token in raw.split(","):
+        item = token.strip().lower().rstrip(".")
+        if not item:
+            continue
+        if item.startswith("*.") and len(item) > 2:
+            wildcard_suffixes.append(item[1:])  # ".example.com"
+            continue
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+            networks.append(net)
+            continue
+        except ValueError:
+            pass
+        exact_hosts.add(item)
+
+    return exact_hosts, tuple(wildcard_suffixes), networks
+
+
+def _matches_connector_allowlist(hostname: str, resolved_ips: list[str]) -> tuple[bool, bool]:
+    """
+    Dönüş: (allowlist_tanımlı_mı, hedef_izinli_mi)
+    """
+    exact_hosts, wildcard_suffixes, networks = _parse_connector_allowlist()
+    if not exact_hosts and not wildcard_suffixes and not networks:
+        return False, True
+
+    host_lower = hostname.strip().lower().rstrip(".")
+    if host_lower in exact_hosts:
+        return True, True
+    if any(host_lower.endswith(suffix) and len(host_lower) > len(suffix) for suffix in wildcard_suffixes):
+        return True, True
+
+    if networks and resolved_ips:
+        for ip_str in resolved_ips:
+            try:
+                ip_obj = _normalize_ip(ip_str)
+            except ValueError:
+                continue
+            if any(ip_obj in net for net in networks):
+                return True, True
+
+    return True, False
+
+
+def _contains_private_ip(ips: list[str]) -> bool:
+    for ip_str in ips:
+        try:
+            ip_obj = _normalize_ip(ip_str)
+            if not ip_obj.is_global:
+                return True
+        except ValueError:
+            return True
+    return False
+
+
+async def _get_own_infrastructure_ips() -> frozenset[str]:
+    """Uygulamanın kendi PostgreSQL ve Redis servislerinin IP adreslerini tespit eder."""
+    global _INFRA_IP_CACHE
+    now = time.monotonic()
+    cached_at, cached_ips = _INFRA_IP_CACHE
+    if now - cached_at < _INFRA_IP_CACHE_TTL_SEC and cached_ips:
+        return cached_ips
+
+    infra_hosts: set[str] = set()
+    for url_val in (
+        settings.DATABASE_URL,
+        settings.READONLY_DATABASE_URL,
+        settings.SYNC_DATABASE_URL,
+        settings.REDIS_URL,
+    ):
+        if not url_val:
+            continue
+        try:
+            parsed = urlparse(url_val)
+            if parsed.hostname:
+                infra_hosts.add(parsed.hostname.strip().lower())
+        except Exception:
+            continue
+
+    resolved: set[str] = set()
+    for h in infra_hosts:
+        try:
+            ip_obj = _normalize_ip(h)
+            resolved.add(str(ip_obj))
+            continue
+        except ValueError:
+            pass
+
+        try:
+            infos = await asyncio.to_thread(socket.getaddrinfo, h, None, type=socket.SOCK_STREAM)
+            for info in infos:
+                if info[4] and info[4][0]:
+                    try:
+                        resolved.add(str(_normalize_ip(info[4][0])))
+                    except ValueError:
+                        pass
+        except Exception:
+            continue
+
+    frozen = frozenset(resolved)
+    _INFRA_IP_CACHE = (now, frozen)
+    return frozen
+
+
+def _is_ip_blocked(
+    ip_str: str,
+    *,
+    allow_private_rfc1918: bool = False,
+    infra_ips: frozenset[str] = frozenset(),
+) -> bool:
     try:
-        ip_obj = ipaddress.ip_address(ip_str)
+        ip_obj = _normalize_ip(ip_str)
     except ValueError:
         return True
 
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
-        ip_obj = ip_obj.ipv4_mapped
+    if str(ip_obj) in infra_ips:
+        return True
 
     if (
         ip_obj.is_loopback
@@ -104,16 +276,20 @@ def _is_ip_blocked(ip_str: str, *, allow_private_rfc1918: bool = False) -> bool:
     ):
         return True
 
-    if not allow_private_rfc1918 and ip_obj.is_private:
+    # Carrier-Grade NAT / Cloud Metadata (100.64.0.0/10) her zaman engellenir
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in ipaddress.ip_network("100.64.0.0/10"):
         return True
 
-    return False
+    if allow_private_rfc1918:
+        return False
+
+    return not ip_obj.is_global
 
 
 async def _resolve_host_ips(hostname: str, port: int) -> list[str]:
     try:
-        ipaddress.ip_address(hostname)
-        return [hostname]
+        ip_obj = _normalize_ip(hostname)
+        return [str(ip_obj)]
     except ValueError:
         pass
 
@@ -130,15 +306,27 @@ async def _resolve_host_ips(hostname: str, port: int) -> list[str]:
     ips: list[str] = []
     for info in infos:
         sockaddr = info[4]
-        if sockaddr and sockaddr[0] not in ips:
-            ips.append(sockaddr[0])
+        if sockaddr and sockaddr[0]:
+            try:
+                norm = str(_normalize_ip(sockaddr[0]))
+            except ValueError:
+                continue
+            if norm not in ips:
+                ips.append(norm)
     if not ips:
         raise ValueError(f"Alan adı için geçerli IP bulunamadı: {hostname}")
     return ips
 
 
-async def validate_external_url(url: str) -> str:
-    """REST API ve Haber/Web bağlayıcıları için SSRF doğrulaması yapar."""
+async def _resolve_and_pin_http_target(
+    url: str,
+    *,
+    actor_role: Optional[str] = None,
+) -> tuple[str, str, str, Optional[str]]:
+    """
+    SSRF ve DNS-rebinding doğrulaması yapar; TCP bağlantısı için çözümlenen IP'ye
+    sabitlenmiş URL ile Host ve TLS SNI başlıklarını döndürür.
+    """
     cleaned = (url or "").strip()
     parsed = urlparse(cleaned)
 
@@ -153,30 +341,109 @@ async def validate_external_url(url: str) -> str:
     if host_lower in BLOCKED_INTERNAL_HOSTS or host_lower.endswith(BLOCKED_HOST_SUFFIXES):
         raise ValueError(f"Güvenlik politikası gereği iç ağ adreslerine erişilemez: {parsed.hostname}")
 
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    allow_private = bool(getattr(settings, "ALLOW_PRIVATE_NETWORK_CONNECTORS", False))
+    default_port = 443 if parsed.scheme == "https" else 80
+    port = parsed.port or default_port
+    allowed_ports = _parse_allowed_http_ports()
+    if port not in allowed_ports:
+        raise ValueError(f"Güvenlik politikası gereği {port} portuna HTTP bağlantısı engellenmiştir.")
+
     ips = await _resolve_host_ips(host_lower, port)
+    has_allowlist, is_allowlisted = _matches_connector_allowlist(host_lower, ips)
+    if has_allowlist and not is_allowlisted:
+        raise ValueError(
+            f"Güvenlik politikası gereği '{parsed.hostname}' adresi izinli bağlantı listesinde (ALLOWED_CONNECTOR_HOSTS) yer almıyor."
+        )
+
+    allow_private = bool(getattr(settings, "ALLOW_PRIVATE_NETWORK_CONNECTORS", False)) or (
+        has_allowlist and is_allowlisted
+    )
+    infra_ips = await _get_own_infrastructure_ips()
+
     for ip_str in ips:
-        if _is_ip_blocked(ip_str, allow_private_rfc1918=allow_private):
+        if _is_ip_blocked(ip_str, allow_private_rfc1918=allow_private, infra_ips=infra_ips):
             raise ValueError(
-                f"Güvenlik politikası gereği yerel, özel ağ veya metadata IP adresine erişilemez ({parsed.hostname})."
+                f"Güvenlik politikası gereği yerel, özel ağ, altyapı veya metadata IP adresine erişilemez ({parsed.hostname})."
             )
 
+    if _contains_private_ip(ips) and actor_role is not None and actor_role != "admin":
+        raise ValueError(
+            "Güvenlik politikası gereği özel ağ (private IP) üzerindeki HTTP/API adreslerine "
+            "yalnızca Sistem Yöneticisi (admin) onayı ile bağlanılabilir."
+        )
+
+    pinned_ip = ips[0]
+    ip_obj = _normalize_ip(pinned_ip)
+    formatted_ip = f"[{pinned_ip}]" if isinstance(ip_obj, ipaddress.IPv6Address) else pinned_ip
+    netloc_ip = f"{formatted_ip}:{port}" if parsed.port else formatted_ip
+    host_header = f"{host_lower}:{port}" if parsed.port else host_lower
+
+    pinned_url = urlunparse((
+        parsed.scheme,
+        netloc_ip,
+        parsed.path or "/",
+        parsed.params,
+        parsed.query,
+        "",
+    ))
+
+    is_ip_literal = False
+    try:
+        _normalize_ip(host_lower)
+        is_ip_literal = True
+    except ValueError:
+        is_ip_literal = False
+
+    sni_hostname = None if is_ip_literal else host_lower
+    return cleaned, pinned_url, host_header, sni_hostname
+
+
+async def validate_external_url(url: str, actor_role: Optional[str] = None) -> str:
+    """REST API ve Haber/Web bağlayıcıları için SSRF doğrulaması yapar."""
+    cleaned, _, _, _ = await _resolve_and_pin_http_target(url, actor_role=actor_role)
     return cleaned
 
 
-async def _validate_external_pg_host(host: str, port: int) -> None:
-    """Harici PostgreSQL bağlantısının uygulamanın kendi iç servislerine veya metadata IP'sine yönlendirilmesini engeller."""
+async def _validate_external_pg_host(
+    host: str,
+    port: int,
+    *,
+    actor_role: Optional[str] = None,
+) -> None:
+    """Harici PostgreSQL bağlantısının iç servislere, yasaklı portlara veya yetkisiz özel ağlara yönlendirilmesini engeller."""
     host_lower = (host or "").strip().lower().rstrip(".")
     if not host_lower:
         raise ValueError("PostgreSQL sunucu adresi (host) belirtilmelidir.")
-    if host_lower in BLOCKED_INTERNAL_HOSTS or host_lower.endswith(".localhost"):
+    if host_lower in BLOCKED_INTERNAL_HOSTS or host_lower.endswith(BLOCKED_HOST_SUFFIXES):
         raise ValueError(f"Güvenlik politikası gereği dahili servis adresine bağlanılamaz: {host}")
 
+    allowed_pg_ports = _parse_allowed_pg_ports()
+    if port not in allowed_pg_ports:
+        raise ValueError(
+            f"Güvenlik politikası gereği {port} portuna PostgreSQL bağlantısı engellenmiştir "
+            f"(izinli portlar: {', '.join(str(p) for p in sorted(allowed_pg_ports))})."
+        )
+
     ips = await _resolve_host_ips(host_lower, port)
+    has_allowlist, is_allowlisted = _matches_connector_allowlist(host_lower, ips)
+    if has_allowlist and not is_allowlisted:
+        raise ValueError(
+            f"Güvenlik politikası gereği '{host}' adresi izinli bağlantı listesinde (ALLOWED_CONNECTOR_HOSTS) yer almıyor."
+        )
+
+    allow_private = bool(getattr(settings, "ALLOW_PRIVATE_NETWORK_CONNECTORS", False)) or (
+        has_allowlist and is_allowlisted
+    )
+    infra_ips = await _get_own_infrastructure_ips()
+
     for ip_str in ips:
-        if _is_ip_blocked(ip_str, allow_private_rfc1918=True):
+        if _is_ip_blocked(ip_str, allow_private_rfc1918=allow_private, infra_ips=infra_ips):
             raise ValueError(f"Güvenlik politikası gereği bu hedef IP adresine bağlanılamaz ({host}).")
+
+    if _contains_private_ip(ips) and actor_role is not None and actor_role != "admin":
+        raise ValueError(
+            "Güvenlik politikası gereği özel ağ (private IP) üzerindeki veritabanı bağlantıları "
+            "yalnızca Sistem Yöneticisi (admin) onayı ile oluşturulabilir veya test edilebilir."
+        )
 
 
 async def _safe_http_get(
@@ -187,15 +454,24 @@ async def _safe_http_get(
     max_bytes: int,
     timeout: float = 15.0,
     max_redirects: int = MAX_HTTP_REDIRECTS,
+    actor_role: Optional[str] = None,
 ) -> tuple[int, dict[str, str], bytes, str]:
-    """SSRF korumalı HTTP GET istemcisi."""
+    """SSRF ve DNS-rebinding korumalı HTTP GET istemcisi."""
     current_url = url
     for _ in range(max_redirects + 1):
-        current_url = await validate_external_url(current_url)
+        current_url, pinned_url, host_header, sni_hostname = await _resolve_and_pin_http_target(
+            current_url,
+            actor_role=actor_role,
+        )
+        req_headers = dict(headers)
+        req_headers["Host"] = host_header
+        extensions = {"sni_hostname": sni_hostname} if sni_hostname else {}
+
         async with client.stream(
             "GET",
-            current_url,
-            headers=headers,
+            pinned_url,
+            headers=req_headers,
+            extensions=extensions,
             timeout=timeout,
             follow_redirects=False,
         ) as resp:
@@ -250,10 +526,17 @@ async def invalidate_datasource_cache(datasource_id: int) -> None:
 class BaseConnector(ABC):
     """Tüm veri kaynakları için ortak soyut arayüz."""
 
-    def __init__(self, source_type: str, connection_meta: dict[str, Any], plain_secret: Optional[str] = None):
+    def __init__(
+        self,
+        source_type: str,
+        connection_meta: dict[str, Any],
+        plain_secret: Optional[str] = None,
+        actor_role: Optional[str] = None,
+    ):
         self.source_type = source_type
         self.meta = connection_meta or {}
         self.secret = plain_secret
+        self.actor_role = actor_role
 
     @abstractmethod
     async def test_connection(self) -> tuple[bool, str]:
@@ -292,7 +575,7 @@ class PostgresConnector(BaseConnector):
             return
         host = str(self.meta.get("host") or "").strip()
         port = int(self.meta.get("port") or 5432)
-        await _validate_external_pg_host(host, port)
+        await _validate_external_pg_host(host, port, actor_role=self.actor_role)
 
     def _build_dsn(self) -> str:
         if self.meta.get("use_internal_sample"):
@@ -486,6 +769,22 @@ def _clean_dataframe_columns(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _read_csv_bounded(file_bytes: bytes) -> pd.DataFrame:
+    """CSV dosyasını chunk'lar halinde okuyarak MAX_INGEST_ROWS aşımını erken yakalar."""
+    chunks: list[pd.DataFrame] = []
+    total_rows = 0
+    for chunk in pd.read_csv(io.BytesIO(file_bytes), chunksize=DEFAULT_TRANSFORM_CHUNK_SIZE):
+        total_rows += int(len(chunk))
+        if total_rows > MAX_INGEST_ROWS:
+            raise ValueError(
+                f"Tek seferde en fazla {MAX_INGEST_ROWS:,} satır aktarılabilir (dosya sınırı aşıldı)."
+            )
+        chunks.append(chunk)
+    if not chunks:
+        return pd.DataFrame()
+    return chunks[0] if len(chunks) == 1 else pd.concat(chunks, ignore_index=True)
+
+
 def _table_exists_sync(conn, safe_tbl: str) -> bool:
     row = conn.execute(
         text(
@@ -521,7 +820,7 @@ def _write_dataframe_to_staging(
 ) -> tuple[int, int]:
     """
     Ham veriyi imported_data.<tbl>__raw tablosunda korur, varsa Power Query
-    dönüşüm adımlarını uygular ve sonucu imported_data.<tbl> tablosuna yazar.
+    dönüşüm adımlarını chunked/streaming biçimde uygular ve sonucu imported_data.<tbl> tablosuna yazar.
     Dönüş: (ham_satir_sayisi, yuklenen_satir_sayisi)
     """
     if df.empty:
@@ -536,9 +835,10 @@ def _write_dataframe_to_staging(
     df = _clean_dataframe_columns(df.copy())
     safe_tbl = sanitize_identifier(table_name, "tbl")
     raw_tbl = _raw_table_name(safe_tbl)
+    raw_dtypes = _infer_numeric_sqlalchemy_dtypes(df)
+    raw_sql_chunk = _safe_sql_chunksize(len(df.columns))
 
     with sync_engine.begin() as conn:
-        # Legacy kaynaklarda __raw yoksa mevcut tablodan şema referansı için oluştur
         if not _table_exists_sync(conn, raw_tbl) and _table_exists_sync(conn, safe_tbl):
             conn.execute(
                 text(f'CREATE TABLE imported_data."{raw_tbl}" AS SELECT * FROM imported_data."{safe_tbl}"')
@@ -577,13 +877,22 @@ def _write_dataframe_to_staging(
                 if_exists="append",
                 index=False,
                 method="multi",
-                chunksize=1000,
+                chunksize=raw_sql_chunk,
+                dtype=raw_dtypes or None,
             )
 
-            # Dönüşüm adımlarını tüm güncel ham tablo üzerinde çalıştır
-            full_raw_df = pd.read_sql_query(
+            raw_total = int(
+                conn.execute(text(f'SELECT COUNT(*) FROM imported_data."{raw_tbl}"')).scalar_one()
+            )
+            if raw_total > MAX_INGEST_ROWS:
+                raise ValueError(
+                    f"Toplam ham satır sayısı ({raw_total:,}) maksimum sınırı ({MAX_INGEST_ROWS:,}) aşıyor."
+                )
+
+            raw_chunk_iter = pd.read_sql_query(
                 text(f'SELECT * FROM imported_data."{raw_tbl}"'),
                 con=conn,
+                chunksize=DEFAULT_TRANSFORM_CHUNK_SIZE,
             )
         else:
             df.to_sql(
@@ -593,32 +902,47 @@ def _write_dataframe_to_staging(
                 if_exists="replace",
                 index=False,
                 method="multi",
-                chunksize=1000,
+                chunksize=raw_sql_chunk,
+                dtype=raw_dtypes or None,
             )
-            full_raw_df = df
-
-        raw_total = int(len(full_raw_df))
-        if raw_total > MAX_INGEST_ROWS:
-            raise ValueError(
-                f"Toplam ham satır sayısı ({raw_total:,}) maksimum sınırı ({MAX_INGEST_ROWS:,}) aşıyor."
+            raw_total = int(len(df))
+            raw_chunk_iter = (
+                df.iloc[start : start + DEFAULT_TRANSFORM_CHUNK_SIZE].copy()
+                for start in range(0, len(df), DEFAULT_TRANSFORM_CHUNK_SIZE)
             )
 
         active_steps = [s for s in (transform_steps or []) if s.get("enabled", True)]
-        if active_steps:
-            processed_df, _ = apply_transform_steps(full_raw_df, transform_steps)
-        else:
-            processed_df = full_raw_df
+        if not active_steps and not (existing_raw_cols_rows and mode == "append"):
+            df.to_sql(
+                name=safe_tbl,
+                con=conn,
+                schema="imported_data",
+                if_exists="replace",
+                index=False,
+                method="multi",
+                chunksize=raw_sql_chunk,
+                dtype=raw_dtypes or None,
+            )
+            return raw_total, raw_total
 
-        processed_df.to_sql(
-            name=safe_tbl,
-            con=conn,
-            schema="imported_data",
-            if_exists="replace",
-            index=False,
-            method="multi",
-            chunksize=1000,
-        )
-        return raw_total, int(len(processed_df))
+        stats_meta: dict[str, Any] = {}
+        first_written = False
+        for out_chunk in iter_transform_chunks(raw_chunk_iter, transform_steps, stats_out=stats_meta):
+            out_dtypes = _infer_numeric_sqlalchemy_dtypes(out_chunk)
+            out_sql_chunk = _safe_sql_chunksize(len(out_chunk.columns))
+            out_chunk.to_sql(
+                name=safe_tbl,
+                con=conn,
+                schema="imported_data",
+                if_exists="append" if first_written else "replace",
+                index=False,
+                method="multi",
+                chunksize=out_sql_chunk,
+                dtype=out_dtypes or None,
+            )
+            first_written = True
+
+        return raw_total, int(stats_meta.get("loaded_row_count", 0))
 
 
 async def preview_staging_transforms(
@@ -645,7 +969,9 @@ async def preview_staging_transforms(
         cols = []
         for col_name, dtype in out_df.dtypes.items():
             dt_str = str(dtype).lower()
-            if any(k in dt_str for k in ("int", "float", "decimal")):
+            non_null_sample = out_df[col_name].dropna()
+            is_dec_col = not non_null_sample.empty and isinstance(non_null_sample.iloc[0], Decimal)
+            if is_dec_col or any(k in dt_str for k in ("int", "float", "decimal")):
                 ntype = "number"
             elif "datetime" in dt_str or "date" in dt_str:
                 ntype = "date"
@@ -655,7 +981,7 @@ async def preview_staging_transforms(
                 ntype = "text"
             cols.append({
                 "name": str(col_name),
-                "raw_type": str(dtype),
+                "raw_type": "numeric" if is_dec_col else str(dtype),
                 "normalized_type": ntype,
             })
 
@@ -686,28 +1012,42 @@ async def rerun_staging_transforms(
     table_name: str,
     steps: list[dict[str, Any]],
 ) -> tuple[int, int, list[dict[str, Any]]]:
-    """Kayıtlı ham tablodan (__raw) tüm dönüşüm adımlarını yeniden çalıştırıp hedef tabloyu günceller."""
+    """Kayıtlı ham tablodan (__raw) tüm dönüşüm adımlarını streaming biçimde yeniden çalıştırıp hedef tabloyu günceller."""
     safe_tbl = sanitize_identifier(table_name, "tbl")
 
     def _apply_full() -> tuple[int, int, list[dict[str, Any]]]:
         with sync_engine.begin() as conn:
             raw_tbl = _ensure_raw_table_sync(conn, safe_tbl)
-            full_raw_df = pd.read_sql_query(
+            raw_count = int(
+                conn.execute(text(f'SELECT COUNT(*) FROM imported_data."{raw_tbl}"')).scalar_one()
+            )
+            raw_chunks = pd.read_sql_query(
                 text(f'SELECT * FROM imported_data."{raw_tbl}"'),
                 con=conn,
+                chunksize=DEFAULT_TRANSFORM_CHUNK_SIZE,
             )
-            raw_count = int(len(full_raw_df))
-            processed_df, step_results = apply_transform_steps(full_raw_df, steps)
-            processed_df.to_sql(
-                name=safe_tbl,
-                con=conn,
-                schema="imported_data",
-                if_exists="replace",
-                index=False,
-                method="multi",
-                chunksize=1000,
+            stats_meta: dict[str, Any] = {}
+            first_written = False
+            for out_chunk in iter_transform_chunks(raw_chunks, steps, stats_out=stats_meta):
+                out_dtypes = _infer_numeric_sqlalchemy_dtypes(out_chunk)
+                out_sql_chunk = _safe_sql_chunksize(len(out_chunk.columns))
+                out_chunk.to_sql(
+                    name=safe_tbl,
+                    con=conn,
+                    schema="imported_data",
+                    if_exists="append" if first_written else "replace",
+                    index=False,
+                    method="multi",
+                    chunksize=out_sql_chunk,
+                    dtype=out_dtypes or None,
+                )
+                first_written = True
+
+            return (
+                raw_count,
+                int(stats_meta.get("loaded_row_count", 0)),
+                stats_meta.get("step_results", []),
             )
-            return raw_count, int(len(processed_df)), step_results
 
     return await asyncio.to_thread(_apply_full)
 
@@ -760,7 +1100,7 @@ class FileConnector(StagingTableConnector):
 
         def _inspect() -> dict[str, Any]:
             if lower_name.endswith(".csv"):
-                df = pd.read_csv(io.BytesIO(file_bytes))
+                df = _read_csv_bounded(file_bytes)
                 return {
                     "filename": filename,
                     "is_excel": False,
@@ -811,7 +1151,7 @@ class FileConnector(StagingTableConnector):
             base_part = sanitize_identifier(filename.rsplit(".", 1)[0], "tbl")[:20]
 
             if lower_name.endswith(".csv"):
-                df = pd.read_csv(io.BytesIO(file_bytes))
+                df = _read_csv_bounded(file_bytes)
                 table_name = f"file_{base_part}_{uuid.uuid4().hex[:6]}"
                 raw_count, row_count = _write_dataframe_to_staging(df, table_name, mode="replace")
                 return [
@@ -878,7 +1218,7 @@ class FileConnector(StagingTableConnector):
 
         def _parse_and_load() -> tuple[str, int, int]:
             if lower_name.endswith(".csv"):
-                df = pd.read_csv(io.BytesIO(file_bytes))
+                df = _read_csv_bounded(file_bytes)
             elif lower_name.endswith((".xlsx", ".xls")):
                 xls = pd.ExcelFile(io.BytesIO(file_bytes))
                 if sheet_name:
@@ -948,17 +1288,23 @@ def _coerce_cell_value(val: Any, normalized_type: str) -> Any:
         val = trimmed
 
     if normalized_type == "number":
-        if isinstance(val, (int, float)):
+        if isinstance(val, Decimal):
+            if not val.is_finite():
+                raise ValueError(f"Sayısal alana geçersiz değer girildi: '{val}'")
             return val
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return Decimal(str(val))
         s = str(val).replace(" ", "")
         if "," in s and "." in s:
             s = s.replace(".", "").replace(",", ".")
         elif "," in s:
             s = s.replace(",", ".")
         try:
-            num = float(s)
-            return int(num) if num.is_integer() else num
-        except ValueError:
+            dec = Decimal(s)
+            if not dec.is_finite():
+                raise ValueError(f"Sayısal alana geçersiz değer girildi: '{val}'")
+            return dec
+        except (InvalidOperation, ValueError):
             raise ValueError(f"Sayısal alana geçersiz değer girildi: '{val}'")
 
     if normalized_type == "date":
@@ -983,6 +1329,11 @@ def _coerce_cell_value(val: Any, normalized_type: str) -> Any:
 def _serialize_cell(val: Any) -> Any:
     if val is None:
         return None
+    if isinstance(val, Decimal):
+        if not val.is_finite():
+            return None
+        norm = val.normalize()
+        return int(norm) if norm == norm.to_integral_value() else float(val)
     if isinstance(val, datetime):
         return val.strftime("%Y-%m-%d %H:%M:%S") if (val.hour or val.minute) else val.strftime("%Y-%m-%d")
     if hasattr(val, "isoformat"):
@@ -1141,13 +1492,14 @@ class RestApiConnector(StagingTableConnector):
         if not url:
             raise ValueError("API URL adresi belirtilmedi.")
 
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False) as client:
             status_code, resp_headers, body_bytes, _ = await _safe_http_get(
                 client,
                 url,
                 headers=self._build_headers(),
                 max_bytes=MAX_API_RESPONSE_BYTES,
                 timeout=timeout,
+                actor_role=self.actor_role,
             )
 
         if status_code >= 400:
@@ -1435,6 +1787,7 @@ class NewsWebConnector(StagingTableConnector):
             headers=self._headers(),
             max_bytes=MAX_NEWS_RESPONSE_BYTES,
             timeout=15.0,
+            actor_role=self.actor_role,
         )
         if status_code >= 400:
             raise ValueError(f"HTTP {status_code} hatası döndü.")
@@ -1480,6 +1833,7 @@ class NewsWebConnector(StagingTableConnector):
                     headers=self._headers(),
                     max_bytes=MAX_NEWS_RESPONSE_BYTES,
                     timeout=8.0,
+                    actor_role=self.actor_role,
                 )
                 if f_status == 200:
                     rss_articles = self._parse_rss_or_atom(_decode_http_body(f_bytes, f_headers), domain)
@@ -1495,6 +1849,7 @@ class NewsWebConnector(StagingTableConnector):
                 headers=self._headers(),
                 max_bytes=MAX_NEWS_RESPONSE_BYTES,
                 timeout=8.0,
+                actor_role=self.actor_role,
             )
             if wp_status == 200:
                 wp_articles = self._parse_wp_json(
@@ -1538,7 +1893,7 @@ class NewsWebConnector(StagingTableConnector):
         errors: list[str] = []
         succeeded_sites = 0
 
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, trust_env=False) as client:
             results = await asyncio.gather(
                 *[self._fetch_single_site(client, u) for u in urls],
                 return_exceptions=True,
@@ -1637,19 +1992,22 @@ class NewsWebConnector(StagingTableConnector):
         return await self._discover_single_staging_table(table_name)
 
 
-def get_connector(datasource: DataSource) -> BaseConnector:
+def get_connector(
+    datasource: DataSource,
+    actor_role: Optional[str] = None,
+) -> BaseConnector:
     """DataSource kaydına göre ilgili bağlayıcı nesnesini üretir."""
     plain_secret = decrypt_secret(datasource.encrypted_secret) if datasource.encrypted_secret else None
     meta = datasource.connection_meta or {}
 
     if datasource.source_type == "postgresql":
-        return PostgresConnector("postgresql", meta, plain_secret)
+        return PostgresConnector("postgresql", meta, plain_secret, actor_role=actor_role)
     if datasource.source_type == "file":
-        return FileConnector("file", meta, None)
+        return FileConnector("file", meta, None, actor_role=actor_role)
     if datasource.source_type == "rest_api":
-        return RestApiConnector("rest_api", meta, plain_secret)
+        return RestApiConnector("rest_api", meta, plain_secret, actor_role=actor_role)
     if datasource.source_type == "news_web":
-        return NewsWebConnector("news_web", meta, None)
+        return NewsWebConnector("news_web", meta, None, actor_role=actor_role)
 
     raise ValueError(f"Desteklenmeyen veri kaynağı türü: {datasource.source_type}")
 

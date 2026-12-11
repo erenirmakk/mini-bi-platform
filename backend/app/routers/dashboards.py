@@ -3,7 +3,7 @@ import json
 from datetime import datetime
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -32,6 +32,7 @@ from app.security import (
 router = APIRouter(prefix="/api/dashboards", tags=["Dashboards"])
 
 MAX_CROSS_FILTERS = 10
+MAX_CONCURRENT_WIDGET_QUERIES = 5
 
 
 def _parse_cross_filters(raw: Optional[str]) -> list[dict[str, Any]]:
@@ -331,81 +332,83 @@ async def load_dashboard_with_widgets(
         raise HTTPException(status_code=403, detail="Bu panele erişim yetkiniz yok.")
 
     parsed_cross_filters = _parse_cross_filters(cross_filters)
+    semaphore = asyncio.Semaphore(MAX_CONCURRENT_WIDGET_QUERIES)
 
     async def _fetch_single_widget(widget: DashboardWidget) -> dict:
         rep: Report = widget.report
         ds: Optional[DataSource] = rep.datasource if rep else None
-        try:
-            if not rep or not ds:
-                raise HTTPException(status_code=404, detail="Bağlı rapor veya veri kaynağı bulunamadı.")
-            if current_user.role == "viewer" and (rep.status or "published") != "published":
-                raise HTTPException(status_code=403, detail="Bu widget'a bağlı rapor henüz yayında değil.")
-            if not can_access_scoped_resource(current_user, rep.department_id, allowed_ids):
-                raise HTTPException(status_code=403, detail="Bu rapora erişim yetkiniz yok.")
-            if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
-                raise HTTPException(status_code=403, detail="Bu raporun veri kaynağına erişim yetkiniz yok.")
+        async with semaphore:
+            try:
+                if not rep or not ds:
+                    raise HTTPException(status_code=404, detail="Bağlı rapor veya veri kaynağı bulunamadı.")
+                if current_user.role == "viewer" and (rep.status or "published") != "published":
+                    raise HTTPException(status_code=403, detail="Bu widget'a bağlı rapor henüz yayında değil.")
+                if not can_access_scoped_resource(current_user, rep.department_id, allowed_ids):
+                    raise HTTPException(status_code=403, detail="Bu rapora erişim yetkiniz yok.")
+                if not can_access_scoped_resource(current_user, ds.department_id, allowed_ids):
+                    raise HTTPException(status_code=403, detail="Bu raporun veri kaynağına erişim yetkiniz yok.")
 
-            config = QueryConfig(**rep.query_config)
-            widget_cf = [
-                cf for cf in parsed_cross_filters if cf.get("source_widget_id") != widget.id
-            ]
-            query_res = await execute_dynamic_query(
-                ds,
-                config,
-                global_date_from=global_date_from,
-                global_date_to=global_date_to,
-                force_refresh=force_refresh,
-                user=current_user,
-                allowed_department_ids=allowed_ids,
-                cross_filters=widget_cf,
-            )
-            return {
-                "widget_id": widget.id,
-                "position": widget.position or {"x": 0, "y": 0, "w": 6, "h": 4},
-                "report": {
-                    "id": rep.id,
-                    "name": rep.name,
-                    "description": rep.description,
-                    "chart_type": rep.chart_type,
-                    "status": rep.status or "published",
-                    "datasource_name": ds.name,
-                    "dimension_column": config.dimension_column,
-                },
-                "data": query_res,
-                "error": None,
-            }
-        except HTTPException as exc:
-            return {
-                "widget_id": widget.id,
-                "position": widget.position or {"x": 0, "y": 0, "w": 6, "h": 4},
-                "report": {
-                    "id": rep.id if rep else None,
-                    "name": rep.name if rep else "Silinmiş Rapor",
-                    "description": rep.description if rep else None,
-                    "chart_type": rep.chart_type if rep else "table",
-                    "status": rep.status if rep else "draft",
-                    "datasource_name": ds.name if ds else "",
-                    "dimension_column": None,
-                },
-                "data": None,
-                "error": exc.detail,
-            }
-        except Exception as exc:
-            return {
-                "widget_id": widget.id,
-                "position": widget.position or {"x": 0, "y": 0, "w": 6, "h": 4},
-                "report": {
-                    "id": rep.id if rep else None,
-                    "name": rep.name if rep else "Hatalı Rapor",
-                    "description": rep.description if rep else None,
-                    "chart_type": rep.chart_type if rep else "table",
-                    "status": rep.status if rep else "draft",
-                    "datasource_name": ds.name if ds else "",
-                    "dimension_column": None,
-                },
-                "data": None,
-                "error": str(exc),
-            }
+                config = QueryConfig(**rep.query_config)
+                widget_cf = [
+                    cf for cf in parsed_cross_filters if cf.get("source_widget_id") != widget.id
+                ]
+                query_res = await execute_dynamic_query(
+                    ds,
+                    config,
+                    global_date_from=global_date_from,
+                    global_date_to=global_date_to,
+                    force_refresh=force_refresh,
+                    user=current_user,
+                    allowed_department_ids=allowed_ids,
+                    cross_filters=widget_cf,
+                )
+                return {
+                    "widget_id": widget.id,
+                    "position": widget.position or {"x": 0, "y": 0, "w": 6, "h": 4},
+                    "report": {
+                        "id": rep.id,
+                        "name": rep.name,
+                        "description": rep.description,
+                        "chart_type": rep.chart_type,
+                        "status": rep.status or "published",
+                        "datasource_name": ds.name,
+                        "dimension_column": config.dimension_column,
+                    },
+                    "data": query_res,
+                    "error": None,
+                }
+            except HTTPException as exc:
+                return {
+                    "widget_id": widget.id,
+                    "position": widget.position or {"x": 0, "y": 0, "w": 6, "h": 4},
+                    "report": {
+                        "id": rep.id if rep else None,
+                        "name": rep.name if rep else "Silinmiş Rapor",
+                        "description": rep.description if rep else None,
+                        "chart_type": rep.chart_type if rep else "table",
+                        "status": rep.status if rep else "draft",
+                        "datasource_name": ds.name if ds else "",
+                        "dimension_column": None,
+                    },
+                    "data": None,
+                    "error": exc.detail,
+                }
+            except Exception as exc:
+                return {
+                    "widget_id": widget.id,
+                    "position": widget.position or {"x": 0, "y": 0, "w": 6, "h": 4},
+                    "report": {
+                        "id": rep.id if rep else None,
+                        "name": rep.name if rep else "Hatalı Rapor",
+                        "description": rep.description if rep else None,
+                        "chart_type": rep.chart_type if rep else "table",
+                        "status": rep.status if rep else "draft",
+                        "datasource_name": ds.name if ds else "",
+                        "dimension_column": None,
+                    },
+                    "data": None,
+                    "error": str(exc),
+                }
 
     sorted_widgets = sorted(
         dashboard.widgets,
@@ -454,6 +457,8 @@ async def add_widget_to_dashboard(
     report = (await db.execute(rep_stmt)).scalar_one_or_none()
     if not report:
         raise HTTPException(status_code=404, detail="Eklenecek rapor bulunamadı.")
+    if (report.status or "published") == "archived":
+        raise HTTPException(status_code=400, detail="Arşivlenmiş bir rapor panele eklenemez.")
     if not can_access_scoped_resource(current_user, report.department_id, allowed_ids):
         raise HTTPException(status_code=403, detail="Bu rapora erişim yetkiniz yok.")
     if report.datasource and not can_access_scoped_resource(
@@ -487,7 +492,7 @@ async def add_widget_to_dashboard(
 @router.put("/{dashboard_id}/layout")
 async def update_dashboard_layout(
     dashboard_id: int,
-    items: list[WidgetLayoutItem],
+    items: list[WidgetLayoutItem] = Body(..., max_length=50),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_roles(["admin", "analyst"])),
 ):

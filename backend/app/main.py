@@ -1,9 +1,11 @@
 import asyncio
 import logging
+import random
 import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
+from typing import Optional
 
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, Request, status
@@ -30,6 +32,17 @@ INSECURE_DEFAULT_FERNET_KEYS = frozenset({
     "ZmVybmV0X2tleV9mb3JfbWluaV9iaV9wcm9qZWN0XzE=",
 })
 INSECURE_DEFAULT_DB_PASSWORDS = ("bi_admin_password", "readonly_pass")
+
+_SCHEMA_ADVISORY_LOCK_ID = 748291045
+_SCHEDULER_TICK_KEY = "vars:scheduler:tick_cooldown"
+_SCHEDULER_RUN_LOCK_KEY = "vars:scheduler:running_lock"
+_RELEASE_LOCK_LUA = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("del", KEYS[1])
+else
+    return 0
+end
+"""
 
 SBB_DEFAULT_DEPARTMENTS = [
     {"code": "SBB-GS", "name": "Genel Sekreterlik"},
@@ -61,7 +74,7 @@ def _validate_runtime_security() -> None:
             "YAPILANDIRMA HATASI: FERNET_KEY geçerli bir url-safe base64 32-byte Fernet anahtarı olmalıdır."
         ) from exc
 
-    if settings.APP_ENV.lower() != "production":
+    if settings.APP_ENV.strip().lower() != "production":
         return
 
     if settings.SECRET_KEY in INSECURE_DEFAULT_SECRETS or len(settings.SECRET_KEY) < 32:
@@ -87,91 +100,36 @@ def _validate_runtime_security() -> None:
             "GÜVENLİK HATASI: Üretimde CORS_ORIGINS boş olamaz ve '*' (wildcard) içeremez."
         )
 
+    if settings.INITIAL_ADMIN_PASSWORD and len(settings.INITIAL_ADMIN_PASSWORD) < 10:
+        raise RuntimeError(
+            "GÜVENLİK HATASI: Üretimde INITIAL_ADMIN_PASSWORD en az 10 karakter olmalıdır."
+        )
+
+    if settings.ALLOW_PRIVATE_NETWORK_CONNECTORS and not settings.ALLOWED_CONNECTOR_HOSTS.strip():
+        logger.warning(
+            "Üretimde ALLOW_PRIVATE_NETWORK_CONNECTORS=true ayarlı ancak ALLOWED_CONNECTOR_HOSTS boş; "
+            "özel ağ erişimini belirli sunucularla sınırlandırmanız önerilir."
+        )
+
     if settings.ENABLE_DEMO_SEED:
         logger.warning("Üretim ortamında ENABLE_DEMO_SEED=true ayarlı olsa da demo veriler yüklenmeyecektir.")
 
 
-async def ensure_database_schema() -> None:
-    """Eksik tabloları oluşturur, şema yükseltmelerini ve RESTRICT kısıtını idempotent uygular."""
-    async with engine.begin() as conn:
-        if settings.AUTO_CREATE_SCHEMA:
-            await conn.run_sync(Base.metadata.create_all)
-
-        for table_name in ("users", "data_sources", "reports", "dashboards"):
-            await conn.execute(
-                text(
-                    f"ALTER TABLE {table_name} "
-                    f"ADD COLUMN IF NOT EXISTS department_id INTEGER "
-                    f"REFERENCES departments(id) ON DELETE SET NULL"
-                )
+async def verify_database_schema() -> None:
+    """Veritabanı şemasının Alembic migrasyonlarıyla güncel olduğunu doğrular."""
+    async with engine.connect() as conn:
+        alembic_tbl = await conn.execute(text("SELECT to_regclass('public.alembic_version')"))
+        users_tbl = await conn.execute(text("SELECT to_regclass('public.users')"))
+        if alembic_tbl.scalar_one_or_none() is None or users_tbl.scalar_one_or_none() is None:
+            raise RuntimeError(
+                "VERİTABANI ŞEMASI EKSİK: Uygulama başlatılmadan önce 'alembic upgrade head' çalıştırılmalıdır."
             )
 
-        # Paket 4A: Hafif Veri Kataloğu alanları
-        await conn.execute(text("ALTER TABLE data_sources ADD COLUMN IF NOT EXISTS description TEXT"))
-        await conn.execute(text("ALTER TABLE data_sources ADD COLUMN IF NOT EXISTS data_steward VARCHAR(150)"))
-
-        # Paket 4A: Taslak / Yayında / Arşiv yayın akışı alanları
-        for tbl in ("reports", "dashboards"):
-            await conn.execute(
-                text(
-                    f"ALTER TABLE {tbl} "
-                    f"ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'published'"
-                )
+        rev = await conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1"))
+        if rev.scalar_one_or_none() is None:
+            raise RuntimeError(
+                "ALEMBIC SÜRÜMÜ BULUNAMADI: 'alembic upgrade head' komutunu çalıştırın."
             )
-            await conn.execute(
-                text(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS published_at TIMESTAMP")
-            )
-            await conn.execute(
-                text(
-                    f"UPDATE {tbl} SET published_at = created_at "
-                    f"WHERE status = 'published' AND published_at IS NULL"
-                )
-            )
-
-        # Mevcut veritabanlarında reports.datasource_id üzerinde eski CASCADE kısıtı kaldıysa RESTRICT'e çevir
-        await conn.execute(
-            text(
-                """
-                DO $$
-                DECLARE
-                    fk_name TEXT;
-                BEGIN
-                    SELECT conname INTO fk_name
-                    FROM pg_constraint
-                    WHERE conrelid = 'reports'::regclass
-                      AND confrelid = 'data_sources'::regclass
-                      AND contype = 'f'
-                      AND confdeltype = 'c'
-                    LIMIT 1;
-
-                    IF fk_name IS NOT NULL THEN
-                        EXECUTE format('ALTER TABLE reports DROP CONSTRAINT %I', fk_name);
-                        ALTER TABLE reports
-                            ADD CONSTRAINT reports_datasource_id_fkey
-                            FOREIGN KEY (datasource_id) REFERENCES data_sources(id) ON DELETE RESTRICT;
-                    END IF;
-                END
-                $$;
-                """
-            )
-        )
-
-        await conn.execute(text("CREATE SCHEMA IF NOT EXISTS imported_data"))
-        await conn.execute(
-            text(
-                """
-                DO $$
-                BEGIN
-                    IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'bi_readonly') THEN
-                        GRANT USAGE ON SCHEMA imported_data TO bi_readonly;
-                        GRANT SELECT ON ALL TABLES IN SCHEMA imported_data TO bi_readonly;
-                        ALTER DEFAULT PRIVILEGES IN SCHEMA imported_data GRANT SELECT ON TABLES TO bi_readonly;
-                    END IF;
-                END
-                $$;
-                """
-            )
-        )
 
 
 async def seed_sbb_departments() -> dict[str, int]:
@@ -721,41 +679,71 @@ async def _run_due_datasource_syncs() -> None:
                 logger.warning("Otomatik senkronizasyon hatası: ds_id=%s -> %s", ds.id, exc)
 
 
-async def _acquire_scheduler_lock() -> bool:
-    """Çoklu worker ortamında zamanlayıcı görevlerinin çakışmasını Redis kilidiyle önler."""
+async def _acquire_scheduler_lock() -> Optional[str]:
+    """
+    Çoklu worker ortamında hem aynı dakika içindeki çift tetiklemeyi hem de
+    55 saniyeden uzun süren işlerin çakışmasını çift katmanlı Redis kilidiyle önler.
+    Redis erişilemezse fail-closed davranır (None döner).
+    """
+    owner_token = uuid.uuid4().hex
     try:
-        acquired = await redis_client.set(
-            "vars:scheduler:tick_lock",
-            uuid.uuid4().hex,
+        tick_ok = await redis_client.set(
+            _SCHEDULER_TICK_KEY,
+            owner_token,
             nx=True,
             ex=55,
         )
-        return bool(acquired)
-    except Exception:
-        return True
+        if not tick_ok:
+            return None
+
+        run_ok = await redis_client.set(
+            _SCHEDULER_RUN_LOCK_KEY,
+            owner_token,
+            nx=True,
+            ex=300,
+        )
+        if not run_ok:
+            return None
+
+        return owner_token
+    except Exception as exc:
+        logger.warning("Redis zamanlayıcı kilidi alınamadı (tur atlanıyor): %s", exc)
+        return None
+
+
+async def _release_scheduler_lock(owner_token: str) -> None:
+    try:
+        await redis_client.eval(_RELEASE_LOCK_LUA, 1, _SCHEDULER_RUN_LOCK_KEY, owner_token)
+    except Exception as exc:
+        logger.debug("Redis zamanlayıcı kilidi serbest bırakılamadı (TTL ile sona erecek): %s", exc)
 
 
 async def _scheduled_datasource_sync_worker() -> None:
-    await asyncio.sleep(20)
+    await asyncio.sleep(20 + random.uniform(0, 5))
     while True:
+        owner_token: Optional[str] = None
         try:
-            if await _acquire_scheduler_lock():
+            owner_token = await _acquire_scheduler_lock()
+            if owner_token:
                 await _run_due_datasource_syncs()
                 await evaluate_all_active_rules()
         except asyncio.CancelledError:
             break
         except Exception as exc:
             logger.error("Zamanlayıcı döngü hatası: %s", exc)
+        finally:
+            if owner_token:
+                await _release_scheduler_lock(owner_token)
         await asyncio.sleep(60)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _validate_runtime_security()
-    await ensure_database_schema()
+    await verify_database_schema()
     dept_map = await seed_sbb_departments()
 
-    is_dev = settings.APP_ENV.lower() == "development"
+    is_dev = settings.APP_ENV.strip().lower() == "development"
     if is_dev and settings.ENABLE_DEMO_SEED:
         await seed_initial_data(dept_map)
     else:
@@ -782,7 +770,7 @@ async def lifespan(app: FastAPI):
         await engine.dispose()
 
 
-is_development = settings.APP_ENV.lower() == "development"
+is_development = settings.APP_ENV.strip().lower() == "development"
 
 app = FastAPI(
     title="Samsun Büyükşehir Belediyesi | Veri Analitiği ve Raporlama API",
@@ -815,6 +803,7 @@ async def add_security_headers(request: Request, call_next):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
     return response
 
 

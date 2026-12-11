@@ -1,10 +1,9 @@
 import datetime as dt
 import hashlib
 import json
-import math
 import re
 import time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Optional
 
 import asyncpg
@@ -12,7 +11,7 @@ import asyncpg
 from app.connectors import get_connector
 from app.database import redis_client
 from app.models import DataSource, User
-from app.report_schemas import CalculatedMetricSpec, FilterCondition, QueryConfig
+from app.report_schemas import CalculatedMetricSpec, FilterCondition, JoinSpec, QueryConfig
 
 ALLOWED_AGGS = {"SUM", "COUNT", "AVG", "MIN", "MAX"}
 ALLOWED_JOIN_TYPES = {"LEFT", "INNER", "RIGHT"}
@@ -28,6 +27,7 @@ ALLOWED_OPS = {
 }
 CACHE_TTL_SECONDS = 300  # 5 dakika
 QUERY_TIMEOUT_SECONDS = 15.0
+JOIN_ANALYSIS_TIMEOUT_SECONDS = 8.0
 MAX_EXTRA_METRICS = 4
 MAX_CALCULATED_METRICS = 4
 MAX_JOINS = 3
@@ -38,6 +38,37 @@ _RE_YEAR_MONTH = re.compile(r"^(\d{4})-(\d{2})$")
 _RE_YEAR_QUARTER = re.compile(r"^(\d{4})-Q([1-4])$", re.IGNORECASE)
 _RE_YEAR_WEEK = re.compile(r"^(\d{4})-W(\d{2})$", re.IGNORECASE)
 _RE_ISO_DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+
+
+def _to_decimal(val: Any, default: Decimal = Decimal("0")) -> Decimal:
+    """Sayısal veya Decimal değerleri kayan nokta sapması olmadan Decimal'e dönüştürür."""
+    if val is None:
+        return default
+    if isinstance(val, Decimal):
+        return val if val.is_finite() else default
+    if isinstance(val, bool):
+        return Decimal(int(val))
+    if isinstance(val, int):
+        return Decimal(val)
+    try:
+        dec = Decimal(str(val).strip())
+        return dec if dec.is_finite() else default
+    except (InvalidOperation, ValueError, TypeError):
+        return default
+
+
+def _round_decimal(val: Decimal, places: int = 4) -> Decimal:
+    quant = Decimal("1") if places <= 0 else Decimal(f"1e-{places}")
+    return val.quantize(quant, rounding=ROUND_HALF_UP)
+
+
+def _decimal_to_json_number(val: Decimal) -> int | float:
+    if not val.is_finite():
+        return 0
+    normalized = val.normalize()
+    if normalized == normalized.to_integral_value():
+        return int(normalized)
+    return float(val)
 
 
 def _ensure_datasource_access(
@@ -63,8 +94,12 @@ def _coerce_param_value(raw_val: Any, normalized_type: str) -> Any:
     if raw_val is None:
         return None
     if normalized_type == "number":
-        num = float(raw_val)
-        return int(num) if num.is_integer() and "." not in str(raw_val) else num
+        dec = Decimal(str(raw_val).strip())
+        if not dec.is_finite():
+            raise ValueError(f"Geçersiz sayısal filtre değeri: {raw_val}")
+        if dec == dec.to_integral_value() and "." not in str(raw_val):
+            return int(dec)
+        return dec
     if normalized_type == "date":
         if isinstance(raw_val, (dt.date, dt.datetime)):
             return raw_val
@@ -80,9 +115,9 @@ def _coerce_param_value(raw_val: Any, normalized_type: str) -> Any:
 
 
 def _serialize_row_value(val: Any) -> Any:
-    """Decimal ve tarih nesnelerini JSON uyumlu değerlere çevirir."""
+    """Decimal ve tarih nesnelerini hassasiyet kaybı olmadan JSON uyumlu değerlere çevirir."""
     if isinstance(val, Decimal):
-        return float(val)
+        return _decimal_to_json_number(val)
     if isinstance(val, (dt.datetime, dt.date)):
         return val.isoformat()
     return val
@@ -304,6 +339,8 @@ def _build_agg_sql(col_ref: str, agg: str, col_registry: dict[str, dict[str, Any
     entry = _resolve_col(col_ref, col_registry, label="ölçü sütunu")
     if agg != "COUNT" and entry["type"] != "number":
         raise ValueError(f"'{col_ref}' sayısal olmadığı için {agg} uygulanamaz.")
+    if agg in ("SUM", "AVG"):
+        return f"{agg}(CAST({entry['sql']} AS NUMERIC))"
     return f"{agg}({entry['sql']})"
 
 
@@ -311,33 +348,321 @@ def _build_calculated_metric_sql(
     spec: CalculatedMetricSpec,
     col_registry: dict[str, dict[str, Any]],
 ) -> str:
-    """Toplulaştırılmış alanlar üzerinde güvenli hesaplanmış metrik SQL ifadesi üretir."""
+    """Toplulaştırılmış alanlar üzerinde finansal hassasiyetli (NUMERIC) hesaplanmış metrik SQL ifadesi üretir."""
     if spec.operator not in ALLOWED_CALC_OPS:
         raise ValueError(f"Geçersiz hesaplama operatörü: {spec.operator}")
 
     left_agg_sql = _build_agg_sql(spec.left_column, spec.left_agg, col_registry)
-    left_expr = f"CAST({left_agg_sql} AS DOUBLE PRECISION)"
+    left_expr = f"CAST({left_agg_sql} AS NUMERIC)"
 
     if spec.right_type == "constant":
-        if spec.right_constant is None or not math.isfinite(float(spec.right_constant)):
+        if spec.right_constant is None:
             raise ValueError(f"'{spec.label}' formülü için geçerli bir sabit sayı girilmelidir.")
-        right_val = float(spec.right_constant)
-        right_expr = f"CAST({right_val!r} AS DOUBLE PRECISION)"
+        try:
+            dec_const = Decimal(str(spec.right_constant).strip())
+        except (InvalidOperation, ValueError, TypeError) as exc:
+            raise ValueError(f"'{spec.label}' formülü için geçerli bir sabit sayı girilmelidir.") from exc
+        if not dec_const.is_finite():
+            raise ValueError(f"'{spec.label}' formülü için sonlu bir sabit sayı girilmelidir.")
+        right_expr = f"CAST('{dec_const}' AS NUMERIC)"
     else:
         if not spec.right_column:
             raise ValueError(f"'{spec.label}' formülü için sağ taraf sütunu seçilmelidir.")
         right_agg_sql = _build_agg_sql(spec.right_column, spec.right_agg, col_registry)
-        right_expr = f"CAST({right_agg_sql} AS DOUBLE PRECISION)"
+        right_expr = f"CAST({right_agg_sql} AS NUMERIC)"
 
     if spec.operator == "ratio_pct":
-        return f"ROUND(CAST((({left_expr}) / NULLIF(({right_expr}), 0)) * 100.0 AS NUMERIC), 2)"
+        return f"ROUND((({left_expr}) / NULLIF(({right_expr}), 0)) * CAST(100 AS NUMERIC), 2)"
     if spec.operator == "div":
-        return f"ROUND(CAST(({left_expr}) / NULLIF(({right_expr}), 0) AS NUMERIC), 4)"
+        return f"ROUND(({left_expr}) / NULLIF(({right_expr}), 0), 4)"
     if spec.operator == "sub":
-        return f"ROUND(CAST(({left_expr}) - ({right_expr}) AS NUMERIC), 4)"
+        return f"ROUND(({left_expr}) - ({right_expr}), 4)"
     if spec.operator == "add":
-        return f"ROUND(CAST(({left_expr}) + ({right_expr}) AS NUMERIC), 4)"
-    return f"ROUND(CAST(({left_expr}) * ({right_expr}) AS NUMERIC), 4)"
+        return f"ROUND(({left_expr}) + ({right_expr}), 4)"
+    return f"ROUND(({left_expr}) * ({right_expr}), 4)"
+
+
+async def analyze_join_cardinality(
+    datasource: DataSource,
+    schema_name: str,
+    table_name: str,
+    candidate_join: JoinSpec,
+    existing_joins: Optional[list[JoinSpec]] = None,
+    user: Optional[User] = None,
+    allowed_department_ids: Optional[set[int]] = None,
+) -> dict[str, Any]:
+    """
+    Aday bir JOIN bağlantısının kardinalite (1:1, N:1, 1:N, N:N), eşleşme oranı
+    ve satır çoğalma (fan-out) etkisini tabloyu fiziksel olarak patlatmadan hesaplar.
+    """
+    _ensure_datasource_access(datasource, user, allowed_department_ids)
+
+    j_type = (candidate_join.join_type or "LEFT").upper()
+    if j_type not in ALLOWED_JOIN_TYPES:
+        raise ValueError(f"Geçersiz birleştirme (JOIN) türü: {candidate_join.join_type}")
+
+    connector = get_connector(datasource)
+    target_info = connector.get_query_target()
+    discovered_tables = await connector.discover_schema()
+
+    restricted_tables = target_info.get("restricted_tables")
+    restricted_tbl = target_info.get("restricted_table")
+    table_lookup = {(t["schema_name"], t["table_name"]): t for t in discovered_tables}
+
+    right_meta = table_lookup.get((candidate_join.schema_name, candidate_join.table_name))
+    if not right_meta:
+        raise ValueError(
+            f"Birleştirilecek tablo bulunamadı veya erişim izni yok: "
+            f"{candidate_join.schema_name}.{candidate_join.table_name}"
+        )
+    _ensure_table_allowed(candidate_join.table_name, restricted_tables, restricted_tbl)
+
+    right_col_meta = next(
+        (c for c in right_meta["columns"] if c["name"] == candidate_join.right_column),
+        None,
+    )
+    if not right_col_meta:
+        raise ValueError(
+            f"'{candidate_join.table_name}' tablosunda '{candidate_join.right_column}' sütunu bulunamadı."
+        )
+
+    # Mevcut aktif JOIN zinciri üzerinden sol anahtar sütununu doğrula
+    active_joins = (existing_joins or [])[: max(0, MAX_JOINS - 1)]
+    dummy_metric = right_meta["columns"][0]["name"]
+    base_meta = table_lookup.get((schema_name, table_name))
+    if not base_meta or not base_meta["columns"]:
+        raise ValueError(f"Ana tablo bulunamadı veya sütun içermiyor: {schema_name}.{table_name}")
+    dummy_metric = base_meta["columns"][0]["name"]
+
+    helper_cfg = QueryConfig(
+        schema_name=schema_name,
+        table_name=table_name,
+        metric_column=dummy_metric,
+        aggregation="COUNT",
+        joins=active_joins,
+    )
+    existing_from_sql, col_registry, _ = _build_from_and_registry(
+        helper_cfg, discovered_tables, target_info
+    )
+
+    left_entry = col_registry.get(candidate_join.left_column)
+    if not left_entry:
+        raise ValueError(f"Geçersiz sol birleştirme sütunu: {candidate_join.left_column}")
+
+    same_type = left_entry["type"] == right_col_meta["normalized_type"]
+    left_key_expr = left_entry["sql"] if same_type else f"CAST({left_entry['sql']} AS TEXT)"
+    right_col_sql = f'"{candidate_join.right_column}"'
+    right_key_expr = right_col_sql if same_type else f"CAST({right_col_sql} AS TEXT)"
+
+    right_table_sql = f'"{candidate_join.schema_name}"."{candidate_join.table_name}"'
+
+    stats_sql = f"""
+    WITH left_src AS (
+        SELECT {left_key_expr} AS k
+        {existing_from_sql}
+    ),
+    left_agg AS (
+        SELECT k, COUNT(*)::BIGINT AS cnt
+        FROM left_src
+        WHERE k IS NOT NULL
+        GROUP BY k
+    ),
+    left_totals AS (
+        SELECT
+            COUNT(*)::BIGINT AS total_rows,
+            COUNT(k)::BIGINT AS non_null_rows
+        FROM left_src
+    ),
+    right_src AS (
+        SELECT {right_key_expr} AS k
+        FROM {right_table_sql}
+    ),
+    right_agg AS (
+        SELECT k, COUNT(*)::BIGINT AS cnt
+        FROM right_src
+        WHERE k IS NOT NULL
+        GROUP BY k
+    ),
+    right_totals AS (
+        SELECT
+            COUNT(*)::BIGINT AS total_rows,
+            COUNT(k)::BIGINT AS non_null_rows
+        FROM right_src
+    ),
+    matched_agg AS (
+        SELECT
+            COALESCE(SUM(l.cnt), 0)::BIGINT AS matched_left_rows,
+            COALESCE(SUM(r.cnt), 0)::BIGINT AS matched_right_rows,
+            COALESCE(SUM(l.cnt * r.cnt), 0)::BIGINT AS inner_joined_rows,
+            COUNT(*)::BIGINT AS matched_distinct_keys,
+            COALESCE(MAX(r.cnt), 0)::BIGINT AS max_right_fanout
+        FROM left_agg l
+        INNER JOIN right_agg r ON l.k = r.k
+    )
+    SELECT
+        lt.total_rows AS left_total_rows,
+        lt.non_null_rows AS left_non_null_rows,
+        (SELECT COUNT(*)::BIGINT FROM left_agg) AS left_distinct_keys,
+        rt.total_rows AS right_total_rows,
+        rt.non_null_rows AS right_non_null_rows,
+        (SELECT COUNT(*)::BIGINT FROM right_agg) AS right_distinct_keys,
+        ma.matched_left_rows,
+        ma.matched_right_rows,
+        ma.inner_joined_rows,
+        ma.matched_distinct_keys,
+        ma.max_right_fanout
+    FROM left_totals lt
+    CROSS JOIN right_totals rt
+    CROSS JOIN matched_agg ma
+    """
+
+    r_alias_col = (
+        f'r."{candidate_join.right_column}"'
+        if same_type
+        else f'CAST(r."{candidate_join.right_column}" AS TEXT)'
+    )
+    unmatched_sql = f"""
+    SELECT DISTINCT CAST({left_entry['sql']} AS TEXT) AS sample_val
+    {existing_from_sql}
+    WHERE {left_entry['sql']} IS NOT NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM {right_table_sql} r
+          WHERE {r_alias_col} = {left_key_expr}
+      )
+    LIMIT 5
+    """
+
+    conn = await asyncpg.connect(dsn=target_info["dsn"], timeout=8)
+    try:
+        async with conn.transaction(readonly=True):
+            row = await conn.fetchrow(stats_sql, timeout=JOIN_ANALYSIS_TIMEOUT_SECONDS)
+            left_total = int(row["left_total_rows"] or 0)
+            left_non_null = int(row["left_non_null_rows"] or 0)
+            left_distinct = int(row["left_distinct_keys"] or 0)
+
+            right_total = int(row["right_total_rows"] or 0)
+            right_non_null = int(row["right_non_null_rows"] or 0)
+            right_distinct = int(row["right_distinct_keys"] or 0)
+
+            matched_left = int(row["matched_left_rows"] or 0)
+            matched_right = int(row["matched_right_rows"] or 0)
+            inner_rows = int(row["inner_joined_rows"] or 0)
+            matched_keys = int(row["matched_distinct_keys"] or 0)
+            max_right_fanout = int(row["max_right_fanout"] or 0)
+
+            sample_unmatched: list[str] = []
+            if left_non_null > matched_left and right_total > 0:
+                unmatched_recs = await conn.fetch(
+                    unmatched_sql, timeout=JOIN_ANALYSIS_TIMEOUT_SECONDS
+                )
+                sample_unmatched = [
+                    str(r["sample_val"]) for r in unmatched_recs if r["sample_val"] is not None
+                ]
+    finally:
+        await conn.close()
+
+    if j_type == "INNER":
+        estimated_rows = inner_rows
+    elif j_type == "RIGHT":
+        estimated_rows = inner_rows + max(0, right_total - matched_right)
+    else:
+        estimated_rows = inner_rows + max(0, left_total - matched_left)
+
+    left_is_unique = left_non_null > 0 and left_distinct == left_non_null
+    right_is_unique = right_non_null > 0 and right_distinct == right_non_null
+
+    if left_total == 0 or right_total == 0:
+        cardinality = "EMPTY"
+    elif left_is_unique and right_is_unique:
+        cardinality = "1:1"
+    elif (not left_is_unique) and right_is_unique:
+        cardinality = "N:1"
+    elif left_is_unique and (not right_is_unique):
+        cardinality = "1:N"
+    else:
+        cardinality = "N:N"
+
+    left_match_rate = round((matched_left / left_total) * 100, 1) if left_total > 0 else 0.0
+    right_match_rate = round((matched_right / right_total) * 100, 1) if right_total > 0 else 0.0
+
+    # Eşleşen her sol satırın ortalama kaç satıra çoğaldığı (1.00 = çoğalma yok)
+    expansion_ratio = round(inner_rows / matched_left, 2) if matched_left > 0 else 1.0
+    # Ana tabloya kıyasla net satır değişimi
+    net_row_ratio = round(estimated_rows / left_total, 2) if left_total > 0 else 0.0
+
+    has_fanout = expansion_ratio > 1.0 or max_right_fanout > 1
+
+    if left_total == 0 or right_total == 0:
+        risk_level = "warning"
+        risk_title = "Tablolardan biri boş"
+        risk_message = "Birleştirilecek tablolardan birinde kayıt bulunmuyor; sonuç kümesi eksik kalabilir."
+    elif matched_keys == 0:
+        risk_level = "danger"
+        risk_title = "Hiç eşleşen anahtar bulunamadı (%0)"
+        risk_message = (
+            "Seçilen sütunlarda ortak değer yok. Büyük/küçük harf, baştaki/sondaki boşluklar "
+            "veya farklı kod formatları nedeniyle eşleşme sağlanamıyor."
+        )
+    elif cardinality == "N:N" or expansion_ratio >= 1.5:
+        risk_level = "danger"
+        risk_title = f"Yüksek Satır Çoğalması ({cardinality} • {expansion_ratio}x)"
+        risk_message = (
+            f"Bağlanan tabloda aynı anahtar en fazla {max_right_fanout} kez tekrarlanıyor. "
+            f"Eşleşen satırlar ortalama {expansion_ratio} katına çıkacağı için Toplam (SUM) ve "
+            "Kayıt Sayısı (COUNT) ölçüleri olduğundan yüksek hesaplanacaktır."
+        )
+    elif has_fanout or cardinality == "1:N":
+        risk_level = "warning"
+        risk_title = f"Kısmi Satır Çoğalması ({cardinality} • {expansion_ratio}x)"
+        risk_message = (
+            f"Sağ tabloda birden fazla satırla eşleşen anahtarlar var (maks. {max_right_fanout} tekrar). "
+            "Toplam (SUM) yerine Ortalama (AVG) kullanmanız veya sağ tabloyu tekilleştirmeniz önerilir."
+        )
+    elif left_match_rate < 50.0:
+        risk_level = "warning"
+        risk_title = f"Düşük Eşleşme Oranı (%{left_match_rate})"
+        risk_message = (
+            f"Ana tablodaki {left_total:,} satırın yalnızca {matched_left:,} adedi sağ tabloda karşılık buldu. "
+            + (
+                "INNER JOIN seçili olduğu için eşleşmeyen kayıtlar rapordan elenecek."
+                if j_type == "INNER"
+                else "LEFT JOIN seçili olduğu için eşleşmeyen satırlarda sağ tablo alanları boş (NULL) görünecek."
+            )
+        )
+    else:
+        risk_level = "safe"
+        risk_title = f"Güvenli İlişki ({cardinality} • %{left_match_rate} Eşleşme)"
+        risk_message = (
+            "Bağlanan tabloda anahtar değerler benzersiz; satır çoğalması (fan-out) olmadan "
+            "Toplam (SUM), Ortalama (AVG) ve Kayıt Sayısı (COUNT) güvenle hesaplanabilir."
+        )
+
+    return {
+        "join_type": j_type,
+        "cardinality": cardinality,
+        "risk_level": risk_level,
+        "risk_title": risk_title,
+        "risk_message": risk_message,
+        "has_fanout": has_fanout,
+        "left_total_rows": left_total,
+        "left_non_null_rows": left_non_null,
+        "left_distinct_keys": left_distinct,
+        "left_is_unique": left_is_unique,
+        "right_total_rows": right_total,
+        "right_non_null_rows": right_non_null,
+        "right_distinct_keys": right_distinct,
+        "right_is_unique": right_is_unique,
+        "matched_left_rows": matched_left,
+        "matched_right_rows": matched_right,
+        "matched_distinct_keys": matched_keys,
+        "left_match_rate_pct": left_match_rate,
+        "right_match_rate_pct": right_match_rate,
+        "estimated_output_rows": estimated_rows,
+        "expansion_ratio": expansion_ratio,
+        "net_row_ratio": net_row_ratio,
+        "max_right_fanout": max_right_fanout,
+        "sample_unmatched_keys": sample_unmatched,
+    }
 
 
 def _normalize_cross_filters(
@@ -430,7 +755,7 @@ def _resolve_applicable_cross_filters(
 
         try:
             _coerce_param_value(val, entry["type"])
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, InvalidOperation):
             continue
         conditions.append(FilterCondition(column=resolved_col_key, operator="eq", value=val))
         applied_meta.append({"column": col, "value": val})
@@ -536,23 +861,22 @@ def _pivot_series_records(
     is_calculated_primary: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
-    (dimension_value, series_value, metric_value) üçlülerini Recharts uyumlu
-    geniş satırlara ({dimension_value, s_0, s_1, ..., metric_value}) dönüştürür.
+    (dimension_value, series_value, metric_value) üçlülerini Decimal hassasiyetini
+    koruyarak Recharts uyumlu geniş satırlara dönüştürür.
     """
     if not raw_rows:
         return [], []
 
-    series_totals: dict[str, float] = {}
-    dim_buckets: dict[Any, dict[str, float]] = {}
+    series_totals: dict[str, Decimal] = {}
+    dim_buckets: dict[Any, dict[str, Decimal]] = {}
 
     for rec in raw_rows:
         dv = rec.get("dimension_value")
         sv_raw = rec.get("series_value")
         sv = "Belirtilmemiş" if sv_raw is None or str(sv_raw).strip() == "" else str(sv_raw)
-        mv_raw = rec.get("metric_value")
-        mv = float(mv_raw) if mv_raw is not None else 0.0
+        mv = _to_decimal(rec.get("metric_value"), Decimal("0"))
 
-        series_totals[sv] = series_totals.get(sv, 0.0) + mv
+        series_totals[sv] = series_totals.get(sv, Decimal("0")) + mv
         bucket = dim_buckets.setdefault(dv, {})
         bucket[sv] = mv
 
@@ -571,34 +895,34 @@ def _pivot_series_records(
         other_label = ""
         final_series_labels = top_series
 
-    dim_totals: dict[Any, float] = {}
-    normalized_buckets: dict[Any, dict[str, float]] = {}
+    dim_totals: dict[Any, Decimal] = {}
+    normalized_buckets: dict[Any, dict[str, Decimal]] = {}
 
     for dv, bucket in dim_buckets.items():
-        clean_b: dict[str, float] = {}
-        active_vals: list[float] = []
+        clean_b: dict[str, Decimal] = {}
+        active_vals: list[Decimal] = []
 
         for s_lbl in top_series:
             if s_lbl in bucket:
-                clean_b[s_lbl] = round(bucket[s_lbl], 4)
+                clean_b[s_lbl] = _round_decimal(bucket[s_lbl], 4)
                 active_vals.append(bucket[s_lbl])
 
         if has_other:
-            other_sum = sum(bucket[k] for k in other_set if k in bucket)
-            if other_sum != 0:
-                clean_b[other_label] = round(other_sum, 4)
+            other_sum = sum((bucket[k] for k in other_set if k in bucket), Decimal("0"))
+            if other_sum != Decimal("0"):
+                clean_b[other_label] = _round_decimal(other_sum, 4)
                 active_vals.append(other_sum)
 
         if not active_vals:
-            dim_totals[dv] = 0.0
+            dim_totals[dv] = Decimal("0")
         elif is_calculated_primary or config.aggregation == "AVG":
-            dim_totals[dv] = sum(active_vals) / len(active_vals)
+            dim_totals[dv] = sum(active_vals, Decimal("0")) / Decimal(len(active_vals))
         elif config.aggregation == "MIN":
             dim_totals[dv] = min(active_vals)
         elif config.aggregation == "MAX":
             dim_totals[dv] = max(active_vals)
         else:
-            dim_totals[dv] = sum(active_vals)
+            dim_totals[dv] = sum(active_vals, Decimal("0"))
 
         normalized_buckets[dv] = clean_b
 
@@ -608,7 +932,7 @@ def _pivot_series_records(
     if config.sort_by == "dimension":
         non_null_keys = [d for d in dim_keys if d is not None]
         all_numeric = bool(non_null_keys) and all(
-            isinstance(d, (int, float)) and not isinstance(d, bool) for d in non_null_keys
+            isinstance(d, (int, float, Decimal)) and not isinstance(d, bool) for d in non_null_keys
         )
         if all_numeric:
             dim_keys.sort(key=lambda d: (d is None, d if d is not None else 0), reverse=reverse_dir)
@@ -618,19 +942,21 @@ def _pivot_series_records(
                 reverse=reverse_dir,
             )
     else:
-        dim_keys.sort(key=lambda d: dim_totals.get(d, 0.0), reverse=reverse_dir)
+        dim_keys.sort(key=lambda d: dim_totals.get(d, Decimal("0")), reverse=reverse_dir)
 
     dim_keys = dim_keys[:safe_limit]
 
     pivoted_rows: list[dict[str, Any]] = []
     for dv in dim_keys:
         bucket = normalized_buckets[dv]
+        total_dec = _round_decimal(dim_totals.get(dv, Decimal("0")), 4)
         row: dict[str, Any] = {
             "dimension_value": dv,
-            "metric_value": round(dim_totals.get(dv, 0.0), 4),
+            "metric_value": _decimal_to_json_number(total_dec),
         }
         for idx, s_lbl in enumerate(final_series_labels):
-            row[f"s_{idx}"] = bucket.get(s_lbl, 0)
+            cell_dec = bucket.get(s_lbl, Decimal("0"))
+            row[f"s_{idx}"] = _decimal_to_json_number(cell_dec)
         pivoted_rows.append(row)
 
     series_meta = [
@@ -721,7 +1047,6 @@ async def execute_dynamic_query(
 
     from_sql, col_registry, _ = _build_from_and_registry(config, discovered_tables, target_info)
 
-    # Hesaplanmış metrikleri ayır (use_as_primary=True olan ilk kural ana ölçü olur)
     calc_specs = (config.calculated_metrics or [])[:MAX_CALCULATED_METRICS]
     primary_calc: Optional[CalculatedMetricSpec] = None
     extra_calcs: list[CalculatedMetricSpec] = []
@@ -899,17 +1224,20 @@ async def execute_dynamic_query(
             prev_where_sql, prev_params = _build_where_clause(prev_filters, col_registry)
             prev_sql = f"SELECT {agg_expr} {from_sql} {prev_where_sql}".strip()
 
-    prev_value: Optional[float] = None
+    prev_dec: Optional[Decimal] = None
+    curr_dec_raw: Optional[Decimal] = None
     conn = await asyncpg.connect(dsn=target_info["dsn"], timeout=10)
     try:
         async with conn.transaction(readonly=True):
             records = await conn.fetch(final_sql, *params, timeout=QUERY_TIMEOUT_SECONDS)
+            if not config.dimension_column and records:
+                curr_dec_raw = _to_decimal(records[0]["metric_value"], Decimal("0"))
             if prev_sql:
                 prev_rec = await conn.fetchrow(prev_sql, *prev_params, timeout=QUERY_TIMEOUT_SECONDS)
                 if prev_rec is not None and prev_rec["metric_value"] is not None:
-                    prev_value = float(_serialize_row_value(prev_rec["metric_value"]))
+                    prev_dec = _to_decimal(prev_rec["metric_value"], Decimal("0"))
                 else:
-                    prev_value = 0.0
+                    prev_dec = Decimal("0")
     finally:
         await conn.close()
 
@@ -946,26 +1274,29 @@ async def execute_dynamic_query(
     if not config.dimension_column and (
         config.kpi_target is not None or config.kpi_unit or config.kpi_compare_period
     ):
-        raw_curr = rows[0].get("metric_value") if rows else None
-        curr_val = float(raw_curr) if raw_curr is not None else 0.0
+        curr_dec = curr_dec_raw if curr_dec_raw is not None else Decimal("0")
 
         target_progress_pct: Optional[float] = None
         target_met: Optional[bool] = None
         if config.kpi_target is not None:
-            if config.kpi_target != 0:
-                target_progress_pct = round((curr_val / config.kpi_target) * 100, 1)
+            target_dec = _to_decimal(config.kpi_target, Decimal("0"))
+            if target_dec != Decimal("0"):
+                pct_dec = _round_decimal((curr_dec / target_dec) * Decimal("100"), 1)
+                target_progress_pct = float(pct_dec)
             target_met = (
-                curr_val <= config.kpi_target
+                curr_dec <= target_dec
                 if config.kpi_direction == "lower_is_better"
-                else curr_val >= config.kpi_target
+                else curr_dec >= target_dec
             )
 
-        delta_value: Optional[float] = None
+        delta_value: Optional[int | float] = None
         delta_pct: Optional[float] = None
-        if prev_value is not None:
-            delta_value = round(curr_val - prev_value, 2)
-            if prev_value != 0:
-                delta_pct = round(((curr_val - prev_value) / abs(prev_value)) * 100, 1)
+        if prev_dec is not None:
+            delta_dec = _round_decimal(curr_dec - prev_dec, 2)
+            delta_value = _decimal_to_json_number(delta_dec)
+            if prev_dec != Decimal("0"):
+                dpct_dec = _round_decimal(((curr_dec - prev_dec) / abs(prev_dec)) * Decimal("100"), 1)
+                delta_pct = float(dpct_dec)
 
         result_payload["kpi_meta"] = {
             "target": config.kpi_target,
@@ -974,7 +1305,7 @@ async def execute_dynamic_query(
             "compare_period": config.kpi_compare_period,
             "target_progress_pct": target_progress_pct,
             "target_met": target_met,
-            "previous_value": prev_value,
+            "previous_value": _decimal_to_json_number(prev_dec) if prev_dec is not None else None,
             "delta_value": delta_value,
             "delta_pct": delta_pct,
             "prev_period_label": prev_period_label,
