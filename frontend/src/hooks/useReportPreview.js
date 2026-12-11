@@ -25,19 +25,28 @@ export default function useReportPreview({
 
   const requestIdRef = useRef(0);
   const abortControllerRef = useRef(null);
+  const debounceTimerRef = useRef(null);
   const hasDataRef = useRef(false);
 
   // queryConfig içeriği değiştiğinde tetiklemek için kararlı anahtar
   const configSignature = enabled && queryConfig ? JSON.stringify(queryConfig) : '';
 
+  const cancelPending = useCallback(() => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+  }, []);
+
   const executePreview = useCallback(
     async ({ forceRefresh = false } = {}) => {
       if (!enabled || !datasourceId || !queryConfig) return;
 
-      // Önceki devam eden isteği iptal et
-      if (abortControllerRef.current) {
-        abortControllerRef.current.abort();
-      }
+      cancelPending();
 
       const controller = new AbortController();
       abortControllerRef.current = controller;
@@ -45,6 +54,9 @@ export default function useReportPreview({
 
       setPreviewLoading(true);
       setPreviewError('');
+      if (hasDataRef.current) {
+        setIsStale(true);
+      }
 
       try {
         const { data } = await api.post(
@@ -81,37 +93,64 @@ export default function useReportPreview({
         }
       } finally {
         if (currentRequestId === requestIdRef.current) {
+          abortControllerRef.current = null;
           setPreviewLoading(false);
         }
       }
     },
     // configSignature zaten queryConfig'in tüm alanlarını temsil eder
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [enabled, datasourceId, chartType, configSignature]
+    [enabled, datasourceId, chartType, configSignature, cancelPending]
   );
 
   useEffect(() => {
+    // Alan değiştiği anda bekleyen zamanlayıcıyı ve eski isteği hemen iptal et
+    cancelPending();
+    requestIdRef.current += 1;
+
     if (!enabled || !datasourceId || !configSignature) {
+      setPreviewLoading(false);
+      setPreviewError('');
+      setPreviewData(null);
+      hasDataRef.current = false;
+      setIsStale(false);
       return undefined;
     }
 
-    const timer = setTimeout(() => {
+    // 250 ms bekleme aralığında da kullanıcıya güncel olmadığını açıkça göster
+    setPreviewLoading(true);
+    setPreviewError('');
+    if (hasDataRef.current) {
+      setIsStale(true);
+    }
+
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null;
       executePreview({ forceRefresh: false });
     }, debounceMs);
 
     return () => {
-      clearTimeout(timer);
-    };
-  }, [enabled, datasourceId, chartType, configSignature, debounceMs, executePreview]);
-
-  // Bileşen kapanırken açık isteği temizle
-  useEffect(() => {
-    return () => {
-      if (abortControllerRef.current) {
-        abortControllerRef.current.abort();
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
       }
     };
-  }, []);
+  }, [
+    enabled,
+    datasourceId,
+    chartType,
+    configSignature,
+    debounceMs,
+    executePreview,
+    cancelPending,
+  ]);
+
+  // Bileşen kapanırken açık isteği ve zamanlayıcıyı temizle
+  useEffect(() => {
+    return () => {
+      cancelPending();
+    };
+  }, [cancelPending]);
 
   const refresh = useCallback(
     (forceRefresh = true) => {

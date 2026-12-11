@@ -42,7 +42,7 @@ export default function AdminManagement() {
     return (
       <div className="p-8">
         <div className="rounded-xl border border-red-200 bg-red-50 p-6 text-red-800">
-          Bu sayfaya yalnızca Sistem Yöneticisi (Admin) yetkisine sahip kullanıcılar erişebilir.
+          Bu sayfaya yalnızca Sistem Yöneticisi yetkisine sahip kullanıcılar erişebilir.
         </div>
       </div>
     );
@@ -180,7 +180,7 @@ export default function AdminManagement() {
     <div className="p-6 max-w-7xl mx-auto space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-slate-900">Kurumsal Yönetim Merkezi</h1>
+          <h1 className="text-2xl font-bold text-slate-900">Kurumsal Yönetim</h1>
           <p className="text-sm text-slate-500">
             Daire başkanlıkları, kullanıcı yetki kapsamları ve sistem denetim kayıtları
           </p>
@@ -190,7 +190,7 @@ export default function AdminManagement() {
           {[
             { key: 'departments', label: 'Daire Başkanlıkları' },
             { key: 'users', label: 'Kullanıcı & Yetki' },
-            { key: 'audit', label: 'Denetim İzi (Audit Log)' },
+            { key: 'audit', label: 'Denetim Kayıtları' },
           ].map((tab) => (
             <button
               key={tab.key}
@@ -560,7 +560,7 @@ export default function AdminManagement() {
         </div>
       )}
 
-      {/* SEKME 3: DENETİM İZİ (AUDIT LOG) */}
+      {/* SEKME 3: DENETİM KAYITLARI */}
       {activeTab === 'audit' && (
         <div className="rounded-xl border border-slate-200 bg-white shadow-sm overflow-hidden">
           <div className="border-b border-slate-200 p-4 flex flex-wrap gap-3 items-end bg-slate-50">
@@ -594,11 +594,11 @@ export default function AdminManagement() {
                 className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
               >
                 <option value="">Tümü</option>
-                <option value="user">Kullanıcı (user)</option>
-                <option value="department">Birim (department)</option>
-                <option value="datasource">Veri Kaynağı (datasource)</option>
-                <option value="report">Rapor (report)</option>
-                <option value="dashboard">Panel (dashboard)</option>
+                <option value="user">Kullanıcı</option>
+                <option value="department">Birim</option>
+                <option value="datasource">Veri Kaynağı</option>
+                <option value="report">Rapor</option>
+                <option value="dashboard">Panel</option>
               </select>
             </div>
             <button

@@ -525,7 +525,7 @@ export default function SamsunDistrictMap({
 
             {rankedDistricts.length === 0 ? (
               <div className="py-8 text-center text-xs text-slate-400">
-                Gruplama alanı olarak <strong>ilçe</strong> sütunu seçiniz.
+                Gruplama alanı olarak <strong>ilçe</strong> sütununu seçin.
               </div>
             ) : (
               <div className="space-y-2">
@@ -572,7 +572,7 @@ export default function SamsunDistrictMap({
 
           {unmatchedRows.length > 0 && (
             <div className="mt-2 pt-2 border-t border-slate-100 text-[10px] text-slate-400">
-              Harita dışı kayıtlar ({unmatchedRows.length}):{' '}
+              İlçe ile eşleşmeyen kayıtlar ({unmatchedRows.length}):{' '}
               {unmatchedRows
                 .slice(0, 2)
                 .map((u) => `${u.label} (${formatTrValue(u.value)})`)

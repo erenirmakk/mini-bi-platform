@@ -97,7 +97,7 @@ const TRANSFORM_STEP_CATALOG = [
   },
   {
     type: 'fill_null',
-    label: 'Boş (NULL) Değerleri Doldur',
+    label: 'Boş Değerleri Doldur',
     desc: 'Eksik hücreleri sabit değer, sıfır, ortalama veya medyan ile doldurur.',
   },
   {
@@ -133,7 +133,7 @@ const STEP_LABEL_MAP = Object.fromEntries(
 
 const FILTER_OPERATOR_LABELS = {
   not_empty: 'Boş Değil',
-  is_empty: 'Boş (NULL)',
+  is_empty: 'Boş',
   equals: 'Eşittir (=)',
   not_equals: 'Eşit Değildir (!=)',
   contains: 'İçerir',
@@ -317,7 +317,7 @@ export default function DataSources() {
   const [newRowValues, setNewRowValues] = useState(null);
   const [rowSaving, setRowSaving] = useState(false);
 
-  // Paket 3A-2: Power Query Veri Hazırlama Stüdyosu Modalı
+  // Veri Hazırlama Ekranı Modalı
   const [prepDs, setPrepDs] = useState(null);
   const [prepAvailableTables, setPrepAvailableTables] = useState([]);
   const [prepSelectedTable, setPrepSelectedTable] = useState('');
@@ -334,7 +334,7 @@ export default function DataSources() {
   const [draftStepType, setDraftStepType] = useState('trim_whitespace');
   const [draftStepParams, setDraftStepParams] = useState(() => createDefaultDraftParams('trim_whitespace'));
 
-  // Paket 3A-2: Aktarım Geçmişi (Ingestion Runs) Modalı
+  // Aktarım Geçmişi (Ingestion Runs) Modalı
   const [historyDs, setHistoryDs] = useState(null);
   const [historyRuns, setHistoryRuns] = useState([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
@@ -703,13 +703,13 @@ export default function DataSources() {
       const count = data.connection_meta?.row_count ?? 0;
       setStatusMsg({
         type: 'success',
-        text: `"${ds.name}" senkronize edildi (${count} kayıt aktarıldı).`,
+        text: `"${ds.name}" verileri eşitlendi (${count} kayıt aktarıldı).`,
       });
       await fetchSources();
     } catch (err) {
       setStatusMsg({
         type: 'error',
-        text: err.response?.data?.detail || 'Senkronizasyon başarısız.',
+        text: err.response?.data?.detail || 'Veri eşitleme başarısız oldu.',
       });
       await fetchSources();
     } finally {
@@ -868,7 +868,7 @@ export default function DataSources() {
     }
   };
 
-  // --- PAKET 3A-2: POWER QUERY VERİ HAZIRLAMA STÜDYOSU ---
+  // --- VERİ HAZIRLAMA EKRANI ---
   const runTransformPreview = async (dsId, tableName, stepsList) => {
     setPrepPreviewing(true);
     setPrepError('');
@@ -1073,7 +1073,7 @@ export default function DataSources() {
     }
   };
 
-  // --- PAKET 3A-2: AKTARIM GEÇMİŞİ (INGESTION RUNS) ---
+  // --- AKTARIM GEÇMİŞİ (INGESTION RUNS) ---
   const openHistoryModal = async (ds) => {
     setHistoryDs(ds);
     setHistoryRuns([]);
@@ -1118,20 +1118,20 @@ export default function DataSources() {
 
   return (
     <div className="space-y-6">
-      {/* Üst Kurumsal Başlık */}
+      {/* Üst Başlık */}
       <div className="bg-white p-5 rounded-xl border border-slate-200 border-l-4 border-l-[#0B2E59] shadow-sm flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-xl font-extrabold text-[#0B2E59] tracking-tight">
-            Kurumsal Veri Kaynağı Yönetimi
+            Veri Kaynağı Yönetimi
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            PostgreSQL veritabanlarını, Excel/CSV tablolarını, REST API servislerini ve haber/web takip kaynaklarını entegre edin; Power Query adımlarıyla temizleyin.
+            PostgreSQL veritabanlarını, Excel/CSV tablolarını, REST API servislerini ve haber/web takip kaynaklarını bağlayın; veri hazırlama adımlarıyla düzenleyin.
           </p>
         </div>
 
         <div className="flex items-center gap-2 text-xs bg-sky-50 text-[#0B2E59] border border-sky-200 px-3 py-1.5 rounded-lg font-semibold">
           <Shield size={14} className="text-[#0066B2]" />
-          <span>Salt-Okunur (Read-Only) Güvenli Sorgu Katmanı</span>
+          <span>Salt-Okunur Güvenli Bağlantı</span>
         </div>
       </div>
 
@@ -1456,7 +1456,7 @@ export default function DataSources() {
               <div className="space-y-3 pt-1">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    API Uç Noktası (JSON URL) *
+                    API Adresi (URL) *
                   </label>
                   <input
                     type="url"
@@ -1518,7 +1518,7 @@ export default function DataSources() {
               <div className="space-y-3 pt-1">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    RSS / Haber Kaynağı URL Adresleri (Her satıra bir URL) *
+                    RSS / Haber Kaynağı Adresleri (Her satıra bir adres) *
                   </label>
                   <textarea
                     rows={3}
@@ -1788,7 +1788,7 @@ export default function DataSources() {
                             <button
                               type="button"
                               onClick={() => openDataPrepStudio(ds)}
-                              title="Power Query benzeri veri temizleme ve dönüşüm kuralları tanımla"
+                              title="Veri temizleme ve dönüşüm kuralları tanımla"
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-violet-50 hover:bg-violet-100 text-violet-700 border border-violet-200 text-xs font-semibold transition"
                             >
                               <Wand2 size={13} /> Veri Hazırla
@@ -1882,7 +1882,7 @@ export default function DataSources() {
         </div>
       </div>
 
-      {/* PAKET 3A-2: POWER QUERY VERİ HAZIRLAMA STÜDYOSU MODALI */}
+      {/* VERİ HAZIRLAMA EKRANI MODALI */}
       {prepDs && (
         <div className="fixed inset-0 z-50 bg-slate-900/65 flex items-center justify-center p-3 sm:p-4">
           <div className="bg-white w-full max-w-7xl rounded-2xl shadow-2xl border border-slate-200 overflow-hidden max-h-[92vh] flex flex-col">
@@ -1892,11 +1892,11 @@ export default function DataSources() {
                 <div className="flex items-center gap-2">
                   <Wand2 size={18} className="text-[#FFB380]" />
                   <h3 className="font-bold text-base">
-                    {prepDs.name} — Veri Hazırlama Stüdyosu (Power Query)
+                    {prepDs.name} — Veri Hazırlama Ekranı
                   </h3>
                 </div>
                 <p className="text-[11px] text-sky-200 mt-0.5">
-                  Ham veriniz (__raw) korunur. Tanımladığınız temizleme ve hesaplama adımları hem mevcut veriye hem sonraki yüklemelere otomatik uygulanır.
+                  Ham veriniz korunur. Tanımladığınız temizleme ve hesaplama adımları hem mevcut veriye hem sonraki yüklemelere otomatik uygulanır.
                 </p>
               </div>
 
@@ -2055,9 +2055,9 @@ export default function DataSources() {
                             }
                             className="w-full px-2.5 py-2 text-xs bg-[#F8FAFC] border border-slate-300 rounded-lg"
                           >
-                            <option value="title">Baş Harfler Büyük (Title)</option>
-                            <option value="upper">TÜMÜ BÜYÜK (UPPER)</option>
-                            <option value="lower">tümü küçük (lower)</option>
+                            <option value="title">Baş Harfler Büyük</option>
+                            <option value="upper">TÜMÜ BÜYÜK</option>
+                            <option value="lower">tümü küçük</option>
                           </select>
                         </div>
                       </div>
@@ -2182,10 +2182,10 @@ export default function DataSources() {
                               className="w-full px-2.5 py-2 text-xs bg-[#F8FAFC] border border-slate-300 rounded-lg"
                             >
                               <option value="number">Ondalık Sayı / Para (₺, .)</option>
-                              <option value="integer">Tam Sayı (Integer)</option>
+                              <option value="integer">Tam Sayı</option>
                               <option value="date">Tarih (GG.AA.YYYY / ISO)</option>
-                              <option value="text">Metin (Text)</option>
-                              <option value="boolean">Evet / Hayır (Boolean)</option>
+                              <option value="text">Metin</option>
+                              <option value="boolean">Evet / Hayır</option>
                             </select>
                           </div>
                         </div>
@@ -2211,7 +2211,7 @@ export default function DataSources() {
                       </div>
                     )}
 
-                    {/* 5. Boş (NULL) Değerleri Doldur */}
+                    {/* 5. Boş Değerleri Doldur */}
                     {draftStepType === 'fill_null' && (
                       <div className="space-y-2.5">
                         <div className="grid grid-cols-2 gap-2.5">
@@ -2477,7 +2477,7 @@ export default function DataSources() {
                               className="w-full px-2.5 py-2 text-xs bg-[#F8FAFC] border border-slate-300 rounded-lg"
                             >
                               <option value="arithmetic">Aritmetik (+, -, ×, ÷)</option>
-                              <option value="concat">Metin Birleştir (Concat)</option>
+                              <option value="concat">Metin Birleştir</option>
                               <option value="extract_year">Tarihten Yıl Çıkar</option>
                               <option value="extract_month">Tarihten Ay Çıkar</option>
                             </select>
@@ -2891,7 +2891,7 @@ export default function DataSources() {
             {/* Modal Alt Butonları */}
             <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
               <span className="text-[11px] text-slate-500">
-                Not: "Kuralları Kaydet ve Uygula" tıklandığında tüm ham satırlar işlenerek canlı analiz tablosu güncellenir.
+                Kaydettiğinizde tüm ham satırlar işlenerek analiz tablosu güncellenir.
               </span>
               <div className="flex items-center gap-2">
                 <button
@@ -2918,7 +2918,7 @@ export default function DataSources() {
         </div>
       )}
 
-      {/* PAKET 3A-2: AKTARIM VE İŞLEM GEÇMİŞİ (INGESTION RUNS) MODALI */}
+      {/* AKTARIM VE İŞLEM GEÇMİŞİ (INGESTION RUNS) MODALI */}
       {historyDs && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-4xl rounded-2xl shadow-2xl border border-slate-200 overflow-hidden max-h-[86vh] flex flex-col">
@@ -3218,7 +3218,7 @@ export default function DataSources() {
               {reuploadSheets.length > 0 && reuploadSheet && (
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Kaynak Excel Sayfası (Sheet)
+                    Kaynak Excel Sayfası
                   </label>
                   <select
                     value={reuploadSheet}

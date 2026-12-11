@@ -1,9 +1,12 @@
 import {
   ArrowDownWideNarrow,
+  ArrowRight,
   ArrowUpNarrowWide,
   BarChart3,
   Calculator,
   Calendar,
+  ChevronLeft,
+  ChevronRight,
   Filter,
   Hash,
   Layers,
@@ -22,6 +25,7 @@ import {
   AGG_OPTIONS,
   CHART_TYPES,
   DATE_GRANULARITY_OPTIONS,
+  JOIN_TYPE_OPTIONS,
   LIMIT_OPTIONS,
   MAX_CALCULATED_METRICS,
   MAX_EXTRA_METRICS,
@@ -37,7 +41,9 @@ export default function ConfigPanel({
   onSwitchToAdvanced,
   activeTab,
   onTabChange,
-  // Veri & Grafik
+  collapsed = false,
+  onToggleCollapse,
+  // Veri ve Grafik
   chartType,
   onSelectChartType,
   allColumns,
@@ -55,7 +61,7 @@ export default function ConfigPanel({
   isDateDimension,
   dateGranularity,
   onChangeDateGranularity,
-  // Çoklu ölçü & Seri & Tarih
+  // Çoklu ölçü, Seri ve Tarih
   supportsMultiSeries,
   extraMetrics,
   onExtraMetricAggChange,
@@ -68,7 +74,7 @@ export default function ConfigPanel({
   hasMultiBarSeries,
   dateCol,
   onSelectDateCol,
-  // Sıralama & Limit & KPI
+  // Sıralama, Sınır ve Gösterge
   sortBy,
   sortDir,
   onChangeSort,
@@ -91,7 +97,7 @@ export default function ConfigPanel({
   onUpdateFilter,
   onUpdateFilterPatch,
   onRemoveFilter,
-  // JOIN & Hesaplanmış Metrikler
+  // Tablo Birleştirme ve Hesaplanan Ölçüler
   joins,
   joinCandidateTables,
   onOpenJoinWizard,
@@ -100,13 +106,20 @@ export default function ConfigPanel({
   onOpenCalcModal,
   onToggleCalcPrimary,
   onRemoveCalcMetric,
-  // Drag-Drop
+  // Sürükle-Bırak
   isDragging,
   draggingType,
   activeDropZone,
   setActiveDropZone,
   onDropOnZone,
 }) {
+  const advancedBadgeCount =
+    joins.length +
+    calculatedMetrics.length +
+    extraMetrics.length +
+    (seriesCol ? 1 : 0) +
+    (dateCol ? 1 : 0);
+
   const tabs = [
     { id: 'data', label: 'Veri', icon: BarChart3 },
     {
@@ -122,9 +135,7 @@ export default function ConfigPanel({
             id: 'advanced',
             label: 'Gelişmiş',
             icon: SlidersHorizontal,
-            badge:
-              joins.length + calculatedMetrics.length + extraMetrics.length ||
-              null,
+            badge: advancedBadgeCount || null,
           },
         ]
       : []),
@@ -135,41 +146,105 @@ export default function ConfigPanel({
 
   const dateColumns = allColumns.filter((c) => c.normalized_type === 'date');
 
+  // Daraltılmış hızlı sekme şeridi
+  if (collapsed) {
+    return (
+      <aside className="w-full lg:w-11 shrink-0 bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden flex lg:flex-col items-center justify-between lg:justify-start gap-2 p-2 xl:sticky xl:top-24">
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          title="Ayar panelini genişlet"
+          aria-label="Ayar panelini genişlet"
+          className="p-1.5 rounded-lg bg-sky-50 hover:bg-[#0B2E59] text-[#0066B2] hover:text-white border border-sky-200 transition"
+        >
+          <ChevronLeft size={15} />
+        </button>
+
+        <div className="flex lg:flex-col items-center gap-1.5">
+          {tabs.map((tab) => {
+            const TabIcon = tab.icon;
+            const active = effectiveTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                title={tab.label}
+                aria-label={`${tab.label} sekmesini aç`}
+                onClick={() => {
+                  onTabChange(tab.id);
+                  if (onToggleCollapse) onToggleCollapse();
+                }}
+                className={`relative p-2 rounded-lg border transition ${
+                  active
+                    ? 'bg-[#0B2E59] text-white border-[#0B2E59]'
+                    : 'bg-slate-50 text-slate-600 border-slate-200 hover:border-[#0066B2] hover:text-[#0B2E59]'
+                }`}
+              >
+                <TabIcon size={14} className={active ? 'text-[#FFB380]' : ''} />
+                {tab.badge ? (
+                  <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-1 rounded-full bg-[#F37021] text-white text-[9px] font-bold flex items-center justify-center">
+                    {tab.badge}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+      </aside>
+    );
+  }
+
   return (
-    <aside className="lg:col-span-4 xl:col-span-4 bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden flex flex-col lg:sticky lg:top-[84px] lg:max-h-[calc(100vh-6.25rem)]">
-      {/* Sekme Başlıkları */}
-      <div
-        role="tablist"
-        aria-label="Rapor yapılandırma sekmeleri"
-        className="grid border-b border-slate-200 bg-slate-50"
-        style={{ gridTemplateColumns: `repeat(${tabs.length}, minmax(0, 1fr))` }}
-      >
-        {tabs.map((tab) => {
-          const TabIcon = tab.icon;
-          const active = effectiveTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => onTabChange(tab.id)}
-              className={`px-2 py-2.5 text-[11px] font-bold flex items-center justify-center gap-1 border-b-2 transition ${
-                active
-                  ? 'bg-white text-[#0B2E59] border-b-[#F37021]'
-                  : 'text-slate-500 border-b-transparent hover:text-[#0B2E59] hover:bg-slate-100/70'
-              }`}
-            >
-              <TabIcon size={13} className={active ? 'text-[#F37021]' : ''} />
-              <span className="truncate">{tab.label}</span>
-              {tab.badge ? (
-                <span className="px-1.5 py-0.2 rounded-full bg-[#0B2E59] text-white text-[9px]">
-                  {tab.badge}
-                </span>
-              ) : null}
-            </button>
-          );
-        })}
+    <aside className="w-full lg:w-80 xl:w-[356px] shrink-0 bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden flex flex-col xl:sticky xl:top-24 xl:max-h-[calc(100vh-7rem)]">
+      {/* Sekme Başlıkları ve Daralt Butonu */}
+      <div className="flex items-stretch border-b border-slate-200 bg-slate-50">
+        <div
+          role="tablist"
+          aria-label="Rapor yapılandırma sekmeleri"
+          className="grid flex-1"
+          style={{
+            gridTemplateColumns: `repeat(${tabs.length}, minmax(0, 1fr))`,
+          }}
+        >
+          {tabs.map((tab) => {
+            const TabIcon = tab.icon;
+            const active = effectiveTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => onTabChange(tab.id)}
+                className={`px-2 py-2.5 text-[11px] font-bold flex items-center justify-center gap-1 border-b-2 transition ${
+                  active
+                    ? 'bg-white text-[#0B2E59] border-b-[#F37021]'
+                    : 'text-slate-500 border-b-transparent hover:text-[#0B2E59] hover:bg-slate-100/70'
+                }`}
+              >
+                <TabIcon size={13} className={active ? 'text-[#F37021]' : ''} />
+                <span className="truncate">{tab.label}</span>
+                {tab.badge ? (
+                  <span className="px-1.5 py-0.2 rounded-full bg-[#0B2E59] text-white text-[9px]">
+                    {tab.badge}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+
+        {onToggleCollapse && (
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            title="Ayar panelini daralt (Grafik alanını büyüt)"
+            aria-label="Ayar panelini daralt"
+            className="px-2 border-l border-slate-200 text-slate-400 hover:text-[#0B2E59] hover:bg-slate-100 transition flex items-center justify-center"
+          >
+            <ChevronRight size={14} />
+          </button>
+        )}
       </div>
 
       {/* Sekme İçeriği */}
@@ -210,7 +285,7 @@ export default function ConfigPanel({
               </div>
             )}
 
-            {/* Değer / Ölçü (Y) */}
+            {/* Ölçü (Y) */}
             <div
               onDragOver={(e) => {
                 e.preventDefault();
@@ -231,9 +306,11 @@ export default function ConfigPanel({
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-extrabold uppercase tracking-wide text-emerald-800 flex items-center gap-1">
                   <Hash size={12} />{' '}
-                  {mode === 'simple' ? '2. Gösterilecek Değer (Y)' : 'Ana Ölçü (Y)'}
+                  {mode === 'simple' ? '2. Ölçü (Y)' : 'Ana Ölçü (Y)'}
                 </span>
-                <span className="text-[10px] text-slate-400">Seç veya sürükle</span>
+                <span className="text-[10px] text-slate-400">
+                  Seç veya sürükle
+                </span>
               </div>
 
               {primaryCalcMetric ? (
@@ -260,10 +337,10 @@ export default function ConfigPanel({
                   <select
                     value={metricCol}
                     onChange={(e) => onSelectMetricCol(e.target.value)}
-                    aria-label="Gösterilecek değer sütunu"
+                    aria-label="Gösterilecek ölçü sütunu"
                     className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-semibold text-[#0B2E59]"
                   >
-                    <option value="">Alan seçiniz...</option>
+                    <option value="">Alan seçin...</option>
                     {allColumns.map((c) => (
                       <option key={c.ref} value={c.ref}>
                         {c.displayLabel}
@@ -272,7 +349,7 @@ export default function ConfigPanel({
                   </select>
 
                   <div>
-                    <label className="block text-[10px] font-semibold text-slate-500 mb-1">
+                    <label className="block text-[11px] font-semibold text-slate-500 mb-1">
                       Hesaplama Yöntemi
                     </label>
                     <div className="grid grid-cols-3 gap-1">
@@ -297,12 +374,12 @@ export default function ConfigPanel({
 
               {showIdWarning && (
                 <p className="text-[11px] text-amber-700 font-medium">
-                  Kimlik/No alanı için <strong>Kayıt Sayısı</strong> önerilir.
+                  Kimlik veya numara alanı için <strong>Kayıt Sayısı</strong> önerilir.
                 </p>
               )}
             </div>
 
-            {/* Kategori / Kırılım (X) */}
+            {/* Kategori (X) */}
             <div
               onDragOver={(e) => {
                 e.preventDefault();
@@ -325,15 +402,13 @@ export default function ConfigPanel({
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-extrabold uppercase tracking-wide text-[#0066B2] flex items-center gap-1">
                   <Type size={12} />{' '}
-                  {mode === 'simple'
-                    ? '3. Kategori / Kırılım (X)'
-                    : 'Kategori / Kırılım (X)'}
+                  {mode === 'simple' ? '3. Kategori (X)' : 'Kategori (X)'}
                 </span>
                 {dimensionCol && chartType !== 'kpi' && (
                   <button
                     type="button"
                     onClick={() => onSelectDimensionCol('')}
-                    className="text-[10px] font-semibold text-slate-400 hover:text-[#C8102E]"
+                    className="text-[11px] font-semibold text-slate-400 hover:text-[#C8102E]"
                   >
                     Temizle
                   </button>
@@ -342,7 +417,8 @@ export default function ConfigPanel({
 
               {chartType === 'kpi' ? (
                 <p className="text-[11px] text-slate-500">
-                  KPI kartı tek bir özet gösterge sunduğu için kategori kırılımı kullanmaz.
+                  Gösterge kartı tek bir özet değer sunduğu için kategori kırılımı
+                  kullanmaz.
                 </p>
               ) : (
                 <>
@@ -362,8 +438,8 @@ export default function ConfigPanel({
 
                   {isDateDimension && (
                     <div className="space-y-1 pt-1">
-                      <span className="text-[10px] font-semibold text-purple-800 flex items-center gap-1">
-                        <Calendar size={10} /> Tarih Gruplama
+                      <span className="text-[11px] font-semibold text-purple-800 flex items-center gap-1">
+                        <Calendar size={11} /> Tarih Gruplama
                       </span>
                       <div className="flex flex-wrap gap-1">
                         {DATE_GRANULARITY_OPTIONS.map((opt) => (
@@ -371,7 +447,7 @@ export default function ConfigPanel({
                             key={opt.value || 'raw'}
                             type="button"
                             onClick={() => onChangeDateGranularity(opt.value)}
-                            className={`px-2 py-0.5 rounded text-[10px] font-bold border transition ${
+                            className={`px-2 py-0.5 rounded text-[11px] font-bold border transition ${
                               dateGranularity === opt.value
                                 ? 'bg-[#F37021] text-white border-[#F37021]'
                                 : 'bg-white text-slate-600 border-slate-200 hover:border-[#0066B2]'
@@ -391,7 +467,8 @@ export default function ConfigPanel({
             {mode === 'simple' && (
               <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
                 <div className="text-[11px] text-slate-600">
-                  Tablo birleştirme (JOIN), oran formülü veya çoklu seri mi gerekiyor?
+                  Tablo birleştirme, oran formülü, panel tarih ekseni veya çoklu
+                  seri mi gerekiyor?
                 </div>
                 <button
                   type="button"
@@ -545,7 +622,7 @@ export default function ConfigPanel({
 
                 <div className="space-y-1.5">
                   <label className="block text-[11px] font-extrabold uppercase tracking-wide text-slate-600">
-                    Gösterilecek Kayıt Sayısı (Top-N)
+                    Gösterilecek Kayıt Sayısı
                   </label>
                   <select
                     value={rowLimit}
@@ -562,12 +639,12 @@ export default function ConfigPanel({
               </div>
             )}
 
-            {/* KPI Hedef & Kıyaslama Ayarları */}
+            {/* Gösterge Hedef ve Kıyaslama Ayarları */}
             {chartType === 'kpi' && (
               <div className="space-y-3 pt-2 border-t border-slate-100 bg-sky-50/60 p-3 rounded-xl border">
                 <div className="text-xs font-bold text-[#0B2E59] flex items-center gap-1.5">
                   <Target size={14} className="text-[#F37021]" />
-                  <span>KPI Hedef ve Performans Ayarları</span>
+                  <span>Gösterge Hedef ve Performans Ayarları</span>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2">
@@ -629,14 +706,14 @@ export default function ConfigPanel({
         {/* ================= 4. GELİŞMİŞ SEKMESİ ================= */}
         {effectiveTab === 'advanced' && mode === 'advanced' && (
           <div className="space-y-4">
-            {/* A) Tablo Birleştirme (JOIN) */}
+            {/* A) Tablo Birleştirme */}
             <div className="p-3 rounded-xl bg-violet-50/50 border border-violet-200 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-bold text-violet-900 flex items-center gap-1.5">
                   <Link2 size={14} className="text-violet-600" />
                   Tablo Birleştirme ({joins.length}/{MAX_JOINS})
                 </span>
-                {joinCandidateTables.length > 0 && (
+                {(joinCandidateTables.length > 0 || joins.length > 0) && (
                   <button
                     type="button"
                     onClick={onOpenJoinWizard}
@@ -647,58 +724,96 @@ export default function ConfigPanel({
                 )}
               </div>
 
-              {joinCandidateTables.length === 0 ? (
+              {joins.length === 0 && joinCandidateTables.length === 0 ? (
                 <p className="text-[11px] text-slate-500">
-                  Bu veri kaynağında birleştirilebilecek ikinci bir tablo bulunmuyor.
+                  Bu veri kaynağında birleştirilebilecek ikinci bir tablo
+                  bulunmuyor.
                 </p>
               ) : joins.length === 0 ? (
                 <p className="text-[11px] text-violet-900/80">
                   Farklı tablolardaki sütunları ortak anahtar üzerinden bu rapora
-                  bağlamak için JOIN sihirbazını kullanın.
+                  bağlamak için tablo birleştirme sihirbazını kullanın.
                 </p>
               ) : (
-                <div className="space-y-1.5">
-                  {joins.map((j, idx) => {
-                    const rightTbl = tables.find(
-                      (t) =>
-                        t.schema_name === j.schema_name &&
-                        t.table_name === j.table_name
-                    );
-                    return (
-                      <div
-                        key={`adv-join-${idx}`}
-                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white border border-violet-200 text-[11px]"
-                      >
-                        <div className="min-w-0">
-                          <div className="font-bold text-[#0B2E59] truncate">
-                            j{idx + 1}:{' '}
-                            {rightTbl ? getTableDisplayName(rightTbl) : j.table_name}
-                          </div>
-                          <div className="text-[10px] text-slate-500 truncate">
-                            {j.join_type} • {formatColRefLabel(j.left_column)} ={' '}
-                            {formatIdentifier(j.right_column)}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => onRemoveJoin(idx)}
-                          className="text-slate-400 hover:text-[#C8102E] p-1"
+                <div className="space-y-2">
+                  {/* Görsel İlişki Özeti */}
+                  {currentTable && (
+                    <div className="flex flex-wrap items-center gap-1 px-2 py-1.5 rounded-lg bg-white/80 border border-violet-200/80 text-[10px] font-semibold text-violet-900">
+                      <span className="px-1.5 py-0.5 rounded bg-sky-100 text-[#0B2E59]">
+                        {getTableDisplayName(currentTable)}
+                      </span>
+                      {joins.map((j, idx) => {
+                        const rightTbl = tables.find(
+                          (t) =>
+                            t.schema_name === j.schema_name &&
+                            t.table_name === j.table_name
+                        );
+                        return (
+                          <span
+                            key={`chain-${idx}`}
+                            className="inline-flex items-center gap-1"
+                          >
+                            <ArrowRight size={10} className="text-violet-400" />
+                            <span className="px-1.5 py-0.5 rounded bg-violet-100 text-violet-800">
+                              {rightTbl
+                                ? getTableDisplayName(rightTbl)
+                                : j.table_name}
+                            </span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5">
+                    {joins.map((j, idx) => {
+                      const rightTbl = tables.find(
+                        (t) =>
+                          t.schema_name === j.schema_name &&
+                          t.table_name === j.table_name
+                      );
+                      const joinTypeLabel =
+                        JOIN_TYPE_OPTIONS.find((o) => o.value === j.join_type)
+                          ?.shortLabel || j.join_type;
+                      return (
+                        <div
+                          key={`adv-join-${idx}`}
+                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white border border-violet-200 text-[11px]"
                         >
-                          <Trash2 size={13} />
-                        </button>
-                      </div>
-                    );
-                  })}
+                          <div className="min-w-0">
+                            <div className="font-bold text-[#0B2E59] truncate">
+                              #{idx + 1}:{' '}
+                              {rightTbl
+                                ? getTableDisplayName(rightTbl)
+                                : j.table_name}
+                            </div>
+                            <div className="text-[10px] text-slate-500 truncate">
+                              {joinTypeLabel} • {formatColRefLabel(j.left_column)}{' '}
+                              = {formatIdentifier(j.right_column)}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => onRemoveJoin(idx)}
+                            title="Tablo bağlantısını kaldır"
+                            className="text-slate-400 hover:text-[#C8102E] p-1"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </div>
 
-            {/* B) Hesaplanmış Metrikler */}
+            {/* B) Hesaplanan Ölçüler */}
             <div className="p-3 rounded-xl bg-amber-50/60 border border-amber-200 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-bold text-amber-950 flex items-center gap-1.5">
                   <Calculator size={14} className="text-[#F37021]" />
-                  Hesaplanmış Metrikler ({calculatedMetrics.length}/
+                  Hesaplanan Ölçüler ({calculatedMetrics.length}/
                   {MAX_CALCULATED_METRICS})
                 </span>
                 {calculatedMetrics.length < MAX_CALCULATED_METRICS && (
@@ -713,10 +828,15 @@ export default function ConfigPanel({
               </div>
 
               {calculatedMetrics.length === 0 ? (
-                <p className="text-[11px] text-amber-900/80">
-                  Bütçe gerçekleşme oranı (%), birim maliyet veya fark gibi özel
-                  formüller ekleyin.
-                </p>
+                <div className="space-y-1.5 text-[11px] text-amber-900/85">
+                  <p>
+                    Bütçe gerçekleşme oranı (%), birim maliyet veya fark gibi
+                    özel formüller ekleyin.
+                  </p>
+                  <div className="px-2 py-1 rounded bg-white/80 border border-amber-200/80 font-mono text-[10px] text-amber-950">
+                    Örn: Gerçekleşme (%) = Harcanan / Ayrılan × 100
+                  </div>
+                </div>
               ) : (
                 <div className="space-y-1.5">
                   {calculatedMetrics.map((cm, idx) => {
@@ -753,6 +873,7 @@ export default function ConfigPanel({
                             <button
                               type="button"
                               onClick={() => onRemoveCalcMetric(idx)}
+                              title="Formülü kaldır"
                               className="p-1 text-slate-400 hover:text-[#C8102E]"
                             >
                               <Trash2 size={12} />
@@ -769,7 +890,7 @@ export default function ConfigPanel({
               )}
             </div>
 
-            {/* C) Çoklu Karşılaştırma Ölçüleri (Y2+) */}
+            {/* C) Çoklu Karşılaştırma Ölçüleri */}
             <div
               onDragOver={(e) => {
                 e.preventDefault();
@@ -787,7 +908,8 @@ export default function ConfigPanel({
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-extrabold uppercase tracking-wide text-teal-800">
-                  Karşılaştırma Ölçüleri ({extraMetrics.length}/{MAX_EXTRA_METRICS})
+                  Karşılaştırma Ölçüleri ({extraMetrics.length}/
+                  {MAX_EXTRA_METRICS})
                 </span>
                 {supportsMultiSeries &&
                   !seriesCol &&
@@ -809,13 +931,15 @@ export default function ConfigPanel({
                 </p>
               ) : seriesCol ? (
                 <p className="text-[11px] text-slate-500">
-                  Aktif Seri (S) kırılımı olduğu için ek ölçü eklemek seri kırılımını
-                  kaldırır.
+                  Aktif Seri (S) kırılımı olduğu için ek ölçü eklemek seri
+                  kırılımını kaldırır.
                 </p>
               ) : extraMetrics.length === 0 ? (
                 <p className="text-[11px] text-slate-500">
                   Aynı grafikte birden fazla sayısal alanı kıyaslamak için sütun
-                  ekleyin (örn. Ayrılan vs Harcanan).
+                  ekleyin (örn. Ayrılan ve Harcanan). Farklı birimlerdeki
+                  ölçüleri (örn. TL ve Adet) aynı ölçekte göstermek yanıltıcı
+                  olabilir.
                 </p>
               ) : (
                 <div className="space-y-1.5">
@@ -847,17 +971,22 @@ export default function ConfigPanel({
                       <button
                         type="button"
                         onClick={() => onRemoveExtraMetric(idx)}
+                        aria-label="Karşılaştırma ölçüsünü kaldır"
                         className="text-teal-100 hover:text-white"
                       >
                         <X size={13} />
                       </button>
                     </div>
                   ))}
+                  <p className="text-[10px] text-slate-500">
+                    Not: En doğru görsel kıyaslama için aynı birimdeki (örn. TL)
+                    ölçüleri birlikte seçin.
+                  </p>
                 </div>
               )}
             </div>
 
-            {/* D) Seri / Renk Kırılımı (S) */}
+            {/* D) Seri Kırılımı (S) */}
             <div
               onDragOver={(e) => {
                 e.preventDefault();
@@ -877,13 +1006,13 @@ export default function ConfigPanel({
             >
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-extrabold uppercase tracking-wide text-indigo-800 flex items-center gap-1">
-                  <Layers size={12} /> Seri / Renk Kırılımı (S)
+                  <Layers size={12} /> Seri Kırılımı (S)
                 </span>
                 {seriesCol && (
                   <button
                     type="button"
                     onClick={() => onSelectSeriesCol('')}
-                    className="text-[10px] font-semibold text-slate-400 hover:text-[#C8102E]"
+                    className="text-[11px] font-semibold text-slate-400 hover:text-[#C8102E]"
                   >
                     Temizle
                   </button>
@@ -931,7 +1060,7 @@ export default function ConfigPanel({
                   <button
                     type="button"
                     onClick={() => onSelectDateCol('')}
-                    className="text-[10px] font-semibold text-slate-400 hover:text-[#C8102E]"
+                    className="text-[11px] font-semibold text-slate-400 hover:text-[#C8102E]"
                   >
                     Temizle
                   </button>
@@ -950,8 +1079,8 @@ export default function ConfigPanel({
                   </option>
                 ))}
               </select>
-              <p className="text-[10px] text-slate-500">
-                Dashboard&apos;daki genel tarih aralığı filtresinin bu rapora uygulanmasını
+              <p className="text-[11px] text-slate-500">
+                Paneldeki genel tarih aralığı filtresinin bu rapora uygulanmasını
                 sağlar.
               </p>
             </div>

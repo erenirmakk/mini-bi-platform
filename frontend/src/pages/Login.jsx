@@ -39,7 +39,10 @@ export default function Login() {
       await login(email, password);
       navigate('/');
     } catch (err) {
-      setError(err.response?.data?.detail || 'Giriş başarısız. Kullanıcı bilgilerinizi kontrol ediniz.');
+      setError(
+        err.response?.data?.detail ||
+          'Giriş yapılamadı. Kullanıcı adı veya şifrenizi kontrol edin.'
+      );
     } finally {
       setLoading(false);
     }
@@ -52,10 +55,10 @@ export default function Login() {
   };
 
   const features = [
-    { icon: Database, text: 'Çoklu veri kaynağı ve API entegrasyonu' },
-    { icon: BarChart3, text: 'Dinamik sorgu ve rapor tasarımı' },
-    { icon: LayoutDashboard, text: 'Etkileşimli gösterge panelleri (Dashboard)' },
-    { icon: ShieldCheck, text: 'Rol tabanlı yetkilendirme ve dışa aktarım' },
+    { icon: Database, text: 'Farklı veri kaynakları ve dış servislerle bağlantı' },
+    { icon: BarChart3, text: 'Kod yazmadan esnek rapor tasarımı' },
+    { icon: LayoutDashboard, text: 'Etkileşimli gösterge panelleri' },
+    { icon: ShieldCheck, text: 'Birim bazlı yetkilendirme ve dışa aktarım' },
   ];
 
   return (
@@ -152,8 +155,8 @@ export default function Login() {
 
           {showForgotNote && (
             <div className="mb-4 p-3 rounded-lg bg-sky-50 text-[#0B2E59] text-xs border border-sky-200">
-              Parola sıfırlama işlemleri için <strong>Bilgi İşlem Dairesi Başkanlığı</strong> veya{' '}
-              <strong>153 Çözüm Merkezi</strong> ile iletişime geçiniz.
+              Şifre sıfırlama işlemleri için <strong>Bilgi İşlem Dairesi Başkanlığı</strong> veya{' '}
+              <strong>153 Çözüm Merkezi</strong> ile iletişime geçin.
             </div>
           )}
 

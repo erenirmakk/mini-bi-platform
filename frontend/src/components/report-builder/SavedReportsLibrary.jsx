@@ -89,14 +89,14 @@ export default function SavedReportsLibrary({
             <FolderOpen size={18} className="text-[#F37021]" />
             <div>
               <h3 className="font-bold text-[#0B2E59] text-base">
-                Kayıtlı Rapor Kütüphanesi (
+                Kayıtlı Raporlar (
                 {isFiltered
                   ? `${filteredReports.length} / ${savedReports.length}`
                   : savedReports.length}
                 )
               </h3>
               <p className="text-xs text-slate-500">
-                Mevcut raporların sorgu kurgusunu, görsel tipini, yayın yaşam döngüsünü ve birim erişim kapsamını yönetin.
+                Kayıtlı raporları düzenleyin, yayın durumlarını ve birim yetkilerini yönetin.
               </p>
             </div>
           </div>
@@ -160,7 +160,7 @@ export default function SavedReportsLibrary({
               <tr>
                 <td colSpan={6} className="px-5 py-8 text-center text-slate-400">
                   {savedReports.length === 0 ? (
-                    'Kayıtlı rapor bulunamadı. Yukarıdaki stüdyodan ilk raporunuzu oluşturun.'
+                    'Henüz kayıtlı rapor yok. Yukarıdaki alandan ilk raporunuzu oluşturabilirsiniz.'
                   ) : (
                     <div className="flex flex-col items-center gap-2">
                       <span>Seçili arama veya yayın durumu filtresine uyan rapor bulunamadı.</span>
@@ -221,7 +221,7 @@ export default function SavedReportsLibrary({
                         <span
                           title={
                             isArchived
-                              ? 'Arşivli raporlar yeni dashboard widgetı olarak eklenemez.'
+                              ? 'Arşivli raporlar panellere yeni rapor kartı olarak eklenemez.'
                               : undefined
                           }
                           className={`inline-flex items-center px-2.5 py-0.5 rounded-full border font-semibold text-[11px] ${statusMeta.badgeClass}`}

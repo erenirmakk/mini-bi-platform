@@ -62,7 +62,7 @@ export default function CalculatedMetricModal({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="Yeni Hesaplanmış Metrik"
+        aria-label="Yeni Hesaplanan Ölçü"
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-2xl bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
       >
@@ -74,7 +74,7 @@ export default function CalculatedMetricModal({
             </div>
             <div>
               <h3 className="text-sm font-extrabold tracking-tight">
-                Yeni Hesaplanmış Metrik
+                Yeni Hesaplanan Ölçü
               </h3>
               <p className="text-[11px] text-sky-200">
                 Oran (%), birim maliyet veya fark gibi özel göstergeleri görsel olarak tanımlayın.
@@ -120,10 +120,10 @@ export default function CalculatedMetricModal({
             ))}
           </div>
 
-          {/* Metrik Adı */}
+          {/* Ölçü Adı */}
           <div>
             <label className="block text-xs font-bold text-slate-700 mb-1">
-              Metrik Adı *
+              Ölçü Adı *
             </label>
             <input
               type="text"
@@ -199,7 +199,7 @@ export default function CalculatedMetricModal({
           <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
             <div className="sm:col-span-4">
               <label className="block text-xs font-bold text-slate-700 mb-1">
-                2. Taraf (B) Tipi
+                2. Değer (B) Tipi
               </label>
               <select
                 value={draftCalc.right_type}
@@ -271,7 +271,7 @@ export default function CalculatedMetricModal({
             </div>
           </div>
 
-          {/* Canlı Formül & Doğal Dil Önizleme Kartı */}
+          {/* Canlı Formül ve Açıklama Önizleme Kartı */}
           <div className="p-4 rounded-xl bg-gradient-to-br from-sky-50 to-amber-50/50 border border-sky-200 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#0066B2]">
@@ -298,7 +298,7 @@ export default function CalculatedMetricModal({
                 <span>
                   <strong>Sıfıra bölme koruması:</strong> Payda (B) değeri{' '}
                   <code>0</code> veya boş olduğunda hata üretilmez; sonuç güvenli şekilde
-                  boş / 0 olarak işlenir.
+                  boş veya 0 olarak işlenir.
                 </span>
               </div>
             )}
@@ -322,8 +322,8 @@ export default function CalculatedMetricModal({
                 Ana Ölçü (Y) olarak kullan
               </div>
               <div className="text-[11px] text-amber-900/80">
-                KPI kartı, Pasta grafik veya Samsun İlçe Haritasında doğrudan bu formülün
-                sonucunu göstermek için işaretleyin.
+                Gösterge kartı, pasta grafik veya Samsun ilçe haritasında doğrudan bu
+                formülün sonucunu göstermek için işaretleyin.
               </div>
             </div>
           </label>

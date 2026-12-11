@@ -210,7 +210,7 @@ export default function DateRangePicker({ dateFrom, dateTo, onChange }) {
           {/* Üst Bilgi Bandı */}
           <div className="bg-[#0B2E59] text-white px-4 py-3">
             <div className="text-[10px] uppercase tracking-wider text-sky-300 font-semibold">
-              {draftFrom && !draftTo ? 'Bitiş Tarihini Seçiniz' : 'Dönem Aralığı Seçimi'}
+              {draftFrom && !draftTo ? 'Bitiş Tarihini Seçin' : 'Dönem Aralığı Seçimi'}
             </div>
             <div className="mt-1 flex items-center justify-between text-xs font-bold">
               <span>{draftFrom ? formatDisplayTr(draftFrom) : 'Başlangıç'}</span>

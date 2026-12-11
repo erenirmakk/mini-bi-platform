@@ -146,7 +146,7 @@ export default function BuilderTopBar({
               <span>Gelişmiş Mod</span>
               {mode === 'simple' && hasAdvancedFeatures && (
                 <span
-                  title="Bu raporda aktif gelişmiş ayarlar (JOIN/Formül/Seri) bulunuyor"
+                  title="Bu raporda aktif gelişmiş ayarlar (Tablo Birleştirme, Formül veya Seri) bulunuyor"
                   className="w-2 h-2 rounded-full bg-[#F37021]"
                 />
               )}
@@ -154,7 +154,7 @@ export default function BuilderTopBar({
           </div>
         </div>
 
-        {/* Sağ: Kayıt Detayları & Kaydet / Yayınla Butonları */}
+        {/* Sağ: Kayıt Ayarları ve Kaydet / Yayınla Butonları */}
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
@@ -199,7 +199,7 @@ export default function BuilderTopBar({
             className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-[#0B2E59] hover:bg-[#0066B2] text-white flex items-center gap-1.5 shadow-xs transition disabled:opacity-50"
           >
             <Send size={13} />
-            <span>{editingReportId ? 'Güncelle & Yayınla' : 'Yayınla'}</span>
+            <span>{editingReportId ? 'Güncelle ve Yayınla' : 'Yayınla'}</span>
           </button>
 
           {editingReportId && returnDashboardId && (
@@ -227,7 +227,7 @@ export default function BuilderTopBar({
 
           <div>
             <label className="block text-xs font-semibold text-slate-600 mb-1">
-              Panele Ekle (Opsiyonel)
+              Panele Ekle (İsteğe Bağlı)
             </label>
             <select
               value={targetDashboardId}
@@ -235,7 +235,9 @@ export default function BuilderTopBar({
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:border-[#0066B2] focus:outline-none"
             >
               <option value="">
-                {editingReportId ? 'Panel yerleşimini değiştirme' : 'Yalnızca kütüphaneye kaydet'}
+                {editingReportId
+                  ? 'Panel yerleşimini değiştirme'
+                  : 'Panele eklemeden kaydet'}
               </option>
               {dashboards.map((d) => (
                 <option key={d.id} value={d.id}>
@@ -255,18 +257,18 @@ export default function BuilderTopBar({
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:border-[#0066B2] focus:outline-none"
             >
               <option value="draft">Taslak (Sadece Analist ve Yöneticiler)</option>
-              <option value="published">Yayında (Kurumsal İzleyiciler de Görür)</option>
+              <option value="published">Yayında (İzleyiciler de Görür)</option>
               <option value="archived">Arşiv (Gizli / Arşivlenmiş)</option>
             </select>
           </div>
 
           <div>
             <label className="block text-xs font-semibold text-slate-600 mb-1">
-              Açıklama / Metodoloji Notu
+              Açıklama
             </label>
             <input
               type="text"
-              placeholder="Raporun kapsamı ve güncelleme periyodu..."
+              placeholder="Raporun kapsamı ve güncelleme sıklığı..."
               value={description}
               onChange={(e) => onDescriptionChange(e.target.value)}
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:border-[#0066B2] focus:outline-none"

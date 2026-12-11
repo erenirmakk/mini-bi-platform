@@ -16,7 +16,7 @@ export const CHART_TYPES = [
   { id: 'pie', label: 'Pasta', icon: PieChart },
   { id: 'samsun_map', label: 'Harita', icon: MapPin },
   { id: 'table', label: 'Tablo', icon: Table2 },
-  { id: 'kpi', label: 'KPI', icon: Hash },
+  { id: 'kpi', label: 'Gösterge', icon: Hash },
 ];
 
 export const CHART_LABELS = {
@@ -25,7 +25,7 @@ export const CHART_LABELS = {
   pie: 'Pasta Grafik',
   samsun_map: 'Samsun İlçe Haritası',
   table: 'Veri Tablosu',
-  kpi: 'KPI Kartı',
+  kpi: 'Gösterge Kartı',
 };
 
 export const AGG_OPTIONS = [
@@ -39,22 +39,22 @@ export const AGG_OPTIONS = [
 export const JOIN_TYPE_OPTIONS = [
   {
     value: 'LEFT',
-    label: 'Ana tabloyu koru (LEFT JOIN)',
-    shortLabel: 'LEFT JOIN',
+    label: 'Ana tablodaki tüm kayıtları koru',
+    shortLabel: 'Ana Tabloyu Koru',
     description:
-      'Ana tablodaki tüm kayıtlar korunur; bağlanan tabloda karşılığı olmayan satırlar boş kalır. Çoğu rapor için önerilir.',
+      'Ana tablodaki tüm kayıtlar korunur; bağlanan tabloda karşılığı olmayan kayıtlar boş kalır. Çoğu rapor için önerilir.',
   },
   {
     value: 'INNER',
-    label: 'Sadece eşleşen kayıtlar (INNER JOIN)',
-    shortLabel: 'INNER JOIN',
+    label: 'Yalnızca eşleşen kayıtları getir',
+    shortLabel: 'Sadece Eşleşenler',
     description:
-      'Yalnızca her iki tabloda da ortak anahtarı bulunan satırlar rapora dahil edilir. Eşleşmeyen kayıtlar dışlanır.',
+      'Yalnızca her iki tabloda da ortak değeri bulunan kayıtlar rapora dahil edilir; eşleşmeyenler dışlanır.',
   },
   {
     value: 'RIGHT',
-    label: 'Bağlanan tabloyu koru (RIGHT JOIN)',
-    shortLabel: 'RIGHT JOIN',
+    label: 'Bağlanan tablodaki tüm kayıtları koru',
+    shortLabel: 'Bağlanan Tabloyu Koru',
     description:
       'Bağlanan tablodaki tüm kayıtlar korunur; ana tabloda karşılığı olmayanlar boş görünür.',
   },
@@ -72,11 +72,11 @@ export const LIMIT_OPTIONS = [
   { value: 10, label: 'İlk 10' },
   { value: 20, label: 'İlk 20' },
   { value: 50, label: 'İlk 50' },
-  { value: 100, label: 'Tümü (100)' },
+  { value: 100, label: 'İlk 100' },
 ];
 
 export const DATE_GRANULARITY_OPTIONS = [
-  { value: '', label: 'Ham', titleLabel: '' },
+  { value: '', label: 'Gruplama Yok', titleLabel: '' },
   { value: 'day', label: 'Gün', titleLabel: 'Günlük' },
   { value: 'week', label: 'Hafta', titleLabel: 'Haftalık' },
   { value: 'month', label: 'Ay', titleLabel: 'Aylık' },
@@ -95,9 +95,9 @@ export const FILTER_OPERATOR_OPTIONS = [
 ];
 
 export const ROLE_LEGEND = [
-  { code: 'Y', name: 'Değer / Ölçü', cls: 'bg-emerald-100 text-emerald-800' },
-  { code: 'X', name: 'Kategori / Kırılım', cls: 'bg-sky-100 text-[#0066B2]' },
-  { code: 'S', name: 'Seri / Renk', cls: 'bg-indigo-100 text-indigo-800' },
+  { code: 'Y', name: 'Ölçü', cls: 'bg-emerald-100 text-emerald-800' },
+  { code: 'X', name: 'Kategori', cls: 'bg-sky-100 text-[#0066B2]' },
+  { code: 'S', name: 'Seri', cls: 'bg-indigo-100 text-indigo-800' },
   { code: 'F', name: 'Filtre', cls: 'bg-orange-100 text-[#C2410C]' },
   { code: 'T', name: 'Tarih Ekseni', cls: 'bg-purple-100 text-purple-800' },
 ];
@@ -227,7 +227,8 @@ export const formatColRefLabel = (ref) => {
   if (!ref) return '';
   if (String(ref).includes('.')) {
     const [alias, col] = String(ref).split('.');
-    return `${formatIdentifier(col)} (${alias})`;
+    const aliasLabel = alias.replace(/^j(\d+)$/, '#$1');
+    return `${formatIdentifier(col)} (${aliasLabel})`;
   }
   return formatIdentifier(ref);
 };
@@ -279,7 +280,7 @@ export const formatFilterSummary = (filter, colType = 'text') => {
 export const describeCalculatedMetric = (spec) => {
   const leftAggMeta = AGG_OPTIONS.find((a) => a.value === spec.left_agg) || AGG_OPTIONS[0];
   const rightAggMeta = AGG_OPTIONS.find((a) => a.value === spec.right_agg) || AGG_OPTIONS[0];
-  const leftName = spec.left_column ? formatColRefLabel(spec.left_column) : 'Alan A';
+  const leftName = spec.left_column ? formatColRefLabel(spec.left_column) : '1. Alan';
   const rightIsConst = spec.right_type === 'constant';
   const rightName = rightIsConst
     ? spec.right_constant !== '' && spec.right_constant !== null && spec.right_constant !== undefined
@@ -287,47 +288,47 @@ export const describeCalculatedMetric = (spec) => {
       : 'Sabit'
     : spec.right_column
     ? formatColRefLabel(spec.right_column)
-    : 'Alan B';
+    : '2. Alan';
 
-  const leftSql = `${spec.left_agg}(${leftName})`;
-  const rightSql = rightIsConst ? rightName : `${spec.right_agg}(${rightName})`;
+  const leftExpr = `${leftAggMeta.short}(${leftName})`;
+  const rightExpr = rightIsConst ? rightName : `${rightAggMeta.short}(${rightName})`;
   const leftNatural = `${leftName} (${leftAggMeta.natural})`;
   const rightNatural = rightIsConst ? rightName : `${rightName} (${rightAggMeta.natural})`;
 
   switch (spec.operator) {
     case 'ratio_pct':
       return {
-        formula: `(${leftSql} ÷ ${rightSql}) × 100`,
+        formula: `(${leftExpr} ÷ ${rightExpr}) × 100`,
         natural: `${leftNatural} değerinin ${rightNatural} değerine yüzde (%) oranını hesaplar.`,
         hasDivision: true,
       };
     case 'div':
       return {
-        formula: `${leftSql} ÷ ${rightSql}`,
+        formula: `${leftExpr} ÷ ${rightExpr}`,
         natural: `${leftNatural} değerini ${rightNatural} değerine böler.`,
         hasDivision: true,
       };
     case 'sub':
       return {
-        formula: `${leftSql} − ${rightSql}`,
+        formula: `${leftExpr} − ${rightExpr}`,
         natural: `${leftNatural} ile ${rightNatural} arasındaki farkı hesaplar.`,
         hasDivision: false,
       };
     case 'add':
       return {
-        formula: `${leftSql} + ${rightSql}`,
+        formula: `${leftExpr} + ${rightExpr}`,
         natural: `${leftNatural} ile ${rightNatural} değerlerini toplar.`,
         hasDivision: false,
       };
     case 'mul':
       return {
-        formula: `${leftSql} × ${rightSql}`,
+        formula: `${leftExpr} × ${rightExpr}`,
         natural: `${leftNatural} ile ${rightNatural} değerlerini çarpar.`,
         hasDivision: false,
       };
     default:
       return {
-        formula: `${leftSql} / ${rightSql}`,
+        formula: `${leftExpr} / ${rightExpr}`,
         natural: `${leftNatural} ve ${rightNatural} üzerinde özel hesaplama yapar.`,
         hasDivision: false,
       };

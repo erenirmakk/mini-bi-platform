@@ -229,10 +229,10 @@ export default function Alerts() {
       <div className="bg-white p-5 rounded-xl border border-slate-200 border-l-4 border-l-[#F37021] shadow-sm flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-xl font-extrabold text-[#0B2E59] tracking-tight">
-            Eşik Aşımı Alarm ve Uyarı Merkezi
+            Alarm ve Uyarı Yönetimi
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Kritik KPI ve belediye hizmet göstergeleri için otomatik eşik kuralları tanımlayın ve birim uyarılarını takip edin.
+            Kritik belediye hizmet göstergeleri için otomatik eşik kuralları tanımlayın ve birim uyarılarını takip edin.
           </p>
         </div>
 
@@ -465,7 +465,7 @@ export default function Alerts() {
                 <input
                   type="text"
                   required
-                  placeholder="Örn: ALO 153 Ortalama Çözüm Süresi SLA Aşımı"
+                  placeholder="Örn: ALO 153 Ortalama Çözüm Süresi Sınır Aşımı"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   className="w-full px-3 py-2 text-sm bg-[#F8FAFC] border border-slate-300 rounded-lg focus:outline-none focus:border-[#0066B2]"
@@ -474,7 +474,7 @@ export default function Alerts() {
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  İzlenecek Rapor / KPI *
+                  İzlenecek Rapor veya Gösterge *
                 </label>
                 <select
                   required
@@ -489,7 +489,7 @@ export default function Alerts() {
                   }}
                   className="w-full px-3 py-2 text-xs bg-[#F8FAFC] border border-slate-300 rounded-lg font-medium text-slate-700"
                 >
-                  <option value="">Rapor seçiniz...</option>
+                  <option value="">Rapor seçin...</option>
                   {reports.map((r) => (
                     <option key={r.id} value={r.id}>
                       {r.name} ({r.chart_type.toUpperCase()})

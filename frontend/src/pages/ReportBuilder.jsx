@@ -26,6 +26,61 @@ import {
   isTimeLikeColumn,
 } from '../components/report-builder/constants';
 
+function extractJoinAliasIndex(colRef) {
+  if (typeof colRef !== 'string') return null;
+  const match = colRef.match(/^j(\d+)\.(.+)$/);
+  return match ? { idx: Number(match[1]) - 1, col: match[2] } : null;
+}
+
+function computeJoinRemoval(currentJoins, idxToRemove) {
+  const removedIndices = new Set([idxToRemove]);
+  let expanded = true;
+
+  // Silinen JOIN'e bağımlı sonraki JOIN'leri de zincirleme olarak tespit et
+  while (expanded) {
+    expanded = false;
+    currentJoins.forEach((j, idx) => {
+      if (removedIndices.has(idx)) return;
+      const refInfo = extractJoinAliasIndex(j.left_column);
+      if (refInfo && removedIndices.has(refInfo.idx)) {
+        removedIndices.add(idx);
+        expanded = true;
+      }
+    });
+  }
+
+  // Kalan JOIN'ler için eski alias -> yeni alias haritası oluştur
+  const indexToNewAlias = new Map();
+  let nextNum = 1;
+  currentJoins.forEach((_, idx) => {
+    if (!removedIndices.has(idx)) {
+      indexToNewAlias.set(idx, `j${nextNum}`);
+      nextNum += 1;
+    }
+  });
+
+  const remapRef = (ref) => {
+    if (!ref) return ref;
+    const refInfo = extractJoinAliasIndex(ref);
+    if (!refInfo) return ref;
+    const newAlias = indexToNewAlias.get(refInfo.idx);
+    return newAlias ? `${newAlias}.${refInfo.col}` : null;
+  };
+
+  const keptJoins = currentJoins
+    .filter((_, idx) => !removedIndices.has(idx))
+    .map((j) => ({
+      ...j,
+      left_column: remapRef(j.left_column) || j.left_column,
+    }));
+
+  return {
+    keptJoins,
+    remapRef,
+    dependentRemovedCount: removedIndices.size - 1,
+  };
+}
+
 export default function ReportBuilder() {
   const { user, getDepartmentName, getDepartmentPath } = useAuth();
   const isAdmin = user?.role === 'admin';
@@ -35,9 +90,11 @@ export default function ReportBuilder() {
   const autoLoadedEditIdRef = useRef(null);
   const toastTimerRef = useRef(null);
 
-  // Çalışma alanı modu ve sağ panel sekmesi
+  // Çalışma alanı modu, sekme ve daraltılabilir yan paneller
   const [mode, setMode] = useState('simple'); // 'simple' | 'advanced'
   const [activeTab, setActiveTab] = useState('data'); // 'data' | 'filters' | 'appearance' | 'advanced'
+  const [leftPanelCollapsed, setLeftPanelCollapsed] = useState(false);
+  const [rightPanelCollapsed, setRightPanelCollapsed] = useState(false);
 
   // Temel listeler
   const [datasources, setDatasources] = useState([]);
@@ -169,7 +226,7 @@ export default function ReportBuilder() {
     return map;
   }, [joins]);
 
-  // Ana tablo + tüm bağlı (JOIN) tabloların birleşik sütun listesi
+  // Ana tablo + tüm bağlı tabloların birleşik sütun listesi
   const allColumns = useMemo(() => {
     const list = [];
     if (currentTable?.columns) {
@@ -195,7 +252,7 @@ export default function ReportBuilder() {
             ref: `${alias}.${c.name}`,
             tableRef: tbl,
             joinAlias: alias,
-            displayLabel: `${formatIdentifier(c.name)} (${alias}: ${getTableDisplayName(tbl)})`,
+            displayLabel: `${formatIdentifier(c.name)} (${getTableDisplayName(tbl)})`,
           });
         });
       }
@@ -216,21 +273,29 @@ export default function ReportBuilder() {
     [calculatedMetrics]
   );
 
-  const joinCandidateTables = useMemo(
-    () => tables.filter((t) => t.full_name !== selectedTableKey),
-    [tables, selectedTableKey]
-  );
+  // Ana tablo ve zaten bağlı tabloları aday listesinden çıkar
+  const joinCandidateTables = useMemo(() => {
+    const alreadyJoinedKeys = new Set(
+      joins.map((j) => `${j.schema_name}.${j.table_name}`)
+    );
+    return tables.filter(
+      (t) =>
+        t.full_name !== selectedTableKey &&
+        !alreadyJoinedKeys.has(`${t.schema_name}.${t.table_name}`)
+    );
+  }, [tables, selectedTableKey, joins]);
 
   const selectedDraftJoinTable = useMemo(
-    () => tables.find((t) => t.full_name === draftJoinTableKey) || null,
-    [tables, draftJoinTableKey]
+    () => joinCandidateTables.find((t) => t.full_name === draftJoinTableKey) || null,
+    [joinCandidateTables, draftJoinTableKey]
   );
 
   const hasAdvancedFeatures = Boolean(
     joins.length > 0 ||
       calculatedMetrics.length > 0 ||
       extraMetrics.length > 0 ||
-      seriesCol
+      seriesCol ||
+      dateCol
   );
 
   const ensureDistinctValues = async (tblOrNull, colRef) => {
@@ -329,7 +394,7 @@ export default function ReportBuilder() {
 
     if (!exactTbl && cfg.table_name) {
       warnings.push(
-        `Kayıtlı "${cfg.table_name}" tablosu bu kaynakta bulunamadı; "${getTableDisplayName(matchedTbl)}" tablosuna geçildi.`
+        `Kayıtlı "${cfg.table_name}" tablosu bu veri kaynağında bulunamadı; "${getTableDisplayName(matchedTbl)}" tablosuna geçildi.`
       );
     }
 
@@ -570,7 +635,7 @@ export default function ReportBuilder() {
     };
   }, [selectedDsId, currentTable?.full_name]);
 
-  // JOIN sihirbazı yardımcıları
+  // Tablo birleştirme sihirbazı yardımcıları
   const prepareJoinDefaults = (targetFullName) => {
     setDraftJoinTableKey(targetFullName);
     const rightTbl = tables.find((t) => t.full_name === targetFullName);
@@ -591,8 +656,17 @@ export default function ReportBuilder() {
   };
 
   const handleOpenJoinWizard = () => {
-    if (joinCandidateTables.length > 0 && !draftJoinTableKey) {
-      prepareJoinDefaults(joinCandidateTables[0].full_name);
+    const isDraftStillCandidate = joinCandidateTables.some(
+      (t) => t.full_name === draftJoinTableKey
+    );
+    if (!isDraftStillCandidate) {
+      if (joinCandidateTables.length > 0) {
+        prepareJoinDefaults(joinCandidateTables[0].full_name);
+      } else {
+        setDraftJoinTableKey('');
+        setDraftJoinLeftCol('');
+        setDraftJoinRightCol('');
+      }
     }
     setShowJoinModal(true);
   };
@@ -613,37 +687,84 @@ export default function ReportBuilder() {
       left_column: draftJoinLeftCol,
       right_column: draftJoinRightCol,
     };
-    const nextAlias = `j${joins.length + 1}`;
     setJoins((prev) => [...prev, nextJoin]);
     setExpandedTables((prev) => ({
       ...prev,
       [selectedDraftJoinTable.full_name]: true,
     }));
+    setDraftJoinTableKey('');
+    setDraftJoinLeftCol('');
+    setDraftJoinRightCol('');
     setShowJoinModal(false);
-    notifyUx(
-      `"${getTableDisplayName(selectedDraftJoinTable)}" (${nextAlias}) tabloya bağlandı.`
-    );
+    notifyUx(`"${getTableDisplayName(selectedDraftJoinTable)}" rapora bağlandı.`);
   };
 
+  // Bağımlı JOIN kontrolü + kalan alias referanslarını güvenli yeniden eşleme
   const handleRemoveJoin = (idxToRemove) => {
-    const isJoinedRef = (ref) => typeof ref === 'string' && /^j\d+\./.test(ref);
-    setJoins((prev) => prev.filter((_, i) => i !== idxToRemove));
-    if (isJoinedRef(metricCol) && currentTable?.columns?.[0]) {
-      setMetricCol(currentTable.columns[0].name);
-    }
-    if (isJoinedRef(dimensionCol)) setDimensionCol('');
-    if (isJoinedRef(seriesCol)) setSeriesCol('');
-    if (isJoinedRef(dateCol)) setDateCol('');
-    setExtraMetrics((prev) => prev.filter((em) => !isJoinedRef(em.column)));
-    setFilters((prev) => prev.filter((f) => !isJoinedRef(f.column)));
-    setCalculatedMetrics((prev) =>
-      prev.filter(
-        (cm) =>
-          !isJoinedRef(cm.left_column) &&
-          (cm.right_type === 'constant' || !isJoinedRef(cm.right_column))
-      )
+    const { keptJoins, remapRef, dependentRemovedCount } = computeJoinRemoval(
+      joins,
+      idxToRemove
     );
-    notifyUx('Tablo bağlantısı kaldırıldı.');
+
+    setJoins(keptJoins);
+
+    const nextMetric = remapRef(metricCol);
+    if (nextMetric === null) {
+      setMetricCol(currentTable?.columns?.[0]?.name || '');
+    } else if (nextMetric !== metricCol) {
+      setMetricCol(nextMetric);
+    }
+
+    const nextDim = remapRef(dimensionCol);
+    setDimensionCol(nextDim || '');
+
+    const nextSeries = remapRef(seriesCol);
+    setSeriesCol(nextSeries || '');
+
+    const nextDate = remapRef(dateCol);
+    setDateCol(nextDate || '');
+
+    setExtraMetrics((prev) =>
+      prev
+        .map((em) => ({ ...em, column: remapRef(em.column) }))
+        .filter((em) => Boolean(em.column))
+    );
+
+    setFilters((prev) =>
+      prev
+        .map((f) => ({ ...f, column: remapRef(f.column) }))
+        .filter((f) => Boolean(f.column))
+    );
+
+    setCalculatedMetrics((prev) =>
+      prev
+        .map((cm) => ({
+          ...cm,
+          left_column: remapRef(cm.left_column),
+          right_column:
+            cm.right_type === 'column'
+              ? remapRef(cm.right_column)
+              : cm.right_column,
+        }))
+        .filter(
+          (cm) =>
+            Boolean(cm.left_column) &&
+            (cm.right_type === 'constant' || Boolean(cm.right_column))
+        )
+    );
+
+    if (draftJoinLeftCol) {
+      const remappedDraftLeft = remapRef(draftJoinLeftCol);
+      setDraftJoinLeftCol(
+        remappedDraftLeft || currentTable?.columns?.[0]?.name || ''
+      );
+    }
+
+    notifyUx(
+      dependentRemovedCount > 0
+        ? `Tablo bağlantısı ve ona bağlı ${dependentRemovedCount} alt bağlantı kaldırıldı.`
+        : 'Tablo bağlantısı kaldırıldı.'
+    );
   };
 
   // Hesaplanmış metrik sihirbazı yardımcıları
@@ -675,16 +796,16 @@ export default function ReportBuilder() {
     const trimmedLabel = draftCalc.label.trim();
     if (!trimmedLabel) {
       notifyUx(
-        'Lütfen hesaplanmış metrik için bir ad yazın (örn: Gerçekleşme Oranı %).'
+        'Lütfen hesaplanmış metrik için bir ad yazın (örn. Gerçekleşme Oranı %).'
       );
       return;
     }
     if (!draftCalc.left_column) {
-      notifyUx('Lütfen sol ölçü sütununu seçin.');
+      notifyUx('Lütfen 1. ölçü sütununu seçin.');
       return;
     }
     if (draftCalc.right_type === 'column' && !draftCalc.right_column) {
-      notifyUx('Lütfen sağ ölçü sütununu seçin.');
+      notifyUx('Lütfen 2. ölçü sütununu seçin.');
       return;
     }
     if (
@@ -860,7 +981,8 @@ export default function ReportBuilder() {
     if (!tbl || !col) return;
 
     const joinAlias = joinedTableAliasMap[tbl.full_name];
-    const isBaseOrJoined = tbl.full_name === selectedTableKey || Boolean(joinAlias);
+    const isBaseOrJoined =
+      tbl.full_name === selectedTableKey || Boolean(joinAlias);
 
     if (!isBaseOrJoined) {
       if (role === 'canvas') {
@@ -892,7 +1014,9 @@ export default function ReportBuilder() {
       } else {
         setAggregation('COUNT');
       }
-      notifyUx(`"${formatColRefLabel(colRef)}" Değer / Ölçü (Y) alanına eklendi.`);
+      notifyUx(
+        `"${formatColRefLabel(colRef)}" Değer / Ölçü (Y) alanına eklendi.`
+      );
     } else if (resolvedRole === 'extra_metric') {
       appendExtraMetric(colRef, col);
       if (mode === 'advanced') setActiveTab('advanced');
@@ -924,7 +1048,9 @@ export default function ReportBuilder() {
       if (extraMetrics.length > 0) setExtraMetrics([]);
       setSeriesCol(colRef);
       if (mode === 'advanced') setActiveTab('advanced');
-      notifyUx(`"${formatColRefLabel(colRef)}" Seri / Renk kırılımı olarak eklendi.`);
+      notifyUx(
+        `"${formatColRefLabel(colRef)}" Seri / Renk kırılımı olarak eklendi.`
+      );
     } else if (resolvedRole === 'filter') {
       setFilters((prev) => [
         ...prev,
@@ -932,10 +1058,13 @@ export default function ReportBuilder() {
       ]);
       ensureDistinctValues(tbl, colRef);
       setActiveTab('filters');
+      setRightPanelCollapsed(false);
       notifyUx(`"${formatColRefLabel(colRef)}" Filtreler sekmesine eklendi.`);
     } else if (resolvedRole === 'date') {
       if (col.normalized_type !== 'date') {
-        notifyUx('Panel tarih filtresi için yalnızca Tarih tipindeki sütunlar bağlanabilir.');
+        notifyUx(
+          'Panel tarih filtresi için yalnızca Tarih tipindeki sütunlar bağlanabilir.'
+        );
         return;
       }
       setDateCol(colRef);
@@ -1056,7 +1185,7 @@ export default function ReportBuilder() {
         const colObj = getColumnMetaByRef(item.column);
         if (!colObj || colObj.normalized_type !== 'number') {
           notifyUx(
-            `"${formatColRefLabel(item.column)}" metin sütunu olduğundan yalnızca SAYIM yapılabilir.`
+            `"${formatColRefLabel(item.column)}" sayısal bir alan olmadığından yalnızca Kayıt Sayısı hesaplanabilir.`
           );
           return prev;
         }
@@ -1082,7 +1211,7 @@ export default function ReportBuilder() {
     appendExtraMetric(nextNum.ref, nextNum);
   };
 
-  // Akıllı başlık önerisi
+  // Başlık önerisi
   const suggestedTitle = useMemo(() => {
     const metricTitle = primaryCalcMetric
       ? primaryCalcMetric.label
@@ -1107,7 +1236,7 @@ export default function ReportBuilder() {
     }
     if (supportsMultiSeries && extraMetrics.length > 0 && !primaryCalcMetric) {
       const secondLabel = formatIdentifier(extraMetrics[0].column);
-      return `${prefix}${formatIdentifier(metricCol)} vs ${secondLabel}`;
+      return `${prefix}${formatIdentifier(metricCol)} ve ${secondLabel} Karşılaştırması`;
     }
     return `${prefix}${metricTitle}`;
   }, [
@@ -1123,7 +1252,7 @@ export default function ReportBuilder() {
     extraMetrics,
   ]);
 
-  // Akıllı görselleştirme önerisi
+  // Görselleştirme önerisi
   const smartChartHint = useMemo(() => {
     if (!dimensionCol || chartType === 'kpi') return null;
     const dimObj = getColumnMetaByRef(dimensionCol);
@@ -1142,7 +1271,7 @@ export default function ReportBuilder() {
     if (isTimeLikeColumn(dimObj) && chartType !== 'line') {
       return {
         targetType: 'line',
-        text: 'Zaman/dönem verisi algılandı — Trend için Çizgi Grafiğe geç',
+        text: 'Zaman/dönem verisi algılandı — Çizgi Grafik olarak görüntüle',
       };
     }
     return null;
@@ -1463,7 +1592,7 @@ export default function ReportBuilder() {
     if (!finalName) {
       setSaveStatus({
         type: 'error',
-        text: 'Lütfen rapora kurumsal bir ad verin.',
+        text: 'Lütfen rapora bir ad verin.',
       });
       return;
     }
@@ -1478,6 +1607,8 @@ export default function ReportBuilder() {
 
     setSaving(true);
     setSaveStatus({ type: '', text: '' });
+
+    let savedReport = null;
     try {
       const payload = {
         name: finalName,
@@ -1489,7 +1620,6 @@ export default function ReportBuilder() {
         query_config: queryConfig,
       };
 
-      let savedReport;
       if (editingReportId) {
         const { data } = await api.put(`/api/reports/${editingReportId}`, payload);
         savedReport = data;
@@ -1501,7 +1631,21 @@ export default function ReportBuilder() {
         }
       }
 
-      if (targetDashboardId && savedReport?.id) {
+      setSchemaWarning('');
+      markCleanOnNextSnapshotRef.current = true;
+      await fetchSavedReports();
+    } catch (err) {
+      setSaveStatus({
+        type: 'error',
+        text: err.response?.data?.detail || 'Rapor kaydedilemedi.',
+      });
+      setSaving(false);
+      return;
+    }
+
+    // Kısmi kayıt koruması: Rapor kaydedildikten sonra panele ekleme ayrı ele alınır
+    if (targetDashboardId && savedReport?.id) {
+      try {
         const defaultPosition =
           chartType === 'kpi'
             ? { x: 0, y: 99, w: 4, h: 2 }
@@ -1511,37 +1655,37 @@ export default function ReportBuilder() {
           report_id: savedReport.id,
           position: defaultPosition,
         });
+        setTargetDashboardId('');
         setSaveStatus({
           type: 'success',
           text:
             effectiveStatus === 'published'
-              ? 'Rapor yayınlandı ve seçili Daire Başkanlığı paneline eklendi.'
+              ? 'Rapor yayınlandı ve seçili panele eklendi.'
               : 'Rapor taslak olarak kaydedildi ve seçili panele eklendi.',
         });
-      } else {
+      } catch (widgetErr) {
+        const reason =
+          widgetErr.response?.data?.detail || 'Seçili panele eklenemedi.';
         setSaveStatus({
-          type: 'success',
-          text:
-            effectiveStatus === 'published'
-              ? 'Rapor kurumsal kütüphanede yayına alındı.'
-              : 'Rapor taslak olarak kaydedildi.',
+          type: 'error',
+          text: `Rapor kaydedildi ancak seçili panele eklenemedi: ${reason} Panel seçimini kontrol edip tekrar deneyebilirsiniz.`,
         });
+        setSaving(false);
+        return;
       }
-
-      setSchemaWarning('');
-      markCleanOnNextSnapshotRef.current = true;
-      await fetchSavedReports();
-
-      if (returnAfterSave && returnDashboardId) {
-        navigate(`/dashboards/${returnDashboardId}`);
-      }
-    } catch (err) {
+    } else {
       setSaveStatus({
-        type: 'error',
-        text: err.response?.data?.detail || 'Kayıt başarısız.',
+        type: 'success',
+        text:
+          effectiveStatus === 'published'
+            ? 'Rapor yayına alındı.'
+            : 'Rapor taslak olarak kaydedildi.',
       });
-    } finally {
-      setSaving(false);
+    }
+
+    setSaving(false);
+    if (returnAfterSave && returnDashboardId) {
+      navigate(`/dashboards/${returnDashboardId}`);
     }
   };
 
@@ -1567,23 +1711,27 @@ export default function ReportBuilder() {
     if (metricCol === colRef && !primaryCalcMetric) {
       roles.push({ label: 'Y', cls: 'bg-emerald-100 text-emerald-800' });
     }
-    if (supportsMultiSeries) {
+    if (mode === 'advanced' && supportsMultiSeries) {
       extraMetrics.forEach((em, idx) => {
         if (em.column === colRef) {
-          roles.push({ label: `Y${idx + 2}`, cls: 'bg-teal-100 text-teal-800' });
+          roles.push({
+            label: `Y${idx + 2}`,
+            cls: 'bg-teal-100 text-teal-800',
+          });
         }
       });
     }
     if (chartType !== 'kpi' && dimensionCol === colRef) {
       roles.push({ label: 'X', cls: 'bg-sky-100 text-[#0066B2]' });
     }
-    if (supportsMultiSeries && seriesCol === colRef) {
+    if (mode === 'advanced' && supportsMultiSeries && seriesCol === colRef) {
       roles.push({ label: 'S', cls: 'bg-indigo-100 text-indigo-800' });
     }
     if (filters.some((f) => f.column === colRef)) {
       roles.push({ label: 'F', cls: 'bg-orange-100 text-[#C2410C]' });
     }
-    if (dateCol === colRef) {
+    // T (Panel Tarih Ekseni) rozeti yalnızca Gelişmiş Mod'da gösterilir
+    if (mode === 'advanced' && dateCol === colRef) {
       roles.push({ label: 'T', cls: 'bg-purple-100 text-purple-800' });
     }
     return roles;
@@ -1632,8 +1780,8 @@ export default function ReportBuilder() {
         </div>
       )}
 
-      {/* 3 BÖLGELİ STÜDYO: Sol (Alanlar) | Orta (Canlı Önizleme) | Sağ (Sekmeli Ayarlar) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+      {/* 3 BÖLGELİ ESNEK TASARIM ALANI */}
+      <div className="flex flex-col lg:flex-row gap-4 items-start">
         {/* SOL BÖLGE */}
         <FieldTreePanel
           datasources={datasources}
@@ -1661,6 +1809,8 @@ export default function ReportBuilder() {
           onFieldDragEnd={handleFieldDragEnd}
           onAssignFieldToRole={assignFieldToRole}
           onQuickAddField={handleQuickAddField}
+          collapsed={leftPanelCollapsed}
+          onToggleCollapse={() => setLeftPanelCollapsed((prev) => !prev)}
         />
 
         {/* ORTA BÖLGE */}
@@ -1708,9 +1858,12 @@ export default function ReportBuilder() {
           onSwitchToAdvanced={() => {
             setMode('advanced');
             setActiveTab('advanced');
+            setRightPanelCollapsed(false);
           }}
           activeTab={activeTab}
           onTabChange={setActiveTab}
+          collapsed={rightPanelCollapsed}
+          onToggleCollapse={() => setRightPanelCollapsed((prev) => !prev)}
           chartType={chartType}
           onSelectChartType={handleSelectChartType}
           allColumns={allColumns}
@@ -1790,7 +1943,7 @@ export default function ReportBuilder() {
         />
       </div>
 
-      {/* JOIN SİHİRBAZI MODALI */}
+      {/* TABLO BİRLEŞTİRME MODALI */}
       <JoinWizardModal
         open={showJoinModal}
         onClose={() => setShowJoinModal(false)}
@@ -1823,7 +1976,7 @@ export default function ReportBuilder() {
         onAddCalculatedMetric={handleAddCalculatedMetric}
       />
 
-      {/* KAYITLI RAPOR KÜTÜPHANESİ */}
+      {/* KAYITLI RAPORLAR */}
       <SavedReportsLibrary
         savedReports={savedReports}
         reportSearch={reportSearch}

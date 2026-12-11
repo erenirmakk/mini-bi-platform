@@ -16,6 +16,7 @@ import api from '../../api/client';
 import {
   JOIN_TYPE_OPTIONS,
   MAX_JOINS,
+  TYPE_META,
   formatColRefLabel,
   formatIdentifier,
   getTableDisplayName,
@@ -45,6 +46,7 @@ export default function JoinWizardModal({
   const [analysis, setAnalysis] = useState(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [analysisError, setAnalysisError] = useState('');
+  const [riskConfirmed, setRiskConfirmed] = useState(false);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -57,6 +59,17 @@ export default function JoinWizardModal({
 
   const effectiveDatasourceId =
     datasourceId ?? currentTable?.datasource_id ?? null;
+
+  // Seçim değiştiğinde yüksek risk onayını sıfırla
+  useEffect(() => {
+    setRiskConfirmed(false);
+  }, [
+    open,
+    draftJoinTableKey,
+    draftJoinType,
+    draftJoinLeftCol,
+    draftJoinRightCol,
+  ]);
 
   useEffect(() => {
     if (
@@ -81,9 +94,9 @@ export default function JoinWizardModal({
       setAnalysisError('');
       try {
         const res = await api.post(
-          '/reports/analyze-join',
+          '/api/reports/analyze-join',
           {
-            datasource_id: effectiveDatasourceId,
+            datasource_id: Number(effectiveDatasourceId),
             schema_name: currentTable.schema_name,
             table_name: currentTable.table_name,
             existing_joins: joins,
@@ -104,7 +117,7 @@ export default function JoinWizardModal({
         }
         setAnalysis(null);
         setAnalysisError(
-          err?.response?.data?.detail || 'Kardinalite analizi hesaplanamadı.'
+          err?.response?.data?.detail || 'Tablo ilişki analizi hesaplanamadı.'
         );
       } finally {
         if (!controller.signal.aborted) {
@@ -143,16 +156,33 @@ export default function JoinWizardModal({
     rightColMeta &&
     leftColMeta.normalized_type !== rightColMeta.normalized_type;
 
+  const leftTypeLabel =
+    TYPE_META[leftColMeta?.normalized_type]?.label ||
+    leftColMeta?.normalized_type;
+  const rightTypeLabel =
+    TYPE_META[rightColMeta?.normalized_type]?.label ||
+    rightColMeta?.normalized_type;
+
+  const isHighRiskJoin = analysis?.risk_level === 'danger';
+  const canConfirmJoin =
+    Boolean(selectedDraftJoinTable && draftJoinLeftCol && draftJoinRightCol) &&
+    !analyzing &&
+    (!isHighRiskJoin || riskConfirmed);
+
   const riskBadgeStyles = {
     safe: {
       box: 'bg-emerald-50/90 border-emerald-200 text-emerald-950',
       badge: 'bg-emerald-600 text-white',
-      icon: <ShieldCheck size={16} className="text-emerald-600 shrink-0 mt-0.5" />,
+      icon: (
+        <ShieldCheck size={16} className="text-emerald-600 shrink-0 mt-0.5" />
+      ),
     },
     warning: {
       box: 'bg-amber-50/90 border-amber-200 text-amber-950',
       badge: 'bg-[#F37021] text-white',
-      icon: <AlertTriangle size={16} className="text-[#F37021] shrink-0 mt-0.5" />,
+      icon: (
+        <AlertTriangle size={16} className="text-[#F37021] shrink-0 mt-0.5" />
+      ),
     },
     danger: {
       box: 'bg-red-50/90 border-red-200 text-red-950',
@@ -184,10 +214,11 @@ export default function JoinWizardModal({
             </div>
             <div>
               <h3 className="text-sm font-extrabold tracking-tight">
-                Tabloları Birleştir (JOIN Sihirbazı)
+                Tablo Birleştirme Sihirbazı
               </h3>
               <p className="text-[11px] text-sky-200">
-                Ortak bir anahtar sütun üzerinden iki tabloyu bağlayın; en fazla {MAX_JOINS} tablo eklenebilir.
+                Ortak bir anahtar sütun üzerinden iki tabloyu bağlayın; en fazla{' '}
+                {MAX_JOINS} tablo eklenebilir.
               </p>
             </div>
           </div>
@@ -216,6 +247,9 @@ export default function JoinWizardModal({
                       t.schema_name === j.schema_name &&
                       t.table_name === j.table_name
                   );
+                  const joinTypeLabel =
+                    JOIN_TYPE_OPTIONS.find((o) => o.value === j.join_type)
+                      ?.shortLabel || j.join_type;
                   return (
                     <div
                       key={`${j.table_name}-${idx}`}
@@ -223,13 +257,13 @@ export default function JoinWizardModal({
                     >
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="px-1.5 py-0.5 rounded bg-violet-600 text-white font-bold text-[10px]">
-                          j{idx + 1}
+                          #{idx + 1}
                         </span>
                         <span className="font-bold text-[#0B2E59]">
                           {rightTbl ? getTableDisplayName(rightTbl) : j.table_name}
                         </span>
                         <span className="px-2 py-0.5 rounded bg-white text-violet-800 border border-violet-200 font-semibold text-[10px]">
-                          {j.join_type} JOIN
+                          {joinTypeLabel}
                         </span>
                         <span className="text-slate-600 text-[11px]">
                           {formatColRefLabel(j.left_column)} ={' '}
@@ -252,9 +286,15 @@ export default function JoinWizardModal({
           )}
 
           {/* Yeni Bağlantı Kurulumu */}
-          {joins.length < MAX_JOINS && (
+          {joins.length < MAX_JOINS && joinCandidateTables.length === 0 && (
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 text-center">
+              Bu veri kaynağında henüz bağlanmamış başka bir tablo kalmadı.
+            </div>
+          )}
+
+          {joins.length < MAX_JOINS && joinCandidateTables.length > 0 && (
             <div className="space-y-4">
-              {/* Adım 1: Görsel Tablo & Anahtar Eşleştirme */}
+              {/* Adım 1: Görsel Tablo ve Anahtar Eşleştirme */}
               <div className="grid grid-cols-1 sm:grid-cols-11 gap-3 items-center">
                 {/* Sol Kart: Ana Tablo */}
                 <div className="sm:col-span-5 p-3.5 rounded-xl bg-sky-50/60 border border-sky-200 space-y-2">
@@ -265,7 +305,7 @@ export default function JoinWizardModal({
                     {getTableDisplayName(currentTable)}
                   </div>
                   <div>
-                    <label className="block text-[10px] font-semibold text-slate-600 mb-1">
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
                       Eşleşme Sütunu (Sol Anahtar)
                     </label>
                     <select
@@ -299,7 +339,7 @@ export default function JoinWizardModal({
                     onChange={(e) => onSelectJoinTable(e.target.value)}
                     className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg font-bold text-[#0B2E59]"
                   >
-                    <option value="">Tablo seçiniz...</option>
+                    <option value="">Tablo seçin...</option>
                     {joinCandidateTables.map((t) => (
                       <option key={t.full_name} value={t.full_name}>
                         {getTableDisplayName(t)}
@@ -307,7 +347,7 @@ export default function JoinWizardModal({
                     ))}
                   </select>
                   <div>
-                    <label className="block text-[10px] font-semibold text-slate-600 mb-1">
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
                       Karşılık Gelen Sütun (Sağ Anahtar)
                     </label>
                     <select
@@ -332,20 +372,23 @@ export default function JoinWizardModal({
                   <Sparkles size={14} className="text-emerald-600 shrink-0" />
                   <span>
                     Önerilen eşleşme: Her iki tabloda da{' '}
-                    <strong>{formatIdentifier(rightColMeta.name)}</strong> sütunu aynı
-                    ad ve veri tipinde bulundu.
+                    <strong>{formatIdentifier(rightColMeta.name)}</strong> sütunu
+                    aynı ad ve veri tipinde bulundu.
                   </span>
                 </div>
               )}
 
               {typeMismatch && (
                 <div className="flex items-start gap-2 px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
-                  <AlertTriangle size={14} className="text-amber-600 shrink-0 mt-0.5" />
+                  <AlertTriangle
+                    size={14}
+                    className="text-amber-600 shrink-0 mt-0.5"
+                  />
                   <span>
-                    <strong>Veri tipi farkı:</strong> Sol anahtar ({leftColMeta.normalized_type})
-                    ile sağ anahtar ({rightColMeta.normalized_type}) farklı tiplerde. Sistem
-                    eşleştirmeyi metin karşılaştırmasıyla yapar; format farkları (örn. başında
-                    sıfır olan kodlar) eşleşmeyi etkileyebilir.
+                    <strong>Veri tipi farkı:</strong> Sol anahtar ({leftTypeLabel})
+                    ile sağ anahtar ({rightTypeLabel}) farklı tiplerde. Sistem
+                    eşleştirmeyi metin karşılaştırmasıyla yapar; biçim farkları
+                    (örn. başında sıfır olan kodlar) eşleşmeyi etkileyebilir.
                   </span>
                 </div>
               )}
@@ -389,11 +432,13 @@ export default function JoinWizardModal({
                 </div>
               </div>
 
-              {/* Canlı Kardinalite / Fan-Out Analizi */}
+              {/* Canlı Tablo İlişkisi ve Satır Çoğalması Analizi */}
               {analyzing && (
                 <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center gap-2 text-xs text-slate-600">
                   <Loader2 size={14} className="animate-spin text-violet-600" />
-                  <span>Anahtar kardinalitesi ve eşleşme oranları hesaplanıyor...</span>
+                  <span>
+                    Tablo ilişkisi ve eşleşme oranları hesaplanıyor...
+                  </span>
                 </div>
               )}
 
@@ -411,7 +456,9 @@ export default function JoinWizardModal({
                     <div className="flex items-start gap-2">
                       {activeRiskStyle.icon}
                       <div>
-                        <div className="font-extrabold">{analysis.risk_title}</div>
+                        <div className="font-extrabold">
+                          {analysis.risk_title}
+                        </div>
                         <p className="text-[11px] opacity-90 mt-0.5">
                           {analysis.risk_message}
                         </p>
@@ -441,10 +488,12 @@ export default function JoinWizardModal({
 
                     <div className="px-2.5 py-1.5 rounded-lg bg-white/80 border border-black/5">
                       <div className="text-[10px] text-slate-500 font-semibold">
-                        Sağ Tablo Anahtar
+                        Sağ Tablo Anahtarı
                       </div>
                       <div className="font-extrabold text-[#0B2E59]">
-                        {analysis.right_is_unique ? 'Benzersiz (1)' : `Tekrarlı (maks ${analysis.max_right_fanout}x)`}
+                        {analysis.right_is_unique
+                          ? 'Benzersiz (1)'
+                          : `Tekrarlı (en fazla ${analysis.max_right_fanout}×)`}
                       </div>
                     </div>
 
@@ -462,7 +511,7 @@ export default function JoinWizardModal({
                         Çoğalma Çarpanı
                       </div>
                       <div className="font-extrabold text-[#0B2E59]">
-                        {analysis.expansion_ratio}x
+                        {analysis.expansion_ratio}×
                       </div>
                     </div>
                   </div>
@@ -484,19 +533,42 @@ export default function JoinWizardModal({
                         ))}
                       </div>
                     )}
+
+                  {/* Yüksek Riskli Birleştirme İçin Açık Onay Kutusu */}
+                  {isHighRiskJoin && (
+                    <label className="mt-2 pt-2.5 border-t border-red-200 flex items-start gap-2 cursor-pointer text-[11px] font-bold text-[#991B1B]">
+                      <input
+                        type="checkbox"
+                        checked={riskConfirmed}
+                        onChange={(e) => setRiskConfirmed(e.target.checked)}
+                        className="mt-0.5 rounded border-red-300 text-[#C8102E] focus:ring-[#C8102E]"
+                      />
+                      <span>
+                        Çoktan çoğa (N:N) veya yüksek satır çoğalması riskini
+                        anladım; Toplam ve Kayıt Sayısı sonuçlarının artabileceğini
+                        bilerek bu tabloyu bağlamak istiyorum.
+                      </span>
+                    </label>
+                  )}
                 </div>
               )}
 
               {/* Canlı analiz yoksa statik hatırlatma */}
               {!analyzing && !analysis && !analysisError && (
                 <div className="p-3 rounded-xl bg-amber-50/80 border border-amber-200 flex items-start gap-2.5 text-[11px] text-amber-950">
-                  <AlertTriangle size={15} className="text-[#F37021] shrink-0 mt-0.5" />
+                  <AlertTriangle
+                    size={15}
+                    className="text-[#F37021] shrink-0 mt-0.5"
+                  />
                   <div>
-                    <div className="font-bold">Toplam / Sayım Doğruluk Hatırlatması</div>
+                    <div className="font-bold">
+                      Toplam ve Sayım Doğruluğu Hatırlatması
+                    </div>
                     <p className="mt-0.5 text-amber-900/90">
-                      Bağlanan tabloda aynı anahtar birden fazla satırda geçiyorsa (1-N veya
-                      N-N ilişki), <strong>Toplam (SUM)</strong> ve <strong>Kayıt Sayısı</strong>{' '}
-                      değerleri satır çoğalması nedeniyle olduğundan yüksek çıkabilir.
+                      Bağlanan tabloda aynı anahtar birden fazla satırda geçiyorsa
+                      (bire çok veya çoktan çoğa ilişki), <strong>Toplam</strong>{' '}
+                      ve <strong>Kayıt Sayısı</strong> değerleri satır çoğalması
+                      nedeniyle olduğundan yüksek çıkabilir.
                     </p>
                   </div>
                 </div>
@@ -514,14 +586,12 @@ export default function JoinWizardModal({
           >
             Kapat
           </button>
-          {joins.length < MAX_JOINS && (
+          {joins.length < MAX_JOINS && joinCandidateTables.length > 0 && (
             <button
               type="button"
-              onClick={() => {
-                onAddJoin();
-              }}
-              disabled={!selectedDraftJoinTable || !draftJoinLeftCol || !draftJoinRightCol}
-              className="px-4 py-2 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs transition disabled:opacity-40"
+              onClick={onAddJoin}
+              disabled={!canConfirmJoin}
+              className="px-4 py-2 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs transition disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Plus size={14} /> Tabloyu Bağla
             </button>

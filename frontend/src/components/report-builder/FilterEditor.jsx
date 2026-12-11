@@ -149,12 +149,12 @@ export default function FilterEditor({
         </button>
       </div>
 
-      {/* Çoklu Filtre VE (AND) Mantığı Açıklaması */}
+      {/* Çoklu Filtre VE Mantığı Açıklaması */}
       {filters.length > 1 && (
         <div className="flex items-start gap-2 px-2.5 py-2 rounded-lg bg-sky-50/80 border border-sky-200 text-[11px] text-[#0B2E59]">
           <Info size={13} className="text-[#0066B2] shrink-0 mt-0.5" />
           <span>
-            Birden fazla filtre <strong>VE (AND)</strong> kuralıyla uygulanır; yalnızca
+            Birden fazla filtre <strong>VE</strong> kuralıyla uygulanır; yalnızca
             tüm koşulları aynı anda sağlayan kayıtlar rapora girer.
           </span>
         </div>
@@ -186,7 +186,7 @@ export default function FilterEditor({
           </p>
           <p className="text-[11px] text-slate-400">
             Yukarıdaki &ldquo;Filtre Ekle&rdquo; butonunu kullanın veya soldaki bir sütunun
-            yanındaki <strong>+ Ekle → Filtre</strong> seçeneğine tıklayın.
+            yanındaki <strong>+ Ekle → Filtre (F)</strong> seçeneğine tıklayın.
           </p>
         </div>
       ) : (
@@ -284,7 +284,7 @@ export default function FilterEditor({
                       onChange={(e) => onUpdateFilter(idx, 'value', e.target.value)}
                       className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-semibold text-slate-700"
                     >
-                      <option value="">Seçiniz...</option>
+                      <option value="">Seçin...</option>
                       <option value="true">Evet (Doğru)</option>
                       <option value="false">Hayır (Yanlış)</option>
                     </select>

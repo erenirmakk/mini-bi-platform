@@ -323,7 +323,7 @@ function SBBPieChart({
   if (items.length === 0) {
     return (
       <div className="h-56 flex items-center justify-center text-slate-400 text-sm">
-        Pasta grafik için pozitif değer bulunamadı.
+        Pasta grafik için sıfırdan büyük değer bulunamadı.
       </div>
     );
   }
@@ -601,7 +601,7 @@ export function ExportToolbar({
       doc.setFontSize(13);
       doc.text(title, 14, 14);
 
-      // Meta Satırları (Tarih, Dönemleme, Aktif Çapraz Filtreler)
+      // Meta Satırları (Tarih, Dönem, Aktif Çapraz Filtreler)
       doc.setTextColor(71, 85, 105);
       doc.setFontSize(9);
 
@@ -612,7 +612,7 @@ export function ExportToolbar({
         metaParts.push(`Rapor Tarihi: ${nowStr}`);
       }
       if (data?.date_granularity && GRANULARITY_LABELS_TR[data.date_granularity]) {
-        metaParts.push(`Donemleme: ${GRANULARITY_LABELS_TR[data.date_granularity]}`);
+        metaParts.push(`Donem: ${GRANULARITY_LABELS_TR[data.date_granularity]}`);
       }
       doc.text(toPdfSafeText(metaParts.join('  |  ')), 14, 30);
 
@@ -778,7 +778,7 @@ export function ExportToolbar({
               className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-[#0B2E59] flex items-center gap-2.5 transition"
             >
               <Expand size={14} className="text-[#F37021]" />
-              <span>Tam Ekran Brifing</span>
+              <span>Tam Ekran Görüntüle</span>
             </button>
           )}
 

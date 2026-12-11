@@ -1,3 +1,4 @@
+import asyncio
 import datetime as dt
 import hashlib
 import json
@@ -26,8 +27,10 @@ ALLOWED_OPS = {
     "lte": "<=",
 }
 CACHE_TTL_SECONDS = 300  # 5 dakika
+JOIN_ANALYSIS_CACHE_TTL_SECONDS = 120  # 2 dakika
 QUERY_TIMEOUT_SECONDS = 15.0
 JOIN_ANALYSIS_TIMEOUT_SECONDS = 8.0
+LOCK_TIMEOUT_MS = 3000
 MAX_EXTRA_METRICS = 4
 MAX_CALCULATED_METRICS = 4
 MAX_JOINS = 3
@@ -38,6 +41,24 @@ _RE_YEAR_MONTH = re.compile(r"^(\d{4})-(\d{2})$")
 _RE_YEAR_QUARTER = re.compile(r"^(\d{4})-Q([1-4])$", re.IGNORECASE)
 _RE_YEAR_WEEK = re.compile(r"^(\d{4})-W(\d{2})$", re.IGNORECASE)
 _RE_ISO_DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+
+
+def _quote_ident(name: str) -> str:
+    """PostgreSQL tanımlayıcılarını (şema, tablo, sütun, alias) güvenli biçimde çift tırnak içine alır."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("Geçersiz SQL tanımlayıcısı: boş değer kullanılamaz.")
+    if "\x00" in name:
+        raise ValueError("Geçersiz SQL tanımlayıcısı: NUL karakteri içeremez.")
+    return '"' + name.replace('"', '""') + '"'
+
+
+async def _apply_readonly_timeouts(conn: Any, timeout_seconds: float) -> None:
+    """PostgreSQL sunucu tarafında işlem kapsamlı sorgu ve kilit zaman aşımı sınırlarını uygular."""
+    if not hasattr(conn, "execute"):
+        return
+    timeout_ms = max(1000, int(timeout_seconds * 1000))
+    await conn.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+    await conn.execute(f"SET LOCAL lock_timeout = {LOCK_TIMEOUT_MS}")
 
 
 def _to_decimal(val: Any, default: Decimal = Decimal("0")) -> Decimal:
@@ -248,10 +269,12 @@ def _build_from_and_registry(
 
     col_registry: dict[str, dict[str, Any]] = {}
     drilldown_columns: list[dict[str, Any]] = []
+    base_alias_sql = _quote_ident("base")
 
     for c in base_meta["columns"]:
+        col_sql = f"{base_alias_sql}.{_quote_ident(c['name'])}"
         entry = {
-            "sql": f'"base"."{c["name"]}"',
+            "sql": col_sql,
             "type": c["normalized_type"],
             "alias": "base",
             "name": c["name"],
@@ -267,7 +290,9 @@ def _build_from_and_registry(
             }
         )
 
-    from_parts: list[str] = [f'FROM "{config.schema_name}"."{config.table_name}" AS "base"']
+    from_parts: list[str] = [
+        f"FROM {_quote_ident(config.schema_name)}.{_quote_ident(config.table_name)} AS {base_alias_sql}"
+    ]
 
     joins_list = (config.joins or [])[:MAX_JOINS]
     for idx, jspec in enumerate(joins_list, start=1):
@@ -283,6 +308,7 @@ def _build_from_and_registry(
         _ensure_table_allowed(jspec.table_name, restricted_tables, restricted_tbl)
 
         j_alias = f"j{idx}"
+        j_alias_sql = _quote_ident(j_alias)
 
         left_entry = col_registry.get(jspec.left_column)
         if not left_entry:
@@ -294,21 +320,22 @@ def _build_from_and_registry(
                 f"Birleştirilecek '{jspec.table_name}' tablosunda '{jspec.right_column}' sütunu bulunamadı."
             )
 
-        right_sql = f'"{j_alias}"."{jspec.right_column}"'
+        right_sql = f"{j_alias_sql}.{_quote_ident(jspec.right_column)}"
         if left_entry["type"] == right_col_meta["normalized_type"]:
             on_expr = f"{left_entry['sql']} = {right_sql}"
         else:
             on_expr = f"CAST({left_entry['sql']} AS TEXT) = CAST({right_sql} AS TEXT)"
 
         from_parts.append(
-            f'{j_type} JOIN "{jspec.schema_name}"."{jspec.table_name}" AS "{j_alias}" ON {on_expr}'
+            f"{j_type} JOIN {_quote_ident(jspec.schema_name)}.{_quote_ident(jspec.table_name)} "
+            f"AS {j_alias_sql} ON {on_expr}"
         )
 
         # Bağlı tablo sütunlarını j1.col_name biçiminde kaydet
         for c in j_meta["columns"]:
             ref_key = f"{j_alias}.{c['name']}"
             entry = {
-                "sql": f'"{j_alias}"."{c["name"]}"',
+                "sql": f"{j_alias_sql}.{_quote_ident(c['name'])}",
                 "type": c["normalized_type"],
                 "alias": j_alias,
                 "name": c["name"],
@@ -382,6 +409,35 @@ def _build_calculated_metric_sql(
     return f"ROUND(({left_expr}) * ({right_expr}), 4)"
 
 
+def build_join_analysis_cache_key(
+    datasource_id: int,
+    schema_name: str,
+    table_name: str,
+    candidate_join: JoinSpec,
+    existing_joins: Optional[list[JoinSpec]] = None,
+    department_id: Optional[int] = None,
+    user_role: Optional[str] = None,
+    allowed_department_ids: Optional[set[int]] = None,
+    datasource_department_id: Optional[int] = None,
+) -> str:
+    dept_segment = f"dept_{department_id}" if department_id is not None else "dept_global"
+    role_segment = (user_role or "anonymous").strip().lower()
+    scope_list = sorted(allowed_department_ids) if allowed_department_ids is not None else None
+    payload = {
+        "schema_name": schema_name,
+        "table_name": table_name,
+        "existing_joins": [j.model_dump() for j in (existing_joins or [])],
+        "candidate_join": candidate_join.model_dump(),
+        "department_id": department_id,
+        "datasource_department_id": datasource_department_id,
+        "allowed_department_ids": scope_list,
+        "user_role": role_segment,
+    }
+    canonical = json.dumps(payload, sort_keys=True, default=str)
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"join_analysis:ds_{datasource_id}:{dept_segment}:role_{role_segment}:{digest}"
+
+
 async def analyze_join_cardinality(
     datasource: DataSource,
     schema_name: str,
@@ -390,6 +446,7 @@ async def analyze_join_cardinality(
     existing_joins: Optional[list[JoinSpec]] = None,
     user: Optional[User] = None,
     allowed_department_ids: Optional[set[int]] = None,
+    force_refresh: bool = False,
 ) -> dict[str, Any]:
     """
     Aday bir JOIN bağlantısının kardinalite (1:1, N:1, 1:N, N:N), eşleşme oranı
@@ -400,6 +457,32 @@ async def analyze_join_cardinality(
     j_type = (candidate_join.join_type or "LEFT").upper()
     if j_type not in ALLOWED_JOIN_TYPES:
         raise ValueError(f"Geçersiz birleştirme (JOIN) türü: {candidate_join.join_type}")
+
+    active_joins = list(existing_joins or [])
+    if len(active_joins) >= MAX_JOINS:
+        raise ValueError(f"En fazla {MAX_JOINS} tablo birleştirilebilir.")
+
+    cache_key = build_join_analysis_cache_key(
+        datasource_id=datasource.id,
+        schema_name=schema_name,
+        table_name=table_name,
+        candidate_join=candidate_join,
+        existing_joins=active_joins,
+        department_id=user.department_id if user is not None else None,
+        user_role=user.role if user is not None else None,
+        allowed_department_ids=allowed_department_ids,
+        datasource_department_id=datasource.department_id,
+    )
+
+    if not force_refresh:
+        try:
+            cached_raw = await redis_client.get(cache_key)
+            if cached_raw:
+                cached_result = json.loads(cached_raw)
+                cached_result["cached"] = True
+                return cached_result
+        except Exception:
+            pass
 
     connector = get_connector(datasource)
     target_info = connector.get_query_target()
@@ -426,9 +509,6 @@ async def analyze_join_cardinality(
             f"'{candidate_join.table_name}' tablosunda '{candidate_join.right_column}' sütunu bulunamadı."
         )
 
-    # Mevcut aktif JOIN zinciri üzerinden sol anahtar sütununu doğrula
-    active_joins = (existing_joins or [])[: max(0, MAX_JOINS - 1)]
-    dummy_metric = right_meta["columns"][0]["name"]
     base_meta = table_lookup.get((schema_name, table_name))
     if not base_meta or not base_meta["columns"]:
         raise ValueError(f"Ana tablo bulunamadı veya sütun içermiyor: {schema_name}.{table_name}")
@@ -451,10 +531,12 @@ async def analyze_join_cardinality(
 
     same_type = left_entry["type"] == right_col_meta["normalized_type"]
     left_key_expr = left_entry["sql"] if same_type else f"CAST({left_entry['sql']} AS TEXT)"
-    right_col_sql = f'"{candidate_join.right_column}"'
+    right_col_sql = _quote_ident(candidate_join.right_column)
     right_key_expr = right_col_sql if same_type else f"CAST({right_col_sql} AS TEXT)"
 
-    right_table_sql = f'"{candidate_join.schema_name}"."{candidate_join.table_name}"'
+    right_table_sql = (
+        f"{_quote_ident(candidate_join.schema_name)}.{_quote_ident(candidate_join.table_name)}"
+    )
 
     stats_sql = f"""
     WITH left_src AS (
@@ -493,7 +575,7 @@ async def analyze_join_cardinality(
         SELECT
             COALESCE(SUM(l.cnt), 0)::BIGINT AS matched_left_rows,
             COALESCE(SUM(r.cnt), 0)::BIGINT AS matched_right_rows,
-            COALESCE(SUM(l.cnt * r.cnt), 0)::BIGINT AS inner_joined_rows,
+            COALESCE(SUM(l.cnt::NUMERIC * r.cnt::NUMERIC), 0) AS inner_joined_rows,
             COUNT(*)::BIGINT AS matched_distinct_keys,
             COALESCE(MAX(r.cnt), 0)::BIGINT AS max_right_fanout
         FROM left_agg l
@@ -517,9 +599,9 @@ async def analyze_join_cardinality(
     """
 
     r_alias_col = (
-        f'r."{candidate_join.right_column}"'
+        f"r.{right_col_sql}"
         if same_type
-        else f'CAST(r."{candidate_join.right_column}" AS TEXT)'
+        else f"CAST(r.{right_col_sql} AS TEXT)"
     )
     unmatched_sql = f"""
     SELECT DISTINCT CAST({left_entry['sql']} AS TEXT) AS sample_val
@@ -535,6 +617,7 @@ async def analyze_join_cardinality(
     conn = await asyncpg.connect(dsn=target_info["dsn"], timeout=8)
     try:
         async with conn.transaction(readonly=True):
+            await _apply_readonly_timeouts(conn, JOIN_ANALYSIS_TIMEOUT_SECONDS)
             row = await conn.fetchrow(stats_sql, timeout=JOIN_ANALYSIS_TIMEOUT_SECONDS)
             left_total = int(row["left_total_rows"] or 0)
             left_non_null = int(row["left_non_null_rows"] or 0)
@@ -558,6 +641,11 @@ async def analyze_join_cardinality(
                 sample_unmatched = [
                     str(r["sample_val"]) for r in unmatched_recs if r["sample_val"] is not None
                 ]
+    except (TimeoutError, asyncio.TimeoutError, asyncpg.QueryCanceledError) as exc:
+        raise ValueError(
+            f"JOIN kardinalite analizi zaman aşımına uğradı ({int(JOIN_ANALYSIS_TIMEOUT_SECONDS)} sn). "
+            "Tablolar çok büyük olabilir; eşleştirme sütunlarını kontrol edip tekrar deneyin."
+        ) from exc
     finally:
         await conn.close()
 
@@ -637,7 +725,7 @@ async def analyze_join_cardinality(
             "Toplam (SUM), Ortalama (AVG) ve Kayıt Sayısı (COUNT) güvenle hesaplanabilir."
         )
 
-    return {
+    analysis_payload = {
         "join_type": j_type,
         "cardinality": cardinality,
         "risk_level": risk_level,
@@ -662,7 +750,19 @@ async def analyze_join_cardinality(
         "net_row_ratio": net_row_ratio,
         "max_right_fanout": max_right_fanout,
         "sample_unmatched_keys": sample_unmatched,
+        "cached": False,
     }
+
+    try:
+        await redis_client.setex(
+            cache_key,
+            JOIN_ANALYSIS_CACHE_TTL_SECONDS,
+            json.dumps(analysis_payload, default=str),
+        )
+    except Exception:
+        pass
+
+    return analysis_payload
 
 
 def _normalize_cross_filters(
@@ -1229,6 +1329,7 @@ async def execute_dynamic_query(
     conn = await asyncpg.connect(dsn=target_info["dsn"], timeout=10)
     try:
         async with conn.transaction(readonly=True):
+            await _apply_readonly_timeouts(conn, QUERY_TIMEOUT_SECONDS)
             records = await conn.fetch(final_sql, *params, timeout=QUERY_TIMEOUT_SECONDS)
             if not config.dimension_column and records:
                 curr_dec_raw = _to_decimal(records[0]["metric_value"], Decimal("0"))
@@ -1238,6 +1339,11 @@ async def execute_dynamic_query(
                     prev_dec = _to_decimal(prev_rec["metric_value"], Decimal("0"))
                 else:
                     prev_dec = Decimal("0")
+    except (TimeoutError, asyncio.TimeoutError, asyncpg.QueryCanceledError) as exc:
+        raise ValueError(
+            f"Sorgu zaman aşımına uğradı ({int(QUERY_TIMEOUT_SECONDS)} sn). "
+            "Filtre ekleyerek, kayıt sınırını düşürerek veya JOIN sayısını azaltarak tekrar deneyin."
+        ) from exc
     finally:
         await conn.close()
 
@@ -1422,7 +1528,7 @@ async def execute_drilldown_query(
 
     safe_limit = max(1, min(int(limit), 5000))
     select_cols_sql = ", ".join(
-        f'{dc["sql"]} AS "{dc["output_name"]}"' for dc in drilldown_columns
+        f"{dc['sql']} AS {_quote_ident(dc['output_name'])}" for dc in drilldown_columns
     )
     count_sql = f"SELECT COUNT(*) AS total_count {from_sql} {where_sql}".strip()
     rows_sql = f"SELECT {select_cols_sql} {from_sql} {where_sql} {order_sql} LIMIT {safe_limit}".strip()
@@ -1430,9 +1536,15 @@ async def execute_drilldown_query(
     conn = await asyncpg.connect(dsn=target_info["dsn"], timeout=10)
     try:
         async with conn.transaction(readonly=True):
+            await _apply_readonly_timeouts(conn, QUERY_TIMEOUT_SECONDS)
             total_rec = await conn.fetchrow(count_sql, *params, timeout=QUERY_TIMEOUT_SECONDS)
             total_count = int(total_rec["total_count"]) if total_rec else 0
             records = await conn.fetch(rows_sql, *params, timeout=QUERY_TIMEOUT_SECONDS)
+    except (TimeoutError, asyncio.TimeoutError, asyncpg.QueryCanceledError) as exc:
+        raise ValueError(
+            f"Detay sorgusu zaman aşımına uğradı ({int(QUERY_TIMEOUT_SECONDS)} sn). "
+            "Daha dar bir filtre aralığı seçerek tekrar deneyin."
+        ) from exc
     finally:
         await conn.close()
 
@@ -1480,17 +1592,20 @@ async def execute_table_preview(
     if not target_table_meta:
         raise ValueError(f"Tablo bulunamadı veya erişim izni yok: {schema_name}.{table_name}")
 
-    restricted_tables = target_info.get("restricted_tables")
-    if restricted_tables is not None and table_name not in restricted_tables:
-        raise ValueError("Bu veri kaynağı yalnızca kendi tablolarını sorgulayabilir.")
+    _ensure_table_allowed(
+        table_name,
+        target_info.get("restricted_tables"),
+        target_info.get("restricted_table"),
+    )
 
     safe_limit = max(1, min(int(limit), 100))
-    safe_schema = f'"{schema_name}"'
-    safe_table = f'"{table_name}"'
+    safe_schema = _quote_ident(schema_name)
+    safe_table = _quote_ident(table_name)
 
     conn = await asyncpg.connect(dsn=target_info["dsn"], timeout=10)
     try:
         async with conn.transaction(readonly=True):
+            await _apply_readonly_timeouts(conn, QUERY_TIMEOUT_SECONDS)
             total_rec = await conn.fetchrow(
                 f"SELECT COUNT(*) AS total_count FROM {safe_schema}.{safe_table}",
                 timeout=QUERY_TIMEOUT_SECONDS,
@@ -1500,6 +1615,10 @@ async def execute_table_preview(
                 f"SELECT * FROM {safe_schema}.{safe_table} LIMIT {safe_limit}",
                 timeout=QUERY_TIMEOUT_SECONDS,
             )
+    except (TimeoutError, asyncio.TimeoutError, asyncpg.QueryCanceledError) as exc:
+        raise ValueError(
+            f"Tablo önizlemesi zaman aşımına uğradı ({int(QUERY_TIMEOUT_SECONDS)} sn)."
+        ) from exc
     finally:
         await conn.close()
 
@@ -1544,18 +1663,20 @@ async def execute_distinct_values(
     if not target_table_meta:
         raise ValueError(f"Tablo bulunamadı: {schema_name}.{table_name}")
 
-    restricted_tables = target_info.get("restricted_tables")
-    if restricted_tables is not None and table_name not in restricted_tables:
-        raise ValueError("Bu veri kaynağı yalnızca kendi tablolarını sorgulayabilir.")
+    _ensure_table_allowed(
+        table_name,
+        target_info.get("restricted_tables"),
+        target_info.get("restricted_table"),
+    )
 
     col_names = {c["name"] for c in target_table_meta["columns"]}
     if column_name not in col_names:
         raise ValueError(f"Geçersiz sütun: {column_name}")
 
     safe_limit = max(1, min(int(limit), 100))
-    safe_schema = f'"{schema_name}"'
-    safe_table = f'"{table_name}"'
-    safe_col = f'"{column_name}"'
+    safe_schema = _quote_ident(schema_name)
+    safe_table = _quote_ident(table_name)
+    safe_col = _quote_ident(column_name)
 
     params: list[Any] = []
     where_sql = f"WHERE {safe_col} IS NOT NULL"
@@ -1572,7 +1693,12 @@ async def execute_distinct_values(
     conn = await asyncpg.connect(dsn=target_info["dsn"], timeout=8)
     try:
         async with conn.transaction(readonly=True):
+            await _apply_readonly_timeouts(conn, QUERY_TIMEOUT_SECONDS)
             records = await conn.fetch(sql, *params, timeout=QUERY_TIMEOUT_SECONDS)
+    except (TimeoutError, asyncio.TimeoutError, asyncpg.QueryCanceledError) as exc:
+        raise ValueError(
+            f"Benzersiz değerler yüklenirken zaman aşımı oluştu ({int(QUERY_TIMEOUT_SECONDS)} sn)."
+        ) from exc
     finally:
         await conn.close()
 

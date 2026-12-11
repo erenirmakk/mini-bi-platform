@@ -53,7 +53,7 @@ const CHART_META = {
   line: { label: 'Çizgi Grafik', icon: LineChart, defaultW: 6 },
   pie: { label: 'Pasta Grafik', icon: PieChart, defaultW: 6 },
   samsun_map: { label: 'Samsun İlçe Haritası', icon: MapPin, defaultW: 6 },
-  kpi: { label: 'KPI Kartı', icon: Hash, defaultW: 4 },
+  kpi: { label: 'Gösterge Kartı', icon: Hash, defaultW: 4 },
   table: { label: 'Veri Tablosu', icon: Table2, defaultW: 12 },
 };
 
@@ -64,10 +64,10 @@ const WIDTH_OPTIONS = [
 ];
 
 const AUTO_REFRESH_OPTIONS = [
-  { value: 0, label: 'Oto Yenileme: Kapalı' },
-  { value: 30, label: 'Canlı: Her 30 Sn' },
-  { value: 60, label: 'Canlı: Her 1 Dk' },
-  { value: 300, label: 'Canlı: Her 5 Dk' },
+  { value: 0, label: 'Otomatik Yenileme: Kapalı' },
+  { value: 30, label: 'Otomatik: 30 Sn' },
+  { value: 60, label: 'Otomatik: 1 Dk' },
+  { value: 300, label: 'Otomatik: 5 Dk' },
 ];
 
 const KIOSK_ROTATE_OPTIONS = [
@@ -112,13 +112,13 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(false);
   const [lastUpdated, setLastUpdated] = useState(null);
 
-  // Canlı İzleme ve Kiosk Modu
+  // Canlı İzleme ve Tam Ekran Modu
   const [autoRefreshSec, setAutoRefreshSec] = useState(0);
   const [kioskMode, setKioskMode] = useState(false);
   const [kioskRotateSec, setKioskRotateSec] = useState(0);
 
   // Çapraz Filtreleme (Cross-Filter) ve Tıklama Modu
-  const [interactionMode, setInteractionMode] = useState('drill_down'); // 'drill_down' veya 'cross_filter'
+  const [interactionMode, setInteractionMode] = useState('drill_down');
   const [crossFilters, setCrossFilters] = useState([]);
 
   // Düzenleme modu ve kart içi tablo görünümü
@@ -139,7 +139,7 @@ export default function Dashboard() {
   const [selectedWidth, setSelectedWidth] = useState(6);
   const [addingReportId, setAddingReportId] = useState(null);
 
-  // Drill-Down (Detaya İnme) Modalı
+  // Detay İnceleme (Drill-Down) Modalı
   const [drillDownTarget, setDrillDownTarget] = useState(null);
   const [drillDownData, setDrillDownData] = useState(null);
   const [drillDownLoading, setDrillDownLoading] = useState(false);
@@ -211,7 +211,7 @@ export default function Dashboard() {
         setDashboardData(data);
         setLastUpdated(new Date());
         if (forceRefresh && !silent) {
-          triggerToast('Tüm panel verileri canlı kaynaktan yenilendi.');
+          triggerToast('Panel verileri güncellendi.');
         }
       } catch (err) {
         if (err.response?.status === 404 && !silent) {
@@ -238,7 +238,7 @@ export default function Dashboard() {
     return () => clearInterval(timer);
   }, [activeId, autoRefreshSec, editMode, loadDashboard]);
 
-  // Kiosk Modu Slayt Geçişi
+  // Tam Ekran İzleme Slayt Geçişi
   useEffect(() => {
     if (!kioskMode || kioskRotateSec <= 0 || dashboards.length <= 1) return;
     const timer = setInterval(() => {
@@ -266,7 +266,7 @@ export default function Dashboard() {
     }
   }, []);
 
-  // ESC tuşu hiyerarşisi: Önce Detay Modalı -> Sonra Tam Ekran Brifing -> En son Kiosk Modu
+  // ESC tuşu hiyerarşisi: Önce Detay Modalı -> Sonra Tam Ekran Kart -> En son Tam Ekran İzleme
   useEffect(() => {
     if (!drillDownTarget && !focusedWidget && !kioskMode) return;
     const handleKeyDown = (e) => {
@@ -328,7 +328,7 @@ export default function Dashboard() {
     setCrossFilters([]);
   };
 
-  // --- Grafik Üzerinden Detaya İnme (Drill-Down) ---
+  // --- Grafik Üzerinden Detaya İnme ---
   const handleDrillDown = async (report, dimensionValue, widgetId = null) => {
     if (editMode) return;
     setDrillDownTarget({ report, dimensionValue, widgetId });
@@ -465,7 +465,7 @@ export default function Dashboard() {
       await Promise.all([loadDashboard(activeId), refreshDashboards()]);
       triggerToast(`"${report.name}" panele eklendi.`);
     } catch (err) {
-      triggerToast(err.response?.data?.detail || 'Widget eklenemedi.');
+      triggerToast(err.response?.data?.detail || 'Rapor kartı eklenemedi.');
     } finally {
       setAddingReportId(null);
     }
@@ -474,7 +474,7 @@ export default function Dashboard() {
   const handleRemoveWidget = async (widgetId) => {
     await api.delete(`/api/dashboards/${activeId}/widgets/${widgetId}`);
     await Promise.all([loadDashboard(activeId), refreshDashboards()]);
-    triggerToast('Widget panelden kaldırıldı.');
+    triggerToast('Rapor kartı panelden kaldırıldı.');
   };
 
   const handleMoveWidget = async (index, direction) => {
@@ -509,7 +509,7 @@ export default function Dashboard() {
     setDashboardData((prev) => ({ ...prev, widgets }));
     await api.put(`/api/dashboards/${activeId}/layout`, layoutPayload);
     await loadDashboard(activeId);
-    triggerToast('Widget sırası sürükle-bırak ile güncellendi.');
+    triggerToast('Kart sırası güncellendi.');
   };
 
   const handleCycleWidth = async (widget) => {
@@ -622,10 +622,10 @@ export default function Dashboard() {
         <div className="w-14 h-14 mx-auto rounded-2xl bg-sky-50 border border-sky-200 flex items-center justify-center">
           <LayoutDashboard size={28} className="text-[#0066B2]" />
         </div>
-        <h2 className="text-xl font-extrabold text-[#0B2E59]">Henüz Bir Dashboard Oluşturulmamış</h2>
+        <h2 className="text-xl font-extrabold text-[#0B2E59]">Henüz Bir Panel Oluşturulmamış</h2>
         <p className="text-sm text-slate-500">
           {isEditorRole
-            ? 'Kendi analiz panelinizi oluşturun ve kayıtlı raporlarınızdan istediğiniz grafikleri widget olarak ekleyin.'
+            ? 'Kendi analiz panelinizi oluşturun ve kayıtlı raporlarınızdan istediğiniz grafikleri rapor kartı olarak ekleyin.'
             : 'Birim kapsamınızda görüntülenebilecek bir gösterge paneli henüz tanımlanmamış.'}
         </p>
         {isEditorRole && (
@@ -634,7 +634,7 @@ export default function Dashboard() {
             onClick={() => setCreateModalOpen(true)}
             className="px-5 py-2.5 bg-[#0B2E59] hover:bg-[#0066B2] text-white rounded-xl text-sm font-semibold inline-flex items-center gap-2 shadow-sm transition"
           >
-            <Plus size={16} /> İlk Dashboard&apos;ını Oluştur
+            <Plus size={16} /> İlk Panelini Oluştur
           </button>
         )}
       </div>
@@ -662,14 +662,14 @@ export default function Dashboard() {
 
   return (
     <div className={wrapperClass}>
-      {/* KİOSK / MAKAM EKRANI ÜST ÇUBUĞU */}
+      {/* TAM EKRAN CANLI İZLEME ÜST ÇUBUĞU */}
       {kioskMode ? (
         <div className="bg-[#0B2E59] text-white px-6 py-4 rounded-2xl shadow-lg border-b-4 border-b-[#F37021] flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3.5 min-w-0">
             <div className="px-3 py-1.5 rounded-xl bg-white/10 border border-white/15 flex items-center gap-2 shrink-0">
               <MonitorPlay size={18} className="text-[#F37021]" />
               <span className="text-xs font-extrabold tracking-wider uppercase text-sky-100">
-                SBB Komuta Merkezi
+                Canlı İzleme Ekranı
               </span>
             </div>
             <div className="min-w-0">
@@ -752,7 +752,7 @@ export default function Dashboard() {
               onClick={exitKioskMode}
               className="px-3.5 py-2 rounded-xl bg-[#C8102E] hover:bg-red-700 text-white text-xs font-bold flex items-center gap-1.5 shadow transition"
             >
-              <Minimize2 size={14} /> Kiosk Modundan Çık
+              <Minimize2 size={14} /> Tam Ekrandan Çık
             </button>
           </div>
         </div>
@@ -807,7 +807,7 @@ export default function Dashboard() {
                 )}
               </div>
               <p className="text-xs text-slate-500">
-                {dashboardData?.description || 'Kişiselleştirilmiş kurumsal gösterge ve karar destek paneli'}
+                {dashboardData?.description || 'Kurumsal gösterge ve takip paneli'}
               </p>
             </div>
 
@@ -851,11 +851,11 @@ export default function Dashboard() {
               <button
                 type="button"
                 onClick={enterKioskMode}
-                title="Makam ve Çağrı Merkezi Ekranı (Tam Ekran Kiosk Modu)"
+                title="Tam Ekran Canlı İzleme Modu"
                 className="px-3 py-2 bg-white hover:bg-slate-50 text-[#0B2E59] border border-slate-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
               >
                 <Maximize2 size={13} className="text-[#F37021]" />
-                <span className="hidden md:inline">Kiosk Modu</span>
+                <span className="hidden md:inline">Tam Ekran İzle</span>
               </button>
 
               {canManage && dashboardData && (
@@ -889,7 +889,7 @@ export default function Dashboard() {
                     onClick={openWidgetPicker}
                     className="px-3.5 py-2 bg-[#0066B2] hover:bg-[#0B2E59] text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow-sm transition"
                   >
-                    <Plus size={14} /> Widget Ekle
+                    <Plus size={14} /> Rapor Kartı Ekle
                   </button>
 
                   <button
@@ -966,35 +966,35 @@ export default function Dashboard() {
             </div>
 
             {/* Grafik Tıklama Davranışı: Detaya İn vs Çapraz Filtre */}
-              <div
-                className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]"
-                title="Grafik dilimine veya çubuğuna tıkladığınızda uygulanacak davranış"
+            <div
+              className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]"
+              title="Grafik dilimine veya çubuğuna tıkladığınızda uygulanacak davranış"
+            >
+              <button
+                type="button"
+                onClick={() => setInteractionMode('drill_down')}
+                className={`px-2.5 py-1 rounded-md font-semibold flex items-center gap-1 transition ${
+                  interactionMode === 'drill_down'
+                    ? 'bg-[#0B2E59] text-white shadow-sm'
+                    : 'text-slate-600 hover:text-[#0B2E59]'
+                }`}
               >
-                <button
-                  type="button"
-                  onClick={() => setInteractionMode('drill_down')}
-                  className={`px-2.5 py-1 rounded-md font-semibold flex items-center gap-1 transition ${
-                    interactionMode === 'drill_down'
-                      ? 'bg-[#0B2E59] text-white shadow-sm'
-                      : 'text-slate-600 hover:text-[#0B2E59]'
-                  }`}
-                >
-                  <Search size={12} />
-                  <span>Detaya İn</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setInteractionMode('cross_filter')}
-                  className={`px-2.5 py-1 rounded-md font-semibold flex items-center gap-1 transition ${
-                    interactionMode === 'cross_filter'
-                      ? 'bg-[#F37021] text-white shadow-sm'
-                      : 'text-slate-600 hover:text-[#0B2E59]'
-                  }`}
-                >
-                  <Filter size={12} />
-                  <span>Çapraz Filtre</span>
-                </button>
-              </div>
+                <Search size={12} />
+                <span>Detaya İn</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setInteractionMode('cross_filter')}
+                className={`px-2.5 py-1 rounded-md font-semibold flex items-center gap-1 transition ${
+                  interactionMode === 'cross_filter'
+                    ? 'bg-[#F37021] text-white shadow-sm'
+                    : 'text-slate-600 hover:text-[#0B2E59]'
+                }`}
+              >
+                <Filter size={12} />
+                <span>Çapraz Filtre</span>
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1079,7 +1079,7 @@ export default function Dashboard() {
         </div>
       )}
 
-      {/* Yükleme İskeleti, Boş Panel veya Widget Grid */}
+      {/* Yükleme İskeleti, Boş Panel veya Rapor Kartı Grid */}
       {loading && !dashboardData ? (
         <div className="grid grid-cols-12 gap-5">
           {[1, 2].map((n) => (
@@ -1099,10 +1099,10 @@ export default function Dashboard() {
           </div>
           <div className="space-y-1">
             <h3 className="text-base font-bold text-[#0B2E59]">
-              Bu panelde henüz widget bulunmuyor
+              Bu panelde henüz rapor kartı bulunmuyor
             </h3>
             <p className="text-xs text-slate-500 max-w-md mx-auto">
-              Kayıtlı raporlarınızdan grafik, KPI kartı veya tablo seçip bu panele ekleyebilirsiniz.
+              Kayıtlı raporlarınızdan grafik, gösterge kartı veya tablo seçip bu panele ekleyebilirsiniz.
             </p>
           </div>
           {canManage && !kioskMode && (
@@ -1112,7 +1112,7 @@ export default function Dashboard() {
                 onClick={openWidgetPicker}
                 className="px-4 py-2 bg-[#0066B2] hover:bg-[#0B2E59] text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 shadow-sm transition"
               >
-                <Plus size={15} /> İlk Widget&apos;ı Ekle
+                <Plus size={15} /> İlk Rapor Kartını Ekle
               </button>
               {isEditorRole && (
                 <Link
@@ -1256,7 +1256,7 @@ export default function Dashboard() {
                         <button
                           type="button"
                           onClick={() => setFocusedWidget(w)}
-                          title="Tam Ekran Brifing Görünümü"
+                          title="Tam Ekran Görüntüle"
                           className="p-1.5 rounded-lg text-slate-400 hover:text-[#0B2E59] hover:bg-slate-100 transition"
                         >
                           <Maximize2 size={14} />
@@ -1265,7 +1265,7 @@ export default function Dashboard() {
                           <button
                             type="button"
                             onClick={() => openEditWidgetReport(w.report.id)}
-                            title="Widget Raporunu ve Sorgusunu Düzenle"
+                            title="Raporu Düzenle"
                             className="p-1.5 rounded-lg text-slate-400 hover:text-[#0066B2] hover:bg-sky-50 transition"
                           >
                             <Pencil size={14} />
@@ -1318,7 +1318,7 @@ export default function Dashboard() {
                         <button
                           type="button"
                           onClick={() => openEditWidgetReport(w.report.id)}
-                          title="Widget Raporunu / Sorgusunu Düzenle"
+                          title="Raporu Düzenle"
                           className="p-1 hover:bg-amber-50 rounded text-amber-600 hover:text-amber-800"
                         >
                           <Pencil size={14} />
@@ -1326,7 +1326,7 @@ export default function Dashboard() {
                         <button
                           type="button"
                           onClick={() => handleRemoveWidget(w.widget_id)}
-                          title="Widget'ı Kaldır"
+                          title="Kartı Kaldır"
                           className="p-1 hover:bg-red-50 rounded text-slate-400 hover:text-[#C8102E]"
                         >
                           <Trash2 size={14} />
@@ -1358,13 +1358,13 @@ export default function Dashboard() {
         </div>
       )}
 
-      {/* WIDGET KATALOG / EKLEME MODALI */}
+      {/* RAPOR KARTI EKLEME MODALI */}
       {showWidgetPicker && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-2xl rounded-2xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[85vh]">
             <div className="bg-[#0B2E59] text-white px-6 py-4 flex items-center justify-between border-b-2 border-[#F37021] shrink-0">
               <div>
-                <h3 className="font-bold text-base">Panele Widget Ekle</h3>
+                <h3 className="font-bold text-base">Panele Rapor Kartı Ekle</h3>
                 <p className="text-[11px] text-sky-200">
                   Hedef panel: <strong>{dashboardData?.title}</strong>
                 </p>
@@ -1599,14 +1599,14 @@ export default function Dashboard() {
         </div>
       )}
 
-      {/* TAM EKRAN BRİFİNG MODALI */}
+      {/* TAM EKRAN GÖRÜNÜM MODALI */}
       {focusedWidget && (
         <div className="fixed inset-0 z-50 bg-slate-900/70 flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-5xl rounded-2xl shadow-2xl border border-slate-200 overflow-hidden">
             <div className="bg-[#0B2E59] text-white px-6 py-4 flex items-center justify-between border-b-2 border-[#F37021]">
               <div>
                 <span className="text-[10px] uppercase tracking-widest text-[#FFB380] font-bold">
-                  Samsun Büyükşehir Belediyesi • Brifing Görünümü
+                  Samsun Büyükşehir Belediyesi • Tam Ekran Görünüm
                 </span>
                 <h3 className="text-lg font-bold">{focusedWidget.report.name}</h3>
               </div>
@@ -1654,7 +1654,7 @@ export default function Dashboard() {
         </div>
       )}
 
-      {/* DETAYA İNME (DRILL-DOWN) MODALI (Tam Ekran Brifing Modalının Üstünde: z-[60]) */}
+      {/* DETAY KAYIT İNCELEMESİ MODALI (Tam Ekran Kart Modalının Üstünde: z-[60]) */}
       {drillDownTarget && (
         <div className="fixed inset-0 z-[60] bg-slate-900/70 flex items-center justify-center p-4">
           <div className="bg-white w-full max-w-6xl rounded-2xl shadow-2xl border border-slate-200 overflow-hidden max-h-[88vh] flex flex-col">
@@ -1662,7 +1662,7 @@ export default function Dashboard() {
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-[10px] uppercase tracking-widest text-[#FFB380] font-bold">
-                    Detay Kayıt İncelemesi (Drill-Down)
+                    Detay Kayıt İncelemesi
                   </span>
                   <span className="px-2.5 py-0.5 rounded-full bg-[#F37021] text-white text-xs font-bold">
                     {formatDimensionValue(drillDownTarget.dimensionValue, true) || 'Boş Değer'}
