@@ -14,13 +14,11 @@ def test_department_scope_isolation():
         full_name="Birim Analisti",
         role="analyst",
         department_id=5,
-        is_active=True,
     )
     allowed_ids = {5, 6}
 
     assert can_access_scoped_resource(analyst, 5, allowed_ids) is True
     assert can_access_scoped_resource(analyst, 99, allowed_ids) is False
-    # Kurum geneli (department_id=None) kaynaklar okunabilir ama admin olmayanlarca düzenlenemez
     assert can_access_scoped_resource(analyst, None, allowed_ids) is True
 
     with pytest.raises(Exception):
