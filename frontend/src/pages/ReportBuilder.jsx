@@ -1810,7 +1810,7 @@ export default function ReportBuilder() {
         onChangeRightCol={setDraftJoinRightCol}
         onAddJoin={handleAddJoin}
         onRemoveJoin={handleRemoveJoin}
-        datasourceId={selectedDatasourceId}
+        datasourceId={selectedDsId}
       />
 
       {/* HESAPLANMIŞ METRİK MODALI */}
